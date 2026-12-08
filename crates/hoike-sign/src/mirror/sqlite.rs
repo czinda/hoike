@@ -11,13 +11,10 @@ use std::path::Path;
 
 use rusqlite::{Connection, Params, params};
 
-use super::{Backend, MirrorMeta, MirrorRow, MirrorStatus};
+use super::{
+    Backend, MirrorMeta, MirrorRow, RECORD_COLUMNS, RawRow, split_page, status_columns, stored_int,
+};
 use crate::error::{Result, SignError};
-
-/// Column list shared by every `mirror_records` SELECT; [`RawRow::from_db`]
-/// reads these positions in order.
-const RECORD_COLUMNS: &str =
-    "serial, entry_uuid, status, revoked_on, rev_reason, not_after, changed_at";
 
 const SCHEMA_SQL: &str = "\
 CREATE TABLE IF NOT EXISTS mirror_records (
@@ -73,18 +70,6 @@ fn db_err(e: rusqlite::Error) -> SignError {
     SignError::Config(format!("mirror store: {e}"))
 }
 
-/// A `mirror_records` row as stored, before validation. Field order matches
-/// [`RECORD_COLUMNS`].
-struct RawRow {
-    serial: Vec<u8>,
-    entry_uuid: Option<String>,
-    status: String,
-    revoked_on: Option<i64>,
-    rev_reason: Option<i64>,
-    not_after: Option<i64>,
-    changed_at: i64,
-}
-
 impl RawRow {
     fn from_db(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawRow> {
         Ok(RawRow {
@@ -96,70 +81,6 @@ impl RawRow {
             not_after: row.get(5)?,
             changed_at: row.get(6)?,
         })
-    }
-
-    /// Decode into a [`MirrorRow`], rejecting corrupt values (a status never
-    /// written by this store, a revoked row without `revoked_on`, negative
-    /// integers) as errors rather than silently mislabeling them.
-    fn decode(self) -> Result<MirrorRow> {
-        let status = match self.status.as_str() {
-            "good" => MirrorStatus::Good,
-            "revoked" => MirrorStatus::Revoked {
-                revoked_on: stored_int(
-                    self.revoked_on.ok_or_else(|| {
-                        SignError::Config("mirror store: revoked row is missing revoked_on".into())
-                    })?,
-                    "revoked_on",
-                )?,
-                rev_reason: self
-                    .rev_reason
-                    .map(|v| stored_int(v, "rev_reason"))
-                    .transpose()?,
-            },
-            "excluded" => MirrorStatus::Excluded,
-            other => {
-                return Err(SignError::Config(format!(
-                    "mirror store: unknown status {other:?}"
-                )));
-            }
-        };
-        Ok(MirrorRow {
-            serial: self.serial,
-            entry_uuid: self.entry_uuid,
-            status,
-            not_after: self
-                .not_after
-                .map(|v| stored_int(v, "not_after"))
-                .transpose()?,
-            changed_at: stored_int(self.changed_at, "changed_at")?,
-        })
-    }
-}
-
-/// Convert a stored INTEGER, rejecting negatives instead of wrapping them
-/// into huge unsigned values.
-fn stored_int<T: TryFrom<i64>>(value: i64, column: &str) -> Result<T> {
-    T::try_from(value).map_err(|_| {
-        SignError::Config(format!(
-            "mirror store: column {column} out of range: {value}"
-        ))
-    })
-}
-
-/// `(status, revoked_on, rev_reason)` columns for a [`MirrorStatus`].
-/// `revoked_on`/`rev_reason` are `NULL` unless revoked.
-fn status_columns(status: &MirrorStatus) -> (&'static str, Option<i64>, Option<i64>) {
-    match status {
-        MirrorStatus::Good => ("good", None, None),
-        MirrorStatus::Revoked {
-            revoked_on,
-            rev_reason,
-        } => (
-            "revoked",
-            Some(*revoked_on as i64),
-            rev_reason.map(|r| r as i64),
-        ),
-        MirrorStatus::Excluded => ("excluded", None, None),
     }
 }
 
@@ -173,23 +94,6 @@ fn query_records(conn: &Connection, sql: &str, params: impl Params) -> Result<Ve
         .collect::<rusqlite::Result<Vec<RawRow>>>()
         .map_err(db_err)?;
     raw.into_iter().map(RawRow::decode).collect()
-}
-
-/// Truncate a `limit + 1` fetch to `limit` rows, deriving the next-page
-/// cursor from the last returned row when more rows remain.
-fn split_page<T, C>(
-    mut rows: Vec<T>,
-    limit: u32,
-    cursor_of: impl Fn(&T) -> C,
-) -> (Vec<T>, Option<C>) {
-    let more = rows.len() > limit as usize;
-    rows.truncate(limit as usize);
-    let cursor = if more {
-        rows.last().map(cursor_of)
-    } else {
-        None
-    };
-    (rows, cursor)
 }
 
 /// SQLite-backed [`Backend`].

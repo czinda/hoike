@@ -58,6 +58,10 @@ x509-cert-v03 = { package = "x509-cert", version = "0.3", features = ["std"] }
 # rationale as aws-lc-rs; not a FIPS-validation claim).
 rusqlite = { version = "0.32", features = ["bundled"] }
 
+# PostgreSQL mirror backend (optional — connects to an external server, so it
+# never enters default or dogtag-sync builds; feature `mirror-postgres`).
+postgres = { version = "0.19", optional = true }
+
 # General
 thiserror = { workspace = true }
 tracing = { workspace = true }
@@ -73,6 +77,7 @@ aws-lc-rs = { version = "1.18", default-features = false, features = ["non-fips"
 default = []
 pkcs11 = ["dep:cryptoki"]
 dogtag-sync = ["dep:ldap3", "dep:rustls", "dep:rustls-pemfile"]
+mirror-postgres = ["dep:postgres"]
 
 [dev-dependencies]
 tempfile = "3"

@@ -155,10 +155,24 @@ pub fn create_persistent_sources(
                             mirror::Store::open_sqlite(&path)
                                 .map_err(|e| format!("CA '{}': {e}", ca_config.label))?
                         }
-                        // Postgres and MariaDB construct behind their
-                        // mirror-postgres / mirror-mariadb features (Tasks
-                        // 6–7); without the feature they are configuration
-                        // errors, never silent fallbacks.
+                        // PostgreSQL connects to the DSN resolved from
+                        // mirror_dsn_env above (config validation requires
+                        // it for non-sqlite backends; the defensive error
+                        // covers programmatically built configs).
+                        #[cfg(feature = "mirror-postgres")]
+                        "postgres" => {
+                            let dsn = mirror_dsn.as_deref().ok_or_else(|| {
+                                format!(
+                                    "CA '{}': mirror_backend 'postgres' requires mirror_dsn_env",
+                                    ca_config.label
+                                )
+                            })?;
+                            mirror::Store::open_postgres(dsn)
+                                .map_err(|e| format!("CA '{}': {e}", ca_config.label))?
+                        }
+                        // MariaDB constructs behind its mirror-mariadb
+                        // feature (Task 7); without a feature these are
+                        // configuration errors, never silent fallbacks.
                         other => {
                             return Err(format!(
                                 "CA '{}': mirror_backend '{other}' requires --features mirror-{other}",
@@ -961,7 +975,11 @@ bundle_file = "{}"
     }
 }
 
-#[cfg(test)]
+// Both tests in this module exercise `create_persistent_sources`'s
+// dogtag-sync arm, so the module (and its `use super::*`) compiles only
+// with that feature; `feature_gate_error` additionally requires the
+// absence of `mirror-postgres`.
+#[cfg(all(test, feature = "dogtag-sync"))]
 mod persistent_sources_tests {
     use super::*;
 
@@ -1032,6 +1050,64 @@ type = "demo"
         assert!(
             err.contains("LDAP connect"),
             "expected the unreachable directory to fail the snapshot: {err}"
+        );
+    }
+
+    /// A postgres mirror in a build without `mirror-postgres` is a loud
+    /// configuration error naming the missing feature — never a silent
+    /// fallback to sqlite. (This test therefore belongs to the
+    /// no-`mirror-postgres` build and cannot live in the feature-gated
+    /// `mirror::postgres` module.)
+    #[cfg(all(feature = "dogtag-sync", not(feature = "mirror-postgres")))]
+    #[test]
+    fn feature_gate_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("hoike.toml");
+        std::fs::write(
+            &config_path,
+            format!(
+                r#"
+[server]
+[storage]
+bundle_dir = "{dir}/bundles"
+state_db = "{dir}/state"
+
+[[ca]]
+label = "lab"
+issuer_name_der_b64 = "bmFtZQ=="
+issuer_key_bytes_b64 = "a2V5"
+
+[ca.source]
+type = "dogtag-sync"
+ldap_url = "ldap://127.0.0.1:1"
+base_dn = "ou=certificateRepository,ou=ca,o=lab"
+bind_password = "secret"
+feed = "syncrepl"
+mirror_backend = "postgres"
+mirror_dsn_env = "HOIKE_TEST_PG_GATE_DSN"
+
+[ca.signing_key]
+type = "demo"
+"#,
+                dir = dir.path().display()
+            ),
+        )
+        .unwrap();
+        // Config validation requires mirror_dsn_env for non-sqlite backends
+        // and the DSN resolves before the backend match, so the variable
+        // must exist for the gate error to be reached; its value is never
+        // used (construction is rejected first).
+        //
+        // SAFETY: this variable is unique to this test; no other thread
+        // reads or writes it, so there is no concurrent-access hazard.
+        unsafe { std::env::set_var("HOIKE_TEST_PG_GATE_DSN", "postgres://gate-unused") };
+        let config = Config::from_file(&config_path).unwrap();
+        let err = create_persistent_sources(&config)
+            .err()
+            .expect("postgres backend without the feature must be a config error");
+        assert!(
+            err.contains("mirror_backend 'postgres' requires --features mirror-postgres"),
+            "unexpected error: {err}"
         );
     }
 }
