@@ -16,7 +16,6 @@
 //! Production paths go through `sign_and_write_scope`, the same orchestration
 //! the background signer loop and the on-demand admin endpoint use.
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use hoike_sign::orchestrate::load_seal_materials;
@@ -166,7 +165,7 @@ type = "demo"
     let config = hoike_core::Config::from_file(&config_path).unwrap();
     hoike_core::StateStore::initialize(&config.storage.state_db.join("state.json")).unwrap();
 
-    let mut sources: PersistentSources = HashMap::new();
+    let mut sources = PersistentSources::new();
     sources.insert(
         "test".to_string(),
         Box::new(MockSource(vec![(vec![0x01], CertificateStatus::Good)])),
@@ -404,7 +403,7 @@ bundle_file = "{bundle}"
     let config = hoike_core::Config::from_file(&config_path).unwrap();
     hoike_core::StateStore::initialize(&config.storage.state_db.join("state.json")).unwrap();
 
-    let mut sources: PersistentSources = HashMap::new();
+    let mut sources = PersistentSources::new();
     sources.insert(
         "test".to_string(),
         Box::new(MockSource(vec![(vec![0x01], CertificateStatus::Good)])),

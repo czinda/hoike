@@ -312,7 +312,9 @@ mod tests {
             not_after: Some(1_000),
             changed_at: 100,
         };
-        store.upsert_rows("ca", &[original.clone()]).unwrap();
+        store
+            .upsert_rows("ca", std::slice::from_ref(&original))
+            .unwrap();
 
         // Identical values with a later changed_at input: nothing may be
         // written and the stored changed_at must not move.

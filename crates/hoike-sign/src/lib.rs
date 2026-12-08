@@ -18,7 +18,7 @@ pub mod verify;
 
 pub use crl::CrlSource;
 #[cfg(feature = "dogtag-sync")]
-pub use dogtag_sync::{DogtagSyncConfig, DogtagSyncSource};
+pub use dogtag_sync::{DogtagSyncConfig, DogtagSyncSource, FeedKind};
 pub use ecdsa_bridge::{ECDSA_WITH_SHA256_OID, EcdsaP256Signer, EcdsaSignatureBytes};
 pub use error::{Result, SignError};
 pub use generate::datetime_to_epoch;

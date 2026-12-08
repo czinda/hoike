@@ -12,11 +12,13 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use hoike_core::config::{CaConfig, Config};
 use sha2::Digest as _;
 use tracing::{info, warn};
 
+use crate::mirror;
 use crate::{CaIdentity, CrlSource, GenerationConfig, RevocationSource, SealKey};
 
 /// Producer ID stamped into combined-mode bundles.
@@ -26,10 +28,50 @@ use crate::{CaIdentity, CrlSource, GenerationConfig, RevocationSource, SealKey};
 /// value or they will derive divergent epochs for the same scope.
 pub const COMBINED_PRODUCER_ID: &str = "hoike-combined";
 
-/// Map of CA label → persistent revocation source. Stateful sources (DogtagSync)
-/// retain their in-memory snapshot and sync cookie across signer passes and must
-/// be shared, not rebuilt, between the background loop and on-demand signing.
-pub type PersistentSources = HashMap<String, Box<dyn RevocationSource>>;
+/// Persistent revocation sources and their issuance mirrors, keyed by CA
+/// label. Stateful sources (DogtagSync) persist their population and feed
+/// position in the SQL mirror and must be shared, not rebuilt, between the
+/// background loop and on-demand signing; [`PersistentSources::mirrors`]
+/// exposes the same store handles to the read-only serial query surface —
+/// one copy of truth.
+#[derive(Default)]
+pub struct PersistentSources {
+    sources: HashMap<String, Box<dyn RevocationSource>>,
+    mirrors: HashMap<String, Arc<mirror::Store>>,
+}
+
+impl PersistentSources {
+    /// An empty set (the `HashMap::new` this type used to be).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Insert a persistent source for `label` (map semantics: replaces any
+    /// previous source for the label).
+    pub fn insert(
+        &mut self,
+        label: String,
+        source: Box<dyn RevocationSource>,
+    ) -> Option<Box<dyn RevocationSource>> {
+        self.sources.insert(label, source)
+    }
+
+    /// The persistent source for `label`, if any.
+    pub fn get(&self, label: &str) -> Option<&dyn RevocationSource> {
+        self.sources.get(label).map(Box::as_ref)
+    }
+
+    /// The issuance mirror store per CA label — the same handles the source
+    /// adapters write through, for read-only consumers.
+    pub fn mirrors(&self) -> &HashMap<String, Arc<mirror::Store>> {
+        &self.mirrors
+    }
+
+    /// Register the issuance mirror for `label` (map semantics).
+    pub fn insert_mirror(&mut self, label: String, store: Arc<mirror::Store>) {
+        self.mirrors.insert(label, store);
+    }
+}
 
 /// Outcome of signing one CA scope.
 #[derive(Debug, Clone)]
@@ -44,11 +86,12 @@ pub struct SignedScope {
 
 /// Build the persistent revocation sources for a config. Only stateful sources
 /// (DogtagSync) are created here; stateless sources (CRL) are resolved fresh at
-/// signing time.
+/// signing time. Each DogtagSync CA also gets its issuance mirror store opened
+/// once and registered alongside the source.
 #[allow(unused_mut)]
 #[allow(unused_variables)]
 // Without `dogtag-sync`, the match reduces to `_ => continue` (all arms diverge),
-// making the trailing insert unreachable. It IS reached when the feature is on.
+// making the trailing inserts unreachable. They ARE reached when the feature is on.
 #[cfg_attr(not(feature = "dogtag-sync"), allow(unreachable_code))]
 pub fn create_persistent_sources(
     config: &Config,
@@ -59,48 +102,112 @@ pub fn create_persistent_sources(
             Some(s) => s,
             None => continue,
         };
-        let source: Box<dyn RevocationSource> = match source_config {
-            #[cfg(feature = "dogtag-sync")]
-            hoike_core::config::SourceConfig::DogtagSync {
-                ldap_url,
-                base_dn,
-                bind_dn,
-                bind_password,
-                bind_password_env,
-                cookie_path,
-                filter,
-                tls,
-                ca_cert,
-                ..
-            } => {
-                let password =
-                    resolve_ldap_password(bind_password.as_deref(), bind_password_env.as_deref())?;
-                let cookie = cookie_path.clone().unwrap_or_else(|| {
-                    config
-                        .storage
-                        .state_db
-                        .join(format!("sync-{}.json", ca_config.label))
-                });
-                let sync_config = crate::DogtagSyncConfig {
-                    ldap_url: ldap_url.clone(),
-                    base_dn: base_dn.clone(),
-                    bind_dn: bind_dn.clone(),
-                    bind_password: password,
-                    cookie_path: cookie,
-                    filter: filter
-                        .clone()
-                        .unwrap_or_else(|| "(objectClass=certificateRecord)".into()),
-                    tls: tls.clone(),
-                    ca_cert: ca_cert.clone(),
-                };
-                Box::new(crate::DogtagSyncSource::new(sync_config))
-            }
-            // CRL and other stateless sources are created fresh each pass.
-            _ => continue,
-        };
+        let (source, mirror): (Box<dyn RevocationSource>, Option<Arc<mirror::Store>>) =
+            match source_config {
+                #[cfg(feature = "dogtag-sync")]
+                hoike_core::config::SourceConfig::DogtagSync {
+                    ldap_url,
+                    base_dn,
+                    bind_dn,
+                    bind_password,
+                    bind_password_env,
+                    cookie_path,
+                    filter,
+                    tls,
+                    ca_cert,
+                    feed,
+                    reconcile_secs,
+                    mirror_backend,
+                    mirror_dsn_env,
+                } => {
+                    let password = resolve_ldap_password(
+                        bind_password.as_deref(),
+                        bind_password_env.as_deref(),
+                    )?;
+                    let cookie = cookie_path.clone().unwrap_or_else(|| {
+                        config
+                            .storage
+                            .state_db
+                            .join(format!("sync-{}.json", ca_config.label))
+                    });
+                    let backend = mirror_backend.as_deref().unwrap_or("sqlite");
+                    let mirror_dsn =
+                        resolve_mirror_dsn(mirror_dsn_env.as_deref(), &ca_config.label)?;
+                    let store = match backend {
+                        // One SQLite database per CA label under the state
+                        // directory (one writer per state directory); the
+                        // backend creates parent directories.
+                        "sqlite" => {
+                            let path = config
+                                .storage
+                                .state_db
+                                .join("mirror")
+                                .join(format!("{}.sqlite3", ca_config.label));
+                            mirror::Store::open_sqlite(&path)
+                                .map_err(|e| format!("CA '{}': {e}", ca_config.label))?
+                        }
+                        // Postgres and MariaDB construct behind their
+                        // mirror-postgres / mirror-mariadb features (Tasks
+                        // 6–7); without the feature they are configuration
+                        // errors, never silent fallbacks.
+                        other => {
+                            return Err(format!(
+                                "CA '{}': mirror_backend '{other}' requires --features mirror-{other}",
+                                ca_config.label
+                            ));
+                        }
+                    };
+                    let store = Arc::new(store);
+                    let sync_config = crate::DogtagSyncConfig {
+                        ldap_url: ldap_url.clone(),
+                        base_dn: base_dn.clone(),
+                        bind_dn: bind_dn.clone(),
+                        bind_password: password,
+                        cookie_path: cookie,
+                        filter: filter
+                            .clone()
+                            .unwrap_or_else(|| "(objectClass=certificateRecord)".into()),
+                        tls: tls.clone(),
+                        ca_cert: ca_cert.clone(),
+                        feed: crate::dogtag_sync::FeedKind::from_config(feed.as_deref())
+                            .map_err(|e| format!("CA '{}': {e}", ca_config.label))?,
+                        reconcile_secs: *reconcile_secs,
+                        mirror_backend: backend.to_string(),
+                        mirror_dsn,
+                    };
+                    (
+                        Box::new(crate::DogtagSyncSource::new(sync_config, store.clone())),
+                        Some(store),
+                    )
+                }
+                // CRL and other stateless sources are created fresh each pass.
+                _ => continue,
+            };
         sources.insert(ca_config.label.clone(), source);
+        if let Some(store) = mirror {
+            sources.insert_mirror(ca_config.label.clone(), store);
+        }
     }
     Ok(sources)
+}
+
+/// Resolve the mirror DSN from its environment variable (never the config
+/// file — the same secret-indirection pattern as the LDAP bind password).
+/// Errors when the config names a variable that is not set.
+#[cfg(feature = "dogtag-sync")]
+fn resolve_mirror_dsn(
+    dsn_env: Option<&str>,
+    ca_label: &str,
+) -> std::result::Result<Option<String>, String> {
+    match dsn_env {
+        None => Ok(None),
+        Some(var) => std::env::var(var).map(Some).map_err(|_| {
+            format!(
+                "CA '{ca_label}': mirror DSN env var '{var}' not set. \
+                 Set it or use the sqlite backend."
+            )
+        }),
+    }
 }
 
 /// Resolve the revocation source for a CA: prefer the shared persistent source,
@@ -111,8 +218,8 @@ fn resolve_source<'a>(
     persistent_sources: &'a PersistentSources,
     fresh_holder: &'a mut Option<Box<dyn RevocationSource>>,
 ) -> std::result::Result<&'a dyn RevocationSource, String> {
-    if let Some(ps) = persistent_sources.get(&ca_config.label) {
-        return Ok(ps.as_ref());
+    if let Some(source) = persistent_sources.get(&ca_config.label) {
+        return Ok(source);
     }
 
     let source_config = ca_config
@@ -807,6 +914,81 @@ bundle_file = "{}"
                 .file_name()
                 .to_string_lossy()
                 .ends_with(".tmp"))
+        );
+    }
+}
+
+#[cfg(test)]
+mod persistent_sources_tests {
+    use super::*;
+
+    /// A dogtag-sync CA gets exactly one mirror store, derived under the
+    /// state directory (one SQLite file per CA label), registered in
+    /// `PersistentSources` alongside its source; and without a reachable
+    /// directory the source fails closed instead of serving stale state.
+    #[cfg(feature = "dogtag-sync")]
+    #[test]
+    fn dogtag_sync_registers_a_mirror_and_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("hoike.toml");
+        std::fs::write(
+            &config_path,
+            format!(
+                r#"
+[server]
+[storage]
+bundle_dir = "{dir}/bundles"
+state_db = "{dir}/state"
+
+[[ca]]
+label = "lab"
+issuer_name_der_b64 = "bmFtZQ=="
+issuer_key_bytes_b64 = "a2V5"
+
+[ca.source]
+type = "dogtag-sync"
+ldap_url = "ldap://127.0.0.1:1"
+base_dn = "ou=certificateRepository,ou=ca,o=lab"
+bind_password = "secret"
+feed = "syncrepl"
+
+[ca.signing_key]
+type = "demo"
+"#,
+                dir = dir.path().display()
+            ),
+        )
+        .unwrap();
+        let config = Config::from_file(&config_path).unwrap();
+
+        let sources = create_persistent_sources(&config).unwrap();
+        assert!(
+            sources.mirrors().get("lab").is_some(),
+            "mirror registered per CA label"
+        );
+        assert!(
+            config
+                .storage
+                .state_db
+                .join("mirror")
+                .join("lab.sqlite3")
+                .exists(),
+            "sqlite database derived under the state directory"
+        );
+
+        // The unreachable directory fails the snapshot — the fail-closed
+        // behavior the JSON checkpoint path had.
+        let ca_config = &config.ca[0];
+        let identity = CaIdentity {
+            label: ca_config.label.clone(),
+            issuer_name_der: decode_issuer_name(ca_config).unwrap(),
+            issuer_key_bytes: decode_issuer_key(ca_config).unwrap(),
+        };
+        let source = sources.get("lab").expect("source registered");
+        let err = source.snapshot(&identity).unwrap_err().to_string();
+        assert!(
+            err.contains("LDAP connect"),
+            "expected the unreachable directory to fail the snapshot: {err}"
         );
     }
 }

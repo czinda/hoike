@@ -1,15 +1,20 @@
 //! RFC 4533 Content Synchronization (syncrepl) source adapter for 389 DS.
 //!
 //! Connects to Dogtag PKI's 389 Directory Server backend and synchronizes
-//! the certificate repository via LDAP syncrepl.  The first call performs
+//! the certificate repository via LDAP feeds. The first call performs
 //! a full **refresh** (one-time enumeration of every `certificateRecord`).
-//! Subsequent calls send the stored **sync cookie** so 389 DS returns only
-//! entries that changed — making steady-state cost proportional to issuance
-//! and revocation rate, not population size.
+//! Subsequent calls send the stored **sync cookie** so the directory returns
+//! only entries that changed — making steady-state cost proportional to
+//! issuance and revocation rate, not population size.
 //!
-//! Snapshot and cookie are checkpointed together after a complete refresh.
-//! Each checkpoint is bound to its source/CA and atomically replaced. Legacy
-//! cookie-only state is ignored; only syncRefreshRequired triggers a full retry.
+//! Issued-serial state and feed position persist in the SQL issuance mirror
+//! ([`crate::mirror::Store`]): each exchange stages its effect off the wire
+//! and applies it through the store only after the directory exchange
+//! succeeds, so a failed refresh leaves the mirror untouched (the atomicity
+//! the JSON checkpoint's atomic replacement used to provide). A legacy JSON
+//! checkpoint is imported once, on first open of a binding with no mirror
+//! meta. Legacy cookie-only state is ignored; only syncRefreshRequired
+//! triggers a full retry.
 //!
 //! # 389 DS certificate repository schema
 //!
@@ -33,7 +38,7 @@
 //! | `1.3.6.1.4.1.4203.1.9.1.2`  | Sync State         | ← server  |
 //! | `1.3.6.1.4.1.4203.1.9.1.3`  | Sync Done          | ← server  |
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -42,6 +47,7 @@ use ldap3::{LdapConn, LdapConnSettings, Scope, SearchEntry};
 use x509_cert::ext::pkix::CrlReason;
 
 use crate::error::{Result, SignError};
+use crate::mirror::{MirrorMeta, MirrorRow, MirrorStatus, Store};
 use crate::source::{
     CaIdentity, CertificateStatus, Epoch, RevocationSource, SerialBytes, StatusChange,
     StatusSnapshot,
@@ -64,6 +70,40 @@ fn encode_sync_request(_mode: u8, cookie: Option<&[u8]>) -> Vec<u8> {
     control.val.expect("SyncRequest always encodes a value")
 }
 
+/// Which change feed populates a source's issuance mirror.
+///
+/// Defaults to [`FeedKind::Changelog`] when configuration omits `feed`.
+/// `Changelog` and `Timestamp` are not implemented yet; their dispatch arms
+/// reject as configuration errors rather than silently doing nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FeedKind {
+    /// 389 DS retro changelog (`cn=changelog`) — incremental, sees deletes.
+    Changelog,
+    /// `(modifyTimestamp>=cursor)` search — incremental, cannot see deletes.
+    Timestamp,
+    /// RFC 4533 Content Synchronization — the retained primary path for
+    /// RFC 4533-capable directories.
+    Syncrepl,
+    /// Full enumeration every sync — the 389 DS fallback.
+    Fullpoll,
+}
+
+impl FeedKind {
+    /// Resolve the configured feed string; `None` means the default.
+    pub fn from_config(feed: Option<&str>) -> Result<Self> {
+        match feed {
+            None | Some("changelog") => Ok(Self::Changelog),
+            Some("timestamp") => Ok(Self::Timestamp),
+            Some("syncrepl") => Ok(Self::Syncrepl),
+            Some("fullpoll") => Ok(Self::Fullpoll),
+            Some(other) => Err(SignError::Config(format!(
+                "unknown dogtag-sync feed {other:?} \
+                 (expected changelog|timestamp|syncrepl|fullpoll)"
+            ))),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct DogtagSyncConfig {
     /// LDAP URL, e.g. `ldap://ds-iot.cert-lab.local:3389`
@@ -74,7 +114,9 @@ pub struct DogtagSyncConfig {
     pub bind_dn: String,
     /// Bind password (resolved from env or config)
     pub bind_password: String,
-    /// Path to persist the sync cookie between restarts
+    /// Legacy JSON checkpoint path — discovery source for the one-time
+    /// migration into the mirror only. Steady-state persistence lives in
+    /// the SQL mirror.
     pub cookie_path: PathBuf,
     /// LDAP filter for certificate records
     pub filter: String,
@@ -82,6 +124,16 @@ pub struct DogtagSyncConfig {
     pub tls: String,
     /// Optional PEM CA bundle to validate the directory server certificate.
     pub ca_cert: Option<PathBuf>,
+    /// Which change feed populates the mirror.
+    pub feed: FeedKind,
+    /// Full-poll reconciliation interval in seconds — the backstop bounding
+    /// how stale the delete view can be for feeds that cannot see deletes.
+    pub reconcile_secs: Option<u64>,
+    /// Issuance mirror backend: `"sqlite"`, `"postgres"`, or `"mariadb"`.
+    pub mirror_backend: String,
+    /// Resolved mirror DSN for non-sqlite backends (from `mirror_dsn_env`);
+    /// sqlite keeps its database under `storage.state_db`.
+    pub mirror_dsn: Option<String>,
 }
 
 impl DogtagSyncConfig {
@@ -173,12 +225,17 @@ fn client_config_with_ca(ca_path: &Path) -> Result<rustls::ClientConfig> {
 
 // ── Source adapter ───────────────────────────────────────────────────────
 
-/// One coherent source-bound snapshot and RFC 4533 resume position.
-#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+/// The retired JSON checkpoint format, read for one-time migration into
+/// the mirror. Kept verbatim (field-for-field) so files written by earlier
+/// releases deserialize; see [`load_legacy_checkpoint`].
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Checkpoint {
     version: u32,
     binding: String,
     cookie: Option<Vec<u8>>,
+    /// Keyed by directory entryUUID for syncrepl-produced checkpoints, by
+    /// serial-hex for full-poll-produced ones — see
+    /// [`import_legacy_checkpoint`].
     records: BTreeMap<String, StoredRecord>,
     complete: bool,
 }
@@ -194,23 +251,92 @@ struct StoredRecord {
     not_after: Option<u64>,
 }
 impl StoredRecord {
-    fn status(&self) -> CertificateStatus {
-        match self.revoked {
-            None => CertificateStatus::Good,
-            Some((revocation_time, reason)) => CertificateStatus::Revoked {
-                revocation_time,
-                reason: reason.and_then(crl_reason_from_u32),
+    /// One mirror row for this record. `changed_at` is stamped by the
+    /// caller (sync or import time); the store's value-diffing upserts keep
+    /// identical rows from adopting it.
+    fn to_row(&self, entry_uuid: Option<String>, changed_at: u64) -> MirrorRow {
+        let status = match (self.excluded, self.revoked) {
+            (true, _) => MirrorStatus::Excluded,
+            (false, None) => MirrorStatus::Good,
+            (false, Some((revoked_on, rev_reason))) => MirrorStatus::Revoked {
+                revoked_on,
+                rev_reason,
             },
+        };
+        MirrorRow {
+            serial: self.serial.clone(),
+            entry_uuid,
+            status,
+            not_after: self.not_after,
+            changed_at,
         }
     }
 }
 
-impl Checkpoint {
+// ── Mirror cursor encoding ───────────────────────────────────────────────
+
+/// Encode a binary RFC 4533 sync cookie as a [`MirrorMeta`] cursor string.
+/// Sync cookies are opaque octet strings, so they are hex-encoded under a
+/// self-describing prefix; the changelog feed's cursors are plain
+/// changenumbers and must never be confused with one.
+fn encode_cursor(cookie: &[u8]) -> String {
+    format!("syncrepl:{}", hex::encode(cookie))
+}
+
+/// Decode a syncrepl cursor produced by [`encode_cursor`]; any other cursor
+/// (or corrupt hex) yields `None`.
+fn decode_cursor(cursor: &str) -> Option<Vec<u8>> {
+    hex::decode(cursor.strip_prefix("syncrepl:")?).ok()
+}
+
+/// One syncrepl exchange's staged effect on the mirror.
+///
+/// Entries accumulate in stream order and touch the store only in
+/// [`SyncBatch::apply`] — after the LDAP exchange has completed — so a
+/// failed or malformed refresh leaves the mirror untouched, the same
+/// atomicity the JSON checkpoint's atomic replacement used to provide.
+struct SyncBatch {
+    /// Timestamp stamped on upserted rows this exchange.
+    changed_at: u64,
+    /// Latest sync cookie seen on the wire.
+    cookie: Option<Vec<u8>>,
+    /// The exchange started cookie-less: an initial refresh that must
+    /// rebuild the population from scratch (the in-memory reducer cleared
+    /// its staged records up front; `apply` clears the binding first —
+    /// staged, so still only on success).
+    rebuild: bool,
+    /// State transitions, in stream order.
+    ops: Vec<SyncOp>,
+    /// UUIDs the server marked Present (the refreshPresent variant).
+    present: BTreeSet<String>,
+    /// SyncDone's refreshDeletes flag: when true, deletions were explicit
+    /// and no present-pruning runs.
+    refresh_deletes: bool,
+}
+
+enum SyncOp {
+    Upsert(MirrorRow),
+    Delete(String),
+}
+
+impl SyncBatch {
+    fn new(changed_at: u64) -> Self {
+        Self {
+            changed_at,
+            cookie: None,
+            rebuild: false,
+            ops: Vec::new(),
+            present: BTreeSet::new(),
+            refresh_deletes: false,
+        }
+    }
+
+    /// Stage one RFC 4533 sync state transition (what the in-memory
+    /// `Checkpoint::apply_entry` reducer used to apply directly).
     fn apply_entry(
         &mut self,
         state: ldap3::controls::SyncState,
         record: Option<StoredRecord>,
-        present: &mut std::collections::BTreeSet<String>,
     ) -> Result<()> {
         use ldap3::controls::EntryState;
         if state.entry_uuid.len() != 16 {
@@ -221,57 +347,141 @@ impl Checkpoint {
             self.cookie = state.cookie;
         }
         match state.state {
-            EntryState::Delete => {
-                self.records.remove(&id);
-            }
+            EntryState::Delete => self.ops.push(SyncOp::Delete(id)),
             EntryState::Present => {
-                if !self.records.contains_key(&id) {
-                    return Err(SignError::Config(
-                        "present UUID absent from checkpoint".into(),
-                    ));
-                }
-                present.insert(id);
+                // The in-memory reducer errored on a Present UUID absent
+                // from the checkpoint; against the store a Present for an
+                // unknown UUID is a no-op (there is no row to retain), so
+                // that defensive error is dropped.
+                self.present.insert(id);
             }
             EntryState::Add | EntryState::Modify => {
                 let record = record
                     .ok_or_else(|| SignError::Config("sync update has no parsed record".into()))?;
-                present.insert(id.clone());
-                self.records.insert(id, record);
+                self.present.insert(id.clone());
+                self.ops
+                    .push(SyncOp::Upsert(record.to_row(Some(id), self.changed_at)));
             }
         }
         Ok(())
     }
-    fn finish(
-        &mut self,
-        present: &std::collections::BTreeSet<String>,
-        refresh_deletes: bool,
-    ) -> Result<()> {
-        if !refresh_deletes {
-            self.records.retain(|id, _| present.contains(id));
+
+    /// Record the SyncDone control's cookie and refreshDeletes flag.
+    fn finish(&mut self, cookie: Option<Vec<u8>>, refresh_deletes: bool) {
+        if cookie.is_some() {
+            self.cookie = cookie;
         }
-        let mut serials = std::collections::BTreeSet::new();
-        for record in self.records.values() {
-            if !serials.insert(&record.serial) {
-                return Err(SignError::Config(
-                    "duplicate certificate serial in source".into(),
-                ));
+        self.refresh_deletes = refresh_deletes;
+    }
+
+    /// Apply the staged exchange to the mirror and stamp syncrepl meta.
+    ///
+    /// Ops run in stream order (an Add followed by a Delete of the same
+    /// UUID still ends deleted), with consecutive same-kind ops coalesced
+    /// into one store call so a full refresh is one upsert. A rebuild
+    /// exchange (started cookie-less) clears the binding first, exactly as
+    /// the in-memory reducer cleared its staged records. In the
+    /// refreshPresent variant the population is pruned down to the present
+    /// set, exactly as the in-memory `records.retain` did.
+    fn apply(&self, store: &Store, binding: &str, resume: Option<&MirrorMeta>) -> Result<()> {
+        if self.rebuild {
+            // Initial refresh: rebuild from scratch. The old reducer
+            // cleared its staged records before the exchange; against the
+            // store the clear is staged with the rest so a failed exchange
+            // still leaves the previous population intact.
+            store.replace_population(binding, &[])?;
+        }
+        let mut upserts: Vec<MirrorRow> = Vec::new();
+        let mut deletes: Vec<String> = Vec::new();
+        let flush_deletes = |deletes: &mut Vec<String>| -> Result<()> {
+            if deletes.is_empty() {
+                return Ok(());
+            }
+            let ids: Vec<&str> = deletes.iter().map(String::as_str).collect();
+            store.delete_by_uuid(binding, &ids)?;
+            deletes.clear();
+            Ok(())
+        };
+        let flush_upserts = |upserts: &mut Vec<MirrorRow>| -> Result<()> {
+            if upserts.is_empty() {
+                return Ok(());
+            }
+            store.upsert_rows(binding, upserts)?;
+            upserts.clear();
+            Ok(())
+        };
+        for op in &self.ops {
+            match op {
+                SyncOp::Upsert(row) => {
+                    flush_deletes(&mut deletes)?;
+                    upserts.push(row.clone());
+                }
+                SyncOp::Delete(id) => {
+                    flush_upserts(&mut upserts)?;
+                    deletes.push(id.clone());
+                }
             }
         }
-        self.complete = true;
-        Ok(())
+        flush_upserts(&mut upserts)?;
+        flush_deletes(&mut deletes)?;
+
+        if !self.refresh_deletes {
+            store.retain_uuids(binding, &self.present)?;
+        }
+
+        // With present-pruning the present set *is* the population; with
+        // explicit deletes the delivered-row count is the cross-check.
+        let record_count = if self.refresh_deletes {
+            self.ops
+                .iter()
+                .filter(|op| matches!(op, SyncOp::Upsert(_)))
+                .count() as u64
+        } else {
+            self.present.len() as u64
+        };
+        store.set_meta(
+            binding,
+            &MirrorMeta {
+                feed_kind: "syncrepl".to_string(),
+                cursor: self.cookie.as_deref().map(encode_cursor),
+                complete: true,
+                last_sync: crate::source::unix_now()?,
+                // A syncrepl sync is not a reconciliation; carry the bound
+                // forward from whatever established it.
+                last_full_poll: resume.and_then(|meta| meta.last_full_poll),
+                record_count,
+            },
+        )
     }
 }
 
 pub struct DogtagSyncSource {
     config: DogtagSyncConfig,
-    state: Mutex<Checkpoint>,
+    /// The issuance mirror this source reads and writes — opened once per
+    /// binding by the caller (see [`crate::orchestrate`]) and shared with
+    /// the read-only serial query surface: one copy of truth.
+    store: Arc<Store>,
+    /// Serializes refreshes: `snapshot` is the sync trigger, and the batch
+    /// loop, on-demand signing, and urgent-revocation wakes all land here.
+    sync_lock: Mutex<()>,
+    /// Binding of the last successful sync or import — the binding
+    /// `is_authoritative_complete` answers for (the trait carries no CA).
+    last_binding: Mutex<Option<String>>,
+    /// Tests only: skip the directory sync in `refresh` so store-backed
+    /// serving can be pinned without a live directory.
+    #[cfg(test)]
+    offline: bool,
 }
 
 impl DogtagSyncSource {
-    pub fn new(config: DogtagSyncConfig) -> Self {
+    pub fn new(config: DogtagSyncConfig, store: Arc<Store>) -> Self {
         Self {
             config,
-            state: Mutex::new(Checkpoint::default()),
+            store,
+            sync_lock: Mutex::new(()),
+            last_binding: Mutex::new(None),
+            #[cfg(test)]
+            offline: false,
         }
     }
 
@@ -292,69 +502,118 @@ impl DogtagSyncSource {
         hex::encode(Sha256::digest(material))
     }
 
+    /// The retired JSON checkpoint path for `binding`
+    /// (`<cookie_path>.<binding>.json`) — the migration discovery path.
     fn checkpoint_path(&self, binding: &str) -> PathBuf {
         let mut path = self.config.cookie_path.as_os_str().to_os_string();
         path.push(format!(".{binding}.json"));
         PathBuf::from(path)
     }
 
-    fn refresh(&self, ca: &CaIdentity) -> Result<Checkpoint> {
-        let binding = self.binding(ca);
-        let path = self.checkpoint_path(&binding);
-        // Serialize refreshes and publish only after the complete checkpoint is durable.
-        let mut current = self
-            .state
+    /// Sync `binding` through the mirror and remember it as current.
+    ///
+    /// On first open of a binding — no mirror meta — a legacy JSON
+    /// checkpoint is imported first; a syncrepl checkpoint's cookie then
+    /// resumes the delta stream instead of re-bootstrapping.
+    fn refresh(&self, binding: &str) -> Result<()> {
+        // Serialize refreshes and publish only after the complete exchange
+        // is applied to the store.
+        let _guard = self
+            .sync_lock
             .lock()
             .map_err(|_| SignError::Config("source state lock poisoned".into()))?;
-        if current.binding != binding {
-            *current = load_checkpoint(&path, &binding).unwrap_or(Checkpoint {
-                version: 1,
-                binding: binding.clone(),
-                ..Default::default()
-            });
-        }
-        let candidate = current.clone();
-        let cfg = self.config.clone();
-        let result = std::thread::spawn(move || Self::do_sync(&cfg, candidate))
-            .join()
-            .map_err(|_| SignError::Config("malformed LDAP synchronization response".into()))?;
-        let staged = match result {
-            Ok(value) => value,
-            Err(SignError::Config(message)) if message == "syncRefreshRequired" => {
-                let cfg = self.config.clone();
-                let fresh = Checkpoint {
-                    version: 1,
-                    binding,
-                    ..Default::default()
-                };
-                std::thread::spawn(move || Self::do_sync(&cfg, fresh))
-                    .join()
-                    .map_err(|_| {
-                        SignError::Config("malformed LDAP synchronization response".into())
-                    })??
+        if self.store.get_meta(binding)?.is_none() {
+            if let Some(legacy) = load_legacy_checkpoint(&self.checkpoint_path(binding), binding) {
+                if import_legacy_checkpoint(&self.store, binding, &legacy)? {
+                    self.remember_binding(binding);
+                }
             }
-            Err(err) => return Err(err),
-        };
-        save_checkpoint(&path, &staged)?;
-        *current = staged.clone();
-        Ok(staged)
+        }
+        #[cfg(test)]
+        if self.offline {
+            return Ok(());
+        }
+        self.sync_binding(binding)?;
+        self.remember_binding(binding);
+        Ok(())
     }
 
-    fn do_sync(config: &DogtagSyncConfig, mut staged: Checkpoint) -> Result<Checkpoint> {
+    /// Dispatch one sync for `binding` on a dedicated thread (blocking LDAP
+    /// I/O off the caller), joining before returning so the per-source lock
+    /// serializes refreshes.
+    fn sync_binding(&self, binding: &str) -> Result<()> {
+        let resume = self.store.get_meta(binding)?;
+        let config = self.config.clone();
+        let store = self.store.clone();
+        let binding = binding.to_string();
+        let feed = self.config.feed;
+        std::thread::spawn(move || match feed {
+            FeedKind::Syncrepl => Self::run_syncrepl(&config, &binding, &store, resume.as_ref()),
+            FeedKind::Fullpoll => Self::do_full_poll(&config, &binding, &store),
+            // Tasks 4–5 implement these feeds; until then they are explicit
+            // configuration errors, never silent no-ops.
+            FeedKind::Changelog | FeedKind::Timestamp => {
+                Err(SignError::Config("feed not yet implemented".into()))
+            }
+        })
+        .join()
+        .map_err(|_| SignError::Config("malformed LDAP synchronization response".into()))?
+    }
+
+    fn remember_binding(&self, binding: &str) {
+        if let Ok(mut last) = self.last_binding.lock() {
+            *last = Some(binding.to_string());
+        }
+    }
+
+    /// Syncrepl dispatch with the `syncRefreshRequired` retry: the server
+    /// rejected the cookie, so restart from an initial refresh (resume
+    /// cleared) exactly once, as the checkpoint-based path did.
+    fn run_syncrepl(
+        config: &DogtagSyncConfig,
+        binding: &str,
+        store: &Store,
+        resume: Option<&MirrorMeta>,
+    ) -> Result<()> {
+        match Self::do_sync(config, binding, store, resume) {
+            Err(SignError::Config(message)) if message == "syncRefreshRequired" => {
+                Self::do_sync(config, binding, store, None)
+            }
+            result => result,
+        }
+    }
+
+    /// Run one RFC 4533 sync for `binding`, applying through the store.
+    ///
+    /// `resume` is the binding's current mirror meta: its cursor is the
+    /// sync cookie, and its `last_full_poll` carries across (a syncrepl
+    /// sync is not a reconciliation). `None` means a fresh binding — or the
+    /// `syncRefreshRequired` retry, which restarts from an initial refresh.
+    fn do_sync(
+        config: &DogtagSyncConfig,
+        binding: &str,
+        store: &Store,
+        resume: Option<&MirrorMeta>,
+    ) -> Result<()> {
         use ldap3::controls::{EntryState, SyncDone, SyncInfo, SyncState, parse_syncinfo};
         let mut conn = connect(&config.ldap_url, &config.tls, config.ca_cert.as_deref())?;
         conn.simple_bind(&config.bind_dn, &config.bind_password)
             .map_err(|e| SignError::Config(format!("LDAP bind: {e}")))?
             .success()
             .map_err(|e| SignError::Config(format!("LDAP bind: {e}")))?;
-        if staged.cookie.is_none() {
-            staged.records.clear();
-            staged.complete = false;
-        }
+        let mut batch = SyncBatch::new(crate::source::unix_now()?);
+        let start_cookie = resume
+            .and_then(|meta| meta.cursor.as_deref())
+            .and_then(decode_cursor);
+        // A cookie-less start is an initial refresh: the population is
+        // rebuilt from scratch rather than reconciled (the old reducer
+        // cleared its staged records here).
+        batch.rebuild = start_cookie.is_none();
+        batch.cookie = start_cookie;
         let control = ldap3::controls::RawControl {
             ctype: SYNC_REQUEST_OID.into(),
             crit: true,
-            val: Some(encode_sync_request(1, staged.cookie.as_deref())),
+            val: Some(encode_sync_request(1, batch.cookie.as_deref())),
         };
         let mut search = conn
             .with_controls(vec![control])
@@ -365,18 +624,17 @@ impl DogtagSyncSource {
                 DogtagSyncConfig::attrs(),
             )
             .map_err(|e| SignError::Config(format!("LDAP search: {e}")))?;
-        let mut present = std::collections::BTreeSet::new();
         while let Some(raw) = search
             .next()
             .map_err(|e| SignError::Config(format!("LDAP stream: {e}")))?
         {
             if raw.is_intermediate() {
                 match parse_syncinfo(raw) {
-                    SyncInfo::NewCookie(cookie) => staged.cookie = Some(cookie),
+                    SyncInfo::NewCookie(cookie) => batch.cookie = Some(cookie),
                     SyncInfo::RefreshDelete { cookie, .. }
                     | SyncInfo::RefreshPresent { cookie, .. } => {
                         if cookie.is_some() {
-                            staged.cookie = cookie;
+                            batch.cookie = cookie;
                         }
                     }
                     SyncInfo::SyncIdSet {
@@ -385,7 +643,7 @@ impl DogtagSyncSource {
                         sync_uuids,
                     } => {
                         if cookie.is_some() {
-                            staged.cookie = cookie;
+                            batch.cookie = cookie;
                         }
                         for uuid in sync_uuids {
                             if uuid.len() != 16 {
@@ -393,9 +651,9 @@ impl DogtagSyncSource {
                             }
                             let id = hex::encode(uuid);
                             if refresh_deletes {
-                                staged.records.remove(&id);
+                                batch.ops.push(SyncOp::Delete(id));
                             } else {
-                                present.insert(id);
+                                batch.present.insert(id);
                             }
                         }
                     }
@@ -418,7 +676,7 @@ impl DogtagSyncSource {
             } else {
                 None
             };
-            staged.apply_entry(state, record, &mut present)?;
+            batch.apply_entry(state, record)?;
         }
         let result = search.result();
         if result.rc == 4096 {
@@ -428,9 +686,9 @@ impl DogtagSyncSource {
             // unavailableCriticalExtension: this directory does not implement
             // RFC 4533 (389 DS, the Dogtag backend, uses a private replication
             // protocol and never advertises the Sync Request control). Fall
-            // back to rebuilding the checkpoint from a full plain search.
+            // back to rebuilding the mirror from a full plain search.
             let _ = conn.unbind();
-            return Self::do_full_poll(config, staged.binding);
+            return Self::do_full_poll(config, binding, store);
         }
         let result = result
             .success()
@@ -446,28 +704,24 @@ impl DogtagSyncSource {
             ));
         }
         let done = done[0].1.parse::<SyncDone>();
-        if done.cookie.is_some() {
-            staged.cookie = done.cookie;
-        }
-        staged.finish(&present, done.refresh_deletes)?;
         let _ = conn.unbind();
-        Ok(staged)
+        batch.finish(done.cookie, done.refresh_deletes);
+        batch.apply(store, binding, resume)
     }
 
-    /// Rebuild a checkpoint from a full plain search, for directories that do
-    /// not implement RFC 4533.
+    /// Rebuild the mirror population from a full plain search, for
+    /// directories that do not implement RFC 4533 and feeds configured as
+    /// `fullpoll`.
     ///
     /// The Sync Request control is the efficient path (server cookies, delta
     /// refreshes). When the directory cannot serve it — 389 DS never
     /// advertises the control — every batch interval instead reads the whole
-    /// certificate repository and rebuilds the record set from scratch.
+    /// certificate repository and reconciles the record set against it.
     /// Reading the full population keeps the source authoritative-complete:
     /// `good`, `revoked`, and `unknown` are all answered from this view, and
     /// revocations are reflected within one batch interval as before. The
     /// cost is a full poll per batch, which is negligible at lab scale.
-    /// Records are keyed by certificate serial (unique per CA, checked by
-    /// `Checkpoint::finish`) since no sync UUIDs are available.
-    fn do_full_poll(config: &DogtagSyncConfig, binding: String) -> Result<Checkpoint> {
+    fn do_full_poll(config: &DogtagSyncConfig, binding: &str, store: &Store) -> Result<()> {
         let mut conn = connect(&config.ldap_url, &config.tls, config.ca_cert.as_deref())?;
         conn.simple_bind(&config.bind_dn, &config.bind_password)
             .map_err(|e| SignError::Config(format!("LDAP bind: {e}")))?
@@ -483,45 +737,70 @@ impl DogtagSyncSource {
             .map_err(|e| SignError::Config(format!("LDAP search: {e}")))?
             .success()
             .map_err(|e| SignError::Config(format!("LDAP search: {e}")))?;
-        let mut staged = Checkpoint {
-            version: 1,
-            binding,
-            cookie: None,
-            records: BTreeMap::new(),
-            complete: false,
-        };
-        let mut present = std::collections::BTreeSet::new();
+        let _ = conn.unbind();
+        let mut records = Vec::with_capacity(entries.len());
         for entry in entries {
-            let search_entry = SearchEntry::construct(entry);
-            if let Some(record) = parse_cert_entry(&search_entry)? {
-                let id = hex::encode(&record.serial);
-                present.insert(id.clone());
-                staged.records.insert(id, record);
+            if let Some(record) = parse_cert_entry(&SearchEntry::construct(entry))? {
+                records.push(record);
             }
         }
-        staged.finish(&present, false)?;
-        let _ = conn.unbind();
-        Ok(staged)
+        apply_full_poll(store, binding, records)
     }
+}
+
+/// Apply a full-poll result set to the mirror: the population is replaced
+/// (value-diffing upsert plus delete of absent serials) and the binding's
+/// meta records the reconciliation. Split from the LDAP exchange so
+/// reconciliation behavior is testable without a directory.
+fn apply_full_poll(store: &Store, binding: &str, records: Vec<StoredRecord>) -> Result<()> {
+    let now = crate::source::unix_now()?;
+    let rows: Vec<MirrorRow> = records.iter().map(|r| r.to_row(None, now)).collect();
+    let record_count = rows.len() as u64;
+    store.replace_population(binding, &rows)?;
+    store.set_meta(
+        binding,
+        &MirrorMeta {
+            feed_kind: "fullpoll".to_string(),
+            cursor: None,
+            complete: true,
+            last_sync: now,
+            last_full_poll: Some(now),
+            record_count,
+        },
+    )
 }
 
 impl RevocationSource for DogtagSyncSource {
     fn snapshot(&self, ca: &CaIdentity) -> Result<StatusSnapshot> {
-        let state = self.refresh(ca)?;
+        let binding = self.binding(ca);
+        self.refresh(&binding)?;
+        let rows = self.store.snapshot_rows(&binding)?;
         let now = crate::source::unix_now()?;
-        let not_after = state
-            .records
-            .values()
-            .filter(|r| !r.excluded)
-            .filter_map(|r| r.not_after.map(|ts| (r.serial.clone(), ts)))
-            .collect();
+        let mut entries = BTreeMap::new();
+        let mut not_after = BTreeMap::new();
+        for row in rows {
+            let status = match row.status {
+                MirrorStatus::Good => CertificateStatus::Good,
+                MirrorStatus::Revoked {
+                    revoked_on,
+                    rev_reason,
+                } => CertificateStatus::Revoked {
+                    revocation_time: revoked_on,
+                    reason: rev_reason.and_then(crl_reason_from_u32),
+                },
+                // `snapshot_rows` filters excluded rows; a survivor is a
+                // store-contract violation, never something to serve.
+                MirrorStatus::Excluded => {
+                    return Err(SignError::Config("excluded row in mirror snapshot".into()));
+                }
+            };
+            if let Some(ts) = row.not_after {
+                not_after.insert(row.serial.clone(), ts);
+            }
+            entries.insert(row.serial, status);
+        }
         Ok(StatusSnapshot {
-            entries: state
-                .records
-                .values()
-                .filter(|r| !r.excluded)
-                .map(|r| (r.serial.clone(), r.status()))
-                .collect(),
+            entries,
             this_update: now,
             next_update: Some(
                 now.checked_add(86400)
@@ -546,7 +825,19 @@ impl RevocationSource for DogtagSyncSource {
         false
     }
     fn is_authoritative_complete(&self) -> bool {
-        self.state.lock().map(|s| s.complete).unwrap_or(false)
+        let binding = self
+            .last_binding
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone());
+        match binding {
+            Some(binding) => self
+                .store
+                .get_meta(&binding)
+                .map(|meta| meta.is_some_and(|m| m.complete))
+                .unwrap_or(false),
+            None => false,
+        }
     }
 }
 
@@ -716,47 +1007,57 @@ fn crl_reason_from_u32(code: u32) -> Option<CrlReason> {
     }
 }
 
-// ── Cookie persistence ───────────────────────────────────────────────────
+// ── Legacy checkpoint migration ──────────────────────────────────────────
 
-fn load_checkpoint(path: &Path, binding: &str) -> Option<Checkpoint> {
+/// Read a legacy JSON checkpoint for `binding`, rejecting foreign bindings,
+/// other format versions, incomplete states, and legacy cookie-only files
+/// (which carry no population and require reconstruction).
+fn load_legacy_checkpoint(path: &Path, binding: &str) -> Option<Checkpoint> {
     let state: Checkpoint = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
     (state.version == 1 && state.binding == binding && state.complete).then_some(state)
 }
 
-fn save_checkpoint(path: &Path, state: &Checkpoint) -> Result<()> {
-    use std::io::Write;
-    let parent = path.parent().unwrap_or(Path::new("."));
-    std::fs::create_dir_all(parent)
-        .map_err(|e| SignError::Config(format!("checkpoint directory: {e}")))?;
-    let temp = parent.join(format!(".hoike-sync-{}.tmp", uuid::Uuid::now_v7()));
-    let write = || -> Result<()> {
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options
-            .open(&temp)
-            .map_err(|e| SignError::Config(format!("checkpoint create: {e}")))?;
-        serde_json::to_writer(&mut file, state)
-            .map_err(|e| SignError::Config(format!("checkpoint encode: {e}")))?;
-        file.flush()
-            .and_then(|_| file.sync_all())
-            .map_err(|e| SignError::Config(format!("checkpoint sync: {e}")))?;
-        std::fs::rename(&temp, path)
-            .map_err(|e| SignError::Config(format!("checkpoint replace: {e}")))?;
-        std::fs::File::open(parent)
-            .and_then(|f| f.sync_all())
-            .map_err(|e| SignError::Config(format!("checkpoint directory sync: {e}")))?;
-        Ok(())
-    };
-    let result = write();
-    if result.is_err() {
-        let _ = std::fs::remove_file(temp);
+/// Import a legacy JSON checkpoint into the mirror for `binding`: rows via
+/// value-diffing upserts, feed position and completeness via `mirror_meta`.
+///
+/// A no-op when the binding already has meta — an initialized mirror is
+/// never clobbered by a stale checkpoint file, and import never deletes.
+/// Record keys are directory entryUUIDs only when the checkpoint carries a
+/// syncrepl cookie (the full-poll fallback keyed its records by serial
+/// hex), so cookie-less imports store no `entry_uuid` rather than a
+/// serial-hex impostor that later delete-by-uuid lookups could never match.
+/// Returns whether an import happened.
+fn import_legacy_checkpoint(store: &Store, binding: &str, legacy: &Checkpoint) -> Result<bool> {
+    if store.get_meta(binding)?.is_some() {
+        return Ok(false);
     }
-    result
+    let now = crate::source::unix_now()?;
+    let keyed_by_uuid = legacy.cookie.is_some();
+    let rows: Vec<MirrorRow> = legacy
+        .records
+        .iter()
+        .map(|(key, record)| record.to_row(keyed_by_uuid.then(|| key.clone()), now))
+        .collect();
+    let record_count = rows.len() as u64;
+    store.upsert_rows(binding, &rows)?;
+    store.set_meta(
+        binding,
+        &MirrorMeta {
+            feed_kind: if keyed_by_uuid {
+                "syncrepl"
+            } else {
+                "fullpoll"
+            }
+            .to_string(),
+            cursor: legacy.cookie.as_deref().map(encode_cursor),
+            complete: legacy.complete,
+            last_sync: now,
+            // The legacy format records no reconciliation timestamp.
+            last_full_poll: None,
+            record_count,
+        },
+    )?;
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -891,110 +1192,416 @@ mod tests {
             .insert("certStatus".into(), vec!["VALID".into()]);
         assert!(!parse_cert_entry(&entry).unwrap().unwrap().excluded);
     }
-    #[test]
-    fn checkpoint_restores_population_and_rejects_foreign_or_legacy_cookie() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("checkpoint");
-        let state = Checkpoint {
+    // ── Store-backed migration / sync tests ─────────────────────────────
+
+    fn open_store(dir: &std::path::Path) -> Store {
+        Store::open_sqlite(&dir.join("mirror.sqlite3")).unwrap()
+    }
+
+    fn stored_record(
+        serial: &[u8],
+        revoked: Option<(u64, Option<u32>)>,
+        excluded: bool,
+        not_after: Option<u64>,
+    ) -> StoredRecord {
+        StoredRecord {
+            serial: serial.to_vec(),
+            revoked,
+            excluded,
+            not_after,
+        }
+    }
+
+    fn legacy_checkpoint(
+        binding: &str,
+        cookie: Option<Vec<u8>>,
+        complete: bool,
+        records: Vec<(String, StoredRecord)>,
+    ) -> Checkpoint {
+        Checkpoint {
             version: 1,
-            binding: "source-a".into(),
-            cookie: Some(vec![1, 2]),
-            complete: true,
-            records: [(
-                "uuid".into(),
-                StoredRecord {
-                    serial: vec![42],
-                    revoked: Some((1, Some(1))),
-                    excluded: false,
-                    not_after: None,
-                },
-            )]
-            .into(),
-        };
-        save_checkpoint(&path, &state).unwrap();
-        let read = load_checkpoint(&path, "source-a").unwrap();
-        assert_eq!(read.cookie, state.cookie);
-        assert_eq!(read.records.len(), 1);
-        assert!(matches!(
-            read.records["uuid"].status(),
-            CertificateStatus::Revoked { .. }
-        ));
-        assert!(load_checkpoint(&path, "source-b").is_none());
-        std::fs::write(&path, b"legacy-cookie").unwrap();
-        assert!(load_checkpoint(&path, "source-a").is_none());
+            binding: binding.to_string(),
+            cookie,
+            records: records.into_iter().collect(),
+            complete,
+        }
+    }
+
+    /// Write a legacy checkpoint in the retired `save_checkpoint` format
+    /// (serde_json over the same struct — a byte-identical payload).
+    fn write_legacy_checkpoint(path: &Path, checkpoint: &Checkpoint) {
+        std::fs::write(path, serde_json::to_vec(checkpoint).unwrap()).unwrap();
+    }
+
+    fn test_config(cookie_path: &Path) -> DogtagSyncConfig {
+        DogtagSyncConfig {
+            ldap_url: "ldap://127.0.0.1:1".into(),
+            base_dn: "ou=certificateRepository,ou=ca,o=test".into(),
+            bind_dn: "cn=Directory Manager".into(),
+            bind_password: "secret".into(),
+            cookie_path: cookie_path.to_path_buf(),
+            filter: "(objectClass=certificateRecord)".into(),
+            tls: "none".into(),
+            ca_cert: None,
+            feed: FeedKind::Syncrepl,
+            reconcile_secs: None,
+            mirror_backend: "sqlite".into(),
+            mirror_dsn: None,
+        }
     }
 
     #[test]
-    fn sync_reducer_deletes_replaces_and_prunes_only_staged_state() {
+    fn legacy_checkpoint_imports_into_empty_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_store(dir.path());
+
+        // A fullpoll-produced legacy checkpoint (no cookie): one good, one
+        // revoked, one excluded record.
+        let path_a = dir.path().join("checkpoint-a");
+        write_legacy_checkpoint(
+            &path_a,
+            &legacy_checkpoint(
+                "source-a",
+                None,
+                true,
+                vec![
+                    (
+                        "2a".into(),
+                        stored_record(&[0x2a], None, false, Some(1_000_000_000)),
+                    ),
+                    (
+                        "2b".into(),
+                        stored_record(&[0x2b], Some((1, Some(1))), false, None),
+                    ),
+                    ("2c".into(), stored_record(&[0x2c], None, true, None)),
+                ],
+            ),
+        );
+        let legacy = load_legacy_checkpoint(&path_a, "source-a").unwrap();
+        assert!(import_legacy_checkpoint(&store, "source-a", &legacy).unwrap());
+
+        // Servable rows import with status and not_after; the excluded row
+        // is stored (point lookups see it) but filtered from enumeration.
+        let rows = store.snapshot_rows("source-a").unwrap();
+        assert_eq!(
+            rows.iter().map(|r| r.serial.clone()).collect::<Vec<_>>(),
+            vec![vec![0x2a], vec![0x2b]]
+        );
+        assert_eq!(rows[0].not_after, Some(1_000_000_000));
+        assert_eq!(
+            rows[1].status,
+            MirrorStatus::Revoked {
+                revoked_on: 1,
+                rev_reason: Some(1)
+            }
+        );
+        assert_eq!(
+            store
+                .point_lookup("source-a", &[0x2c])
+                .unwrap()
+                .unwrap()
+                .status,
+            MirrorStatus::Excluded
+        );
+        let meta = store.get_meta("source-a").unwrap().unwrap();
+        assert!(meta.complete, "imported completeness flag is preserved");
+        assert_eq!(meta.feed_kind, "fullpoll");
+        assert_eq!(meta.cursor, None);
+        assert_eq!(meta.record_count, 3);
+
+        // A syncrepl-produced legacy checkpoint (cookie present): record
+        // keys are directory entryUUIDs and must import as entry_uuid so
+        // delta deletes keep resolving; the cookie resumes the feed
+        // position.
+        let path_b = dir.path().join("checkpoint-b");
+        write_legacy_checkpoint(
+            &path_b,
+            &legacy_checkpoint(
+                "source-b",
+                Some(vec![9, 9]),
+                true,
+                vec![("uuid-1".into(), stored_record(&[0x0a], None, false, None))],
+            ),
+        );
+        let legacy = load_legacy_checkpoint(&path_b, "source-b").unwrap();
+        assert!(import_legacy_checkpoint(&store, "source-b", &legacy).unwrap());
+        let row = store.point_lookup("source-b", &[0x0a]).unwrap().unwrap();
+        assert_eq!(row.entry_uuid, Some("uuid-1".to_string()));
+        let meta = store.get_meta("source-b").unwrap().unwrap();
+        assert_eq!(meta.feed_kind, "syncrepl");
+        assert_eq!(meta.cursor, Some("syncrepl:0909".to_string()));
+
+        // An imported binding is never re-imported (the meta guard).
+        let legacy = load_legacy_checkpoint(&path_a, "source-a").unwrap();
+        assert!(!import_legacy_checkpoint(&store, "source-a", &legacy).unwrap());
+    }
+
+    #[test]
+    fn migration_is_noop_when_store_nonempty() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_store(dir.path());
+
+        // An initialized binding, as any successful sync leaves it: rows
+        // plus meta.
+        apply_full_poll(
+            &store,
+            "source-a",
+            vec![
+                stored_record(&[0x01], None, false, None),
+                stored_record(&[0x02], Some((9, None)), false, None),
+            ],
+        )
+        .unwrap();
+        let before_rows = store.snapshot_rows("source-a").unwrap();
+        let before_meta = store.get_meta("source-a").unwrap().unwrap();
+
+        // A legacy file for the same binding exists — it must not clobber.
+        let path = dir.path().join("checkpoint");
+        write_legacy_checkpoint(
+            &path,
+            &legacy_checkpoint(
+                "source-a",
+                None,
+                true,
+                vec![("ff".into(), stored_record(&[0xff], None, false, None))],
+            ),
+        );
+        let legacy = load_legacy_checkpoint(&path, "source-a").unwrap();
+        assert!(!import_legacy_checkpoint(&store, "source-a", &legacy).unwrap());
+
+        assert_eq!(store.snapshot_rows("source-a").unwrap(), before_rows);
+        assert_eq!(store.get_meta("source-a").unwrap().unwrap(), before_meta);
+        assert_eq!(store.point_lookup("source-a", &[0xff]).unwrap(), None);
+    }
+
+    #[test]
+    fn full_poll_replaces_population() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_store(dir.path());
+
+        apply_full_poll(
+            &store,
+            "ca",
+            vec![
+                stored_record(&[0x01], None, false, None),
+                stored_record(&[0x02], None, false, Some(2_000_000_000)),
+                stored_record(&[0x03], None, true, None),
+            ],
+        )
+        .unwrap();
+        let first = store.snapshot_rows("ca").unwrap();
+        assert_eq!(first.len(), 2, "excluded row is not servable");
+        let identical_changed_at = first[0].changed_at;
+
+        // Next poll: 0x01 value-identical, 0x02 revoked, 0x03 absent, 0x04
+        // new.
+        apply_full_poll(
+            &store,
+            "ca",
+            vec![
+                stored_record(&[0x01], None, false, None),
+                stored_record(&[0x02], Some((55, Some(1))), false, Some(2_000_000_000)),
+                stored_record(&[0x04], None, false, None),
+            ],
+        )
+        .unwrap();
+
+        let rows = store.snapshot_rows("ca").unwrap();
+        assert_eq!(
+            rows.iter().map(|r| r.serial.clone()).collect::<Vec<_>>(),
+            vec![vec![0x01], vec![0x02], vec![0x04]],
+            "absent serials are deleted, changed rows updated"
+        );
+        assert_eq!(
+            rows[1].status,
+            MirrorStatus::Revoked {
+                revoked_on: 55,
+                rev_reason: Some(1)
+            }
+        );
+        // The value-identical row's changed_at is untouched even though the
+        // poll stamped a later time on the input.
+        assert_eq!(rows[0].changed_at, identical_changed_at);
+
+        let meta = store.get_meta("ca").unwrap().unwrap();
+        assert_eq!(meta.feed_kind, "fullpoll");
+        assert!(meta.complete);
+        assert!(meta.last_full_poll.is_some());
+        assert_eq!(meta.record_count, 3);
+    }
+
+    #[test]
+    fn syncrepl_present_pruning_via_store() {
         use ldap3::controls::{EntryState, SyncState};
-        let record = |n| StoredRecord {
-            serial: vec![n],
-            revoked: None,
-            excluded: false,
-            not_after: None,
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_store(dir.path());
+
+        let state = |st: EntryState, uuid: [u8; 16]| SyncState {
+            state: st,
+            entry_uuid: uuid.to_vec(),
+            cookie: None,
         };
-        let mut initial = Checkpoint::default();
-        initial.records.insert(hex::encode([1; 16]), record(1));
-        initial.records.insert(hex::encode([2; 16]), record(2));
-        let mut staged = initial.clone();
-        let mut present = Default::default();
-        staged
-            .apply_entry(
-                SyncState {
-                    state: EntryState::Delete,
-                    entry_uuid: vec![1; 16],
-                    cookie: None,
-                },
-                None,
-                &mut present,
-            )
+        let record = |n: u8| stored_record(&[n], None, false, None);
+
+        // Initial refresh: uuids A and B added.
+        let mut batch = SyncBatch::new(1_000);
+        batch
+            .apply_entry(state(EntryState::Add, [1; 16]), Some(record(1)))
             .unwrap();
-        assert_eq!(staged.records.len(), 1);
-        assert_eq!(initial.records.len(), 2);
-        staged
-            .apply_entry(
-                SyncState {
-                    state: EntryState::Modify,
-                    entry_uuid: vec![2; 16],
-                    cookie: None,
-                },
-                Some(StoredRecord {
-                    excluded: true,
-                    ..record(2)
-                }),
-                &mut present,
-            )
+        batch
+            .apply_entry(state(EntryState::Add, [2; 16]), Some(record(2)))
             .unwrap();
-        assert!(staged.records.values().all(|r| r.excluded));
-        staged
-            .apply_entry(
-                SyncState {
-                    state: EntryState::Present,
-                    entry_uuid: vec![2; 16],
-                    cookie: None,
-                },
-                None,
-                &mut present,
-            )
+        batch.finish(None, false);
+        batch.apply(&store, "ca", None).unwrap();
+        assert_eq!(store.snapshot_rows("ca").unwrap().len(), 2);
+
+        // refreshPresent batch: A re-presented, C added then explicitly
+        // deleted (stream order), B absent — pruned by the present set.
+        let mut batch = SyncBatch::new(2_000);
+        batch
+            .apply_entry(state(EntryState::Present, [1; 16]), None)
             .unwrap();
-        staged.finish(&present, false).unwrap();
-        assert_eq!(staged.records.len(), 1);
-        let mut staged = initial.clone();
-        staged
-            .apply_entry(
-                SyncState {
-                    state: EntryState::Present,
-                    entry_uuid: vec![1; 16],
-                    cookie: None,
-                },
-                None,
-                &mut std::collections::BTreeSet::new(),
-            )
+        batch
+            .apply_entry(state(EntryState::Add, [3; 16]), Some(record(3)))
             .unwrap();
-        staged
-            .finish(&[hex::encode([1; 16])].into(), false)
+        batch
+            .apply_entry(state(EntryState::Delete, [3; 16]), None)
             .unwrap();
-        assert_eq!(staged.records.len(), 1);
-        assert_eq!(initial.records.len(), 2);
+        batch.finish(Some(vec![9, 9]), false);
+        batch.apply(&store, "ca", None).unwrap();
+
+        let rows = store.snapshot_rows("ca").unwrap();
+        assert_eq!(
+            rows.iter().map(|r| r.serial.clone()).collect::<Vec<_>>(),
+            vec![vec![0x01]],
+            "B pruned by retain_uuids; C added then deleted"
+        );
+        let meta = store.get_meta("ca").unwrap().unwrap();
+        assert_eq!(meta.feed_kind, "syncrepl");
+        assert_eq!(meta.cursor, Some("syncrepl:0909".to_string()));
+        assert!(meta.complete);
+
+        // refreshDeletes variant: deletions were explicit, so nothing is
+        // pruned — A survives without being re-presented.
+        let mut batch = SyncBatch::new(3_000);
+        batch
+            .apply_entry(state(EntryState::Add, [4; 16]), Some(record(4)))
+            .unwrap();
+        batch.finish(None, true);
+        batch.apply(&store, "ca", None).unwrap();
+        let rows = store.snapshot_rows("ca").unwrap();
+        assert_eq!(
+            rows.iter().map(|r| r.serial.clone()).collect::<Vec<_>>(),
+            vec![vec![0x01], vec![0x04]]
+        );
+
+        // A rebuild exchange (started cookie-less — initial refresh or the
+        // syncRefreshRequired retry) clears the population before applying,
+        // so rows it does not re-deliver are gone even under the
+        // refreshDeletes variant.
+        let mut batch = SyncBatch::new(4_000);
+        batch.rebuild = true;
+        batch
+            .apply_entry(state(EntryState::Add, [5; 16]), Some(record(5)))
+            .unwrap();
+        batch.finish(Some(vec![1]), true);
+        batch.apply(&store, "ca", None).unwrap();
+        let rows = store.snapshot_rows("ca").unwrap();
+        assert_eq!(
+            rows.iter().map(|r| r.serial.clone()).collect::<Vec<_>>(),
+            vec![vec![0x05]]
+        );
+        let meta = store.get_meta("ca").unwrap().unwrap();
+        assert_eq!(meta.cursor, Some("syncrepl:01".to_string()));
+    }
+
+    #[test]
+    fn snapshot_reads_from_store_not_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(open_store(dir.path()));
+        let mut source =
+            DogtagSyncSource::new(test_config(&dir.path().join("checkpoint")), store.clone());
+        // Skip the directory sync: pin the store-backed serving path
+        // without a live directory.
+        source.offline = true;
+        let ca = CaIdentity {
+            label: "test".into(),
+            issuer_name_der: b"name".to_vec(),
+            issuer_key_bytes: b"key".to_vec(),
+        };
+        let binding = source.binding(&ca);
+
+        apply_full_poll(
+            &store,
+            &binding,
+            vec![
+                stored_record(&[0x01], None, false, Some(1_000_000_000)),
+                stored_record(&[0x02], Some((7, Some(1))), false, None),
+                stored_record(&[0x03], None, true, None),
+            ],
+        )
+        .unwrap();
+
+        let snap = source.snapshot(&ca).unwrap();
+        assert_eq!(snap.entries.len(), 2, "excluded row is not served");
+        assert!(matches!(snap.entries[&vec![0x01]], CertificateStatus::Good));
+        assert!(matches!(
+            snap.entries[&vec![0x02]],
+            CertificateStatus::Revoked {
+                revocation_time: 7,
+                ..
+            }
+        ));
+        assert_eq!(snap.not_after.get(&vec![0x01]), Some(&1_000_000_000));
+        assert!(!snap.not_after.contains_key(&vec![0x02]));
+
+        // Mutating the store behind the source's back changes the served
+        // snapshot — there is no in-memory copy of the population.
+        apply_full_poll(
+            &store,
+            &binding,
+            vec![stored_record(&[0x01], None, false, None)],
+        )
+        .unwrap();
+        let snap = source.snapshot(&ca).unwrap();
+        assert_eq!(snap.entries.len(), 1);
+    }
+
+    #[test]
+    fn load_legacy_checkpoint_rejects_foreign_incomplete_and_cookie_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("checkpoint");
+        let state = legacy_checkpoint(
+            "source-a",
+            Some(vec![1, 2]),
+            true,
+            vec![(
+                "uuid".into(),
+                stored_record(&[42], Some((1, Some(1))), false, None),
+            )],
+        );
+        write_legacy_checkpoint(&path, &state);
+        let read = load_legacy_checkpoint(&path, "source-a").unwrap();
+        assert_eq!(read.cookie, state.cookie);
+        assert_eq!(read.records.len(), 1);
+        assert_eq!(read.records["uuid"].serial, vec![42]);
+
+        // A foreign binding never migrates into this source's state.
+        assert!(load_legacy_checkpoint(&path, "source-b").is_none());
+
+        // Incomplete states were not honestly earned; they do not migrate.
+        write_legacy_checkpoint(
+            &path,
+            &Checkpoint {
+                complete: false,
+                ..state.clone()
+            },
+        );
+        assert!(load_legacy_checkpoint(&path, "source-a").is_none());
+
+        // Legacy cookie-only files carry no population and require
+        // reconstruction.
+        std::fs::write(&path, b"legacy-cookie").unwrap();
+        assert!(load_legacy_checkpoint(&path, "source-a").is_none());
     }
 }
