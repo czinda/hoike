@@ -1,11 +1,19 @@
 //! RFC 4533 Content Synchronization (syncrepl) source adapter for 389 DS.
 //!
 //! Connects to Dogtag PKI's 389 Directory Server backend and synchronizes
-//! the certificate repository via LDAP feeds. The first call performs
-//! a full **refresh** (one-time enumeration of every `certificateRecord`).
-//! Subsequent calls send the stored **sync cookie** so the directory returns
-//! only entries that changed — making steady-state cost proportional to
-//! issuance and revocation rate, not population size.
+//! the certificate repository via LDAP feeds — [`FeedKind`] selects the
+//! feed: syncrepl (the original path, cookie-resumed), the retro
+//! changelog (`cn=changelog`, changenumber-resumed, the only incremental
+//! feed that sees deletes), `modifyTimestamp` searches, or full polls.
+//! This module's syncrepl description below is the original; the changelog
+//! feed applies the same mirror discipline with gap detection over the
+//! directory-global changenumber stream (a trimmed or non-contiguous
+//! history forces a full-poll reconciliation, never a silent skip). The
+//! first call performs a full **refresh** (one-time enumeration of every
+//! `certificateRecord`). Subsequent calls send the stored **sync cookie**
+//! so the directory returns only entries that changed — making
+//! steady-state cost proportional to issuance and revocation rate, not
+//! population size.
 //!
 //! Issued-serial state and feed position persist in the SQL issuance mirror
 //! ([`crate::mirror::Store`]): each exchange stages its effect off the wire
@@ -46,7 +54,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use ldap3::{LdapConn, LdapConnSettings, Scope, SearchEntry};
+use ldap3::{LdapConn, LdapConnSettings, Scope, SearchEntry, SearchOptions};
 
 use x509_cert::ext::pkix::CrlReason;
 
@@ -77,11 +85,11 @@ fn encode_sync_request(_mode: u8, cookie: Option<&[u8]>) -> Vec<u8> {
 /// Which change feed populates a source's issuance mirror.
 ///
 /// Defaults to [`FeedKind::Changelog`] when configuration omits `feed`.
-/// `Changelog` is not implemented yet (Task 5); its dispatch arm rejects
-/// as a configuration error rather than silently doing nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FeedKind {
     /// 389 DS retro changelog (`cn=changelog`) — incremental, sees deletes.
+    /// Gap detection (trimmed history) falls back to a full-poll
+    /// reconciliation for that sync, never a silent skip.
     Changelog,
     /// `(modifyTimestamp>=cursor)` search — incremental, cannot see
     /// deletes; the delete view is bounded by `reconcile_secs` full-poll
@@ -245,7 +253,7 @@ struct Checkpoint {
     records: BTreeMap<String, StoredRecord>,
     complete: bool,
 }
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize, Debug, PartialEq)]
 struct StoredRecord {
     serial: Vec<u8>,
     revoked: Option<(u64, Option<u32>)>,
@@ -615,9 +623,7 @@ impl DogtagSyncSource {
                 Self::do_timestamp_sync(&config, &binding, &store, resume.as_ref())
             }
             FeedKind::Fullpoll => Self::do_full_poll(&config, &binding, &store),
-            // Task 5 implements the changelog feed; until then it is an
-            // explicit configuration error, never a silent no-op.
-            FeedKind::Changelog => Err(SignError::Config("feed not yet implemented".into())),
+            FeedKind::Changelog => Self::run_changelog(&config, &binding, &store, resume.as_ref()),
         })
         .join()
         .map_err(|_| SignError::Config("malformed LDAP synchronization response".into()))?
@@ -790,23 +796,8 @@ impl DogtagSyncSource {
             .map_err(|e| SignError::Config(format!("LDAP bind: {e}")))?
             .success()
             .map_err(|e| SignError::Config(format!("LDAP bind: {e}")))?;
-        let (entries, _refs) = conn
-            .search(
-                &config.base_dn,
-                Scope::Subtree,
-                &config.filter,
-                DogtagSyncConfig::attrs(),
-            )
-            .map_err(|e| SignError::Config(format!("LDAP search: {e}")))?
-            .success()
-            .map_err(|e| SignError::Config(format!("LDAP search: {e}")))?;
+        let records = read_full_population(&mut conn, config)?;
         let _ = conn.unbind();
-        let mut records = Vec::with_capacity(entries.len());
-        for entry in entries {
-            if let Some(record) = parse_cert_entry(&SearchEntry::construct(entry))? {
-                records.push(record);
-            }
-        }
         apply_full_poll(store, binding, records)
     }
 
@@ -908,6 +899,106 @@ impl DogtagSyncSource {
             },
         )
     }
+
+    /// Changelog dispatch with the feed-failure fallback: any failure of
+    /// the incremental path (detected gap, LDAP error) runs the full-poll
+    /// reconciliation for this sync, which re-establishes the cursor the
+    /// deltas then resume from — matching Task 3's in-dispatch fallback.
+    fn run_changelog(
+        config: &DogtagSyncConfig,
+        binding: &str,
+        store: &Store,
+        resume: Option<&MirrorMeta>,
+    ) -> Result<()> {
+        match Self::do_changelog_sync(config, binding, store, resume) {
+            Err(_) => Self::reconcile_changelog(config, binding, store, resume),
+            Ok(()) => Ok(()),
+        }
+    }
+
+    /// Run one retro changelog sync for `binding`.
+    ///
+    /// Deltas read `(&(objectclass=changelogentry)(changenumber>=cursor+1))`
+    /// under `cn=changelog` in ascending, capped batches (looped until
+    /// caught up) and apply through [`apply_changelog_batch`]. The
+    /// changenumber stream is directory-global and contiguous, so gap
+    /// detection runs over the *unfiltered* stream — entries outside this
+    /// binding's base are skipped by [`resolve_changelog_entries`] but
+    /// still advance the cursor. A binding without a changelog cursor
+    /// (fresh, legacy-imported, or a foreign feed's cursor) establishes
+    /// one through [`Self::reconcile_changelog`] first.
+    fn do_changelog_sync(
+        config: &DogtagSyncConfig,
+        binding: &str,
+        store: &Store,
+        resume: Option<&MirrorMeta>,
+    ) -> Result<()> {
+        let cursor = resume
+            .and_then(|meta| meta.cursor.as_deref())
+            .and_then(parse_changenumber);
+        let Some(cursor) = cursor else {
+            return Self::reconcile_changelog(config, binding, store, resume);
+        };
+        let mut conn = connect(&config.ldap_url, &config.tls, config.ca_cert.as_deref())?;
+        conn.simple_bind(&config.bind_dn, &config.bind_password)
+            .map_err(|e| SignError::Config(format!("LDAP bind: {e}")))?
+            .success()
+            .map_err(|e| SignError::Config(format!("LDAP bind: {e}")))?;
+        let mut cursor = cursor;
+        loop {
+            let batch = read_changelog(&mut conn, Some(&cursor.to_string()))?;
+            let Some(last) = batch.entries.last() else {
+                // An empty delta is caught up only if the directory still
+                // retains history at our cursor; otherwise the missing
+                // entries were trimmed and this is a gap, not a success.
+                if changelog_empty_delta_gap(cursor, changelog_retains_history(&mut conn, cursor)?)
+                {
+                    return Err(SignError::Config(format!(
+                        "{CHANGELOG_GAP}: directory retains no history at changenumber {cursor}"
+                    )));
+                }
+                return Ok(());
+            };
+            changelog_batch_gap(&batch.entries, cursor)?;
+            let ops = resolve_changelog_entries(&batch.entries, &config.base_dn, |dn| {
+                fetch_target_entry(&mut conn, dn)
+            })?;
+            // The cursor covers the whole batch — including entries
+            // outside this binding's base, which were processed as no-ops.
+            apply_changelog_batch(store, binding, &ops, last.changenumber, resume)?;
+            cursor = last.changenumber;
+            if batch.entries.len() < CHANGELOG_BATCH_CAP as usize {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Full-poll reconciliation for the changelog feed: read the
+    /// directory's max changenumber BEFORE the poll, rebuild the
+    /// population, and apply with Task 3's rebuild ordering — the feed
+    /// position degrades before the clear, and the durable cursor is
+    /// written only after the population is reconciled. Serves both the
+    /// migration (a cursor-less binding) and the gap/failure fallback.
+    fn reconcile_changelog(
+        config: &DogtagSyncConfig,
+        binding: &str,
+        store: &Store,
+        resume: Option<&MirrorMeta>,
+    ) -> Result<()> {
+        let mut conn = connect(&config.ldap_url, &config.tls, config.ca_cert.as_deref())?;
+        conn.simple_bind(&config.bind_dn, &config.bind_password)
+            .map_err(|e| SignError::Config(format!("LDAP bind: {e}")))?
+            .success()
+            .map_err(|e| SignError::Config(format!("LDAP bind: {e}")))?;
+        // Max changenumber BEFORE the poll: every change with a
+        // changenumber <= this value happened before the enumeration and
+        // is therefore in its results, so deltas from cursor+1 re-deliver
+        // at most (idempotently) — never skip.
+        let max_changenumber = read_max_changenumber(&mut conn)?;
+        let records = read_full_population(&mut conn, config)?;
+        let _ = conn.unbind();
+        apply_changelog_reconciliation(store, binding, records, max_changenumber, resume)
+    }
 }
 
 /// Apply a full-poll result set to the mirror: the population is replaced
@@ -1006,6 +1097,588 @@ fn entry_modify_timestamp(entry: &SearchEntry) -> Result<u64> {
         .ok_or_else(|| SignError::Config("entry has no modifyTimestamp".into()))?;
     unix_from_generalized_time(value)
         .ok_or_else(|| SignError::Config(format!("invalid modifyTimestamp {value:?}")))
+}
+
+// ── Retro changelog feed (389 DS) ────────────────────────────────────────
+
+/// Base of the 389 DS retro changelog (the plugin's default suffix).
+const CHANGELOG_BASE_DN: &str = "cn=changelog";
+
+/// Batch cap for changelog reads: at most this many entries per search,
+/// looped until caught up so neither memory nor a single directory read is
+/// unbounded.
+const CHANGELOG_BATCH_CAP: i32 = 5000;
+
+/// Sentinel prefix of gap errors — the condition the changelog dispatcher
+/// (and every feed failure) answers with a full-poll reconciliation.
+const CHANGELOG_GAP: &str = "changelog gap";
+
+/// Attributes requested from a changelog entry.
+fn changelog_attrs() -> Vec<&'static str> {
+    vec![
+        "changenumber",
+        "changetype",
+        "targetdn",
+        "targetuniqueid",
+        "changetime",
+    ]
+}
+
+/// The change an entry records against its target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChangeType {
+    Add,
+    Modify,
+    Delete,
+}
+
+/// One parsed retro changelog entry (`cn=<changenumber>,cn=changelog`).
+#[derive(Debug, Clone, PartialEq)]
+struct ChangelogEntry {
+    changenumber: u64,
+    changetype: ChangeType,
+    /// DN of the directory entry the change applies to.
+    target_dn: String,
+    /// The target's entryUUID, when the changelog supplies it.
+    targetuniqueid: Option<String>,
+    /// `changetime` as unix seconds — the upsert stamp for changelog rows.
+    changetime: u64,
+}
+
+/// One capped read of retro changelog entries ([`read_changelog`]'s
+/// result), ascending by `changenumber`.
+struct ChangelogBatch {
+    entries: Vec<ChangelogEntry>,
+}
+
+/// A changelog entry's staged effect on the mirror, resolved off the wire.
+#[derive(Debug, Clone, PartialEq)]
+enum ChangelogOp {
+    /// add/modify whose target is live: upsert the re-fetched record,
+    /// stamped with the entry's `changetime`. `target_dn` drives the
+    /// clone-misconfiguration guard in [`resolve_changelog_entries`].
+    Upsert {
+        target_dn: String,
+        uuid: Option<String>,
+        record: StoredRecord,
+        changed_at: u64,
+    },
+    /// delete (or an add/modify whose target is gone) by the target's
+    /// entryUUID.
+    DeleteUuid(String),
+    /// delete without a uuid, by the serial parsed from the target DN's
+    /// RDN.
+    DeleteSerial(SerialBytes),
+}
+
+/// Parse a `cn=changelog` search entry. Malformed entries (missing
+/// changenumber/targetdn/changetime, an unsupported changetype) fail the
+/// exchange — the feed falls back to a reconciliation — rather than being
+/// skipped, which could silently miss a change.
+fn parse_changelog_entry(entry: &SearchEntry) -> Result<ChangelogEntry> {
+    let attr = |name: &str| {
+        entry
+            .attrs
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .and_then(|(_, values)| {
+                if values.len() == 1 {
+                    values.first().map(String::as_str)
+                } else {
+                    None
+                }
+            })
+    };
+    let changenumber = attr("changenumber")
+        .and_then(|s| s.parse::<u64>().ok())
+        .ok_or_else(|| SignError::Config("changelog entry has no valid changenumber".into()))?;
+    let changetype = match attr("changetype").ok_or_else(|| {
+        SignError::Config(format!("changelog entry {changenumber} has no changetype"))
+    })? {
+        "add" => ChangeType::Add,
+        "modify" => ChangeType::Modify,
+        "delete" => ChangeType::Delete,
+        other => {
+            return Err(SignError::Config(format!(
+                "changelog entry {changenumber} has unsupported changetype {other:?}"
+            )));
+        }
+    };
+    let target_dn = attr("targetdn").ok_or_else(|| {
+        SignError::Config(format!("changelog entry {changenumber} has no targetdn"))
+    })?;
+    let targetuniqueid = attr("targetuniqueid").map(str::to_string);
+    // The retro changelog's changetime is GeneralizedTime; reuse the
+    // strict parser so an unparsable stamp never silently degrades.
+    let changetime = attr("changetime")
+        .and_then(unix_from_generalized_time)
+        .ok_or_else(|| {
+            SignError::Config(format!(
+                "changelog entry {changenumber} has invalid changetime"
+            ))
+        })?;
+    Ok(ChangelogEntry {
+        changenumber,
+        changetype,
+        target_dn: target_dn.to_string(),
+        targetuniqueid,
+        changetime,
+    })
+}
+
+/// Parse a [`MirrorMeta`] cursor as a decimal changenumber; any other
+/// cursor (a foreign feed's, or corruption) yields `None`, which routes
+/// the binding through the reconciliation instead of resuming garbage.
+fn parse_changenumber(cursor: &str) -> Option<u64> {
+    cursor.parse::<u64>().ok()
+}
+
+/// Gap rule one: a delivered batch must start exactly at `cursor + 1`.
+///
+/// The changenumber stream is contiguous, so a successful read that starts
+/// after our cursor means the entries in between were trimmed (or lost) —
+/// a gap, never a success. The empty-batch side of gap detection is
+/// [`changelog_empty_delta_gap`]; the caller handles it before calling
+/// this on the next non-empty batch.
+fn changelog_batch_gap(entries: &[ChangelogEntry], cursor: u64) -> Result<()> {
+    let Some(first) = entries.first() else {
+        return Ok(());
+    };
+    let expected = cursor
+        .checked_add(1)
+        .ok_or_else(|| SignError::Config("changelog cursor overflow".into()))?;
+    if first.changenumber != expected {
+        return Err(SignError::Config(format!(
+            "{CHANGELOG_GAP}: first changenumber {} after cursor {cursor} (expected {expected})",
+            first.changenumber
+        )));
+    }
+    Ok(())
+}
+
+/// Gap rule two (the empty-delta side): an empty delta means "caught up"
+/// only if the directory still retains history at our cursor — otherwise
+/// the missing entries may have been trimmed away, and an empty read
+/// proves nothing. `retains_history_at_cursor` is the result of the
+/// `(changenumber<=cursor)` probe. Cursor 0 holds the entire log
+/// trivially: there is no history below it to lose.
+fn changelog_empty_delta_gap(cursor: u64, retains_history_at_cursor: bool) -> bool {
+    cursor > 0 && !retains_history_at_cursor
+}
+
+/// Is `target_dn` strictly under `base_dn` (a proper DN-suffix match)?
+/// The retro changelog covers the whole DIT; only entries under the CA's
+/// certificate repository concern this binding. The base entry itself is
+/// out of scope. Components are compared trimmed and case-insensitively —
+/// LDAP permits optional separator whitespace and DN case variance, and a
+/// normalization mismatch here would silently skip real changes.
+fn dn_under_base(target_dn: &str, base_dn: &str) -> bool {
+    let lower = |dn: &str| -> Vec<String> {
+        dn.split(',')
+            .map(|component| component.trim().to_ascii_lowercase())
+            .collect()
+    };
+    let target = lower(target_dn);
+    let base = lower(base_dn);
+    target.len() > base.len() && target[target.len() - base.len()..] == base[..]
+}
+
+/// Parse the serial from a changelog target DN's first RDN
+/// (`cn=<decimal-or-hex-serial>`), reusing the certificate-entry serial
+/// parsers. A delete whose target resolves to neither a uuid nor a serial
+/// cannot identify the row to remove and is a hard error (fail-closed),
+/// not a skip.
+fn serial_from_target_dn(target_dn: &str) -> Result<SerialBytes> {
+    let rdn = target_dn.split(',').next().unwrap_or(target_dn);
+    let value = rdn
+        .split_once('=')
+        .filter(|(attr, _)| attr.trim().eq_ignore_ascii_case("cn"))
+        .map(|(_, value)| value.trim())
+        .ok_or_else(|| {
+            SignError::Config(format!("changelog target {target_dn:?} has no cn RDN"))
+        })?;
+    parse_decimal_serial(value)
+        .or_else(|| parse_hex_serial(value))
+        .ok_or_else(|| {
+            SignError::Config(format!(
+                "changelog target {target_dn:?} has no parsable serial"
+            ))
+        })
+}
+
+/// Resolve parsed changelog entries to mirror ops by fetching target DNs.
+///
+/// Entries whose `targetdn` is not under `base_dn` are skipped — their
+/// changenumbers still advance the cursor, and gap detection runs over the
+/// unfiltered stream, so skipping them never hides a gap. Multiple entries
+/// for one target collapse to the last: every fetch returns the target's
+/// *current* state, so replaying intermediate states would write the same
+/// row with a stale `changed_at`. Two different targets sharing one serial
+/// is a clone misconfiguration whose store key would coalesce
+/// last-write-wins, and rejects the whole batch before any write — the
+/// same guard the syncrepl and timestamp batches run.
+fn resolve_changelog_entries(
+    entries: &[ChangelogEntry],
+    base_dn: &str,
+    mut fetch_target: impl FnMut(&str) -> Result<Option<StoredRecord>>,
+) -> Result<Vec<ChangelogOp>> {
+    // Last entry per in-scope target, by position.
+    let mut last_position: BTreeMap<&str, usize> = BTreeMap::new();
+    for (position, entry) in entries.iter().enumerate() {
+        if dn_under_base(&entry.target_dn, base_dn) {
+            last_position.insert(entry.target_dn.as_str(), position);
+        }
+    }
+    let mut ops = Vec::with_capacity(last_position.len());
+    // Serial → the target DN that carried it, for the clone guard.
+    let mut target_by_serial: BTreeMap<SerialBytes, String> = BTreeMap::new();
+    for (position, entry) in entries.iter().enumerate() {
+        if last_position.get(entry.target_dn.as_str()) != Some(&position) {
+            continue; // superseded by a later entry for the same target
+        }
+        let delete = |entry: &ChangelogEntry| -> Result<ChangelogOp> {
+            if let Some(uuid) = &entry.targetuniqueid {
+                return Ok(ChangelogOp::DeleteUuid(uuid.clone()));
+            }
+            let serial = serial_from_target_dn(&entry.target_dn)?;
+            Ok(ChangelogOp::DeleteSerial(serial))
+        };
+        let op = match entry.changetype {
+            ChangeType::Add | ChangeType::Modify => match fetch_target(&entry.target_dn)? {
+                // An absent target is a delete: the certificate is no
+                // longer at the directory, whatever the entry said.
+                Some(record) => ChangelogOp::Upsert {
+                    target_dn: entry.target_dn.clone(),
+                    uuid: entry.targetuniqueid.clone(),
+                    record,
+                    changed_at: entry.changetime,
+                },
+                None => delete(entry)?,
+            },
+            ChangeType::Delete => delete(entry)?,
+        };
+        let carried_by = match &op {
+            ChangelogOp::Upsert {
+                target_dn,
+                uuid: _,
+                record,
+                changed_at: _,
+            } => (record.serial.clone(), target_dn.clone()),
+            // A serial-delete participates in the same guard: the same
+            // serial reported for two different targets is the same
+            // misconfiguration. Deletes by uuid carry no serial and
+            // cannot be checked.
+            ChangelogOp::DeleteSerial(serial) => (serial.clone(), entry.target_dn.clone()),
+            ChangelogOp::DeleteUuid(_) => {
+                ops.push(op);
+                continue;
+            }
+        };
+        if let Some(other) = target_by_serial.get(&carried_by.0) {
+            if *other != carried_by.1 {
+                return Err(SignError::Config(format!(
+                    "duplicate certificate serial {} in source",
+                    hex::encode(&carried_by.0)
+                )));
+            }
+        } else {
+            target_by_serial.insert(carried_by.0, carried_by.1);
+        }
+        ops.push(op);
+    }
+    Ok(ops)
+}
+
+/// Read one capped batch of retro changelog entries.
+///
+/// Searches under `cn=changelog` for `changenumber >= cursor + 1` (all
+/// retained entries when `cursor` is `None`), capped at
+/// [`CHANGELOG_BATCH_CAP`] entries — the caller loops until caught up.
+/// Entries are sorted ascending by changenumber so the gap rules see the
+/// stream order even if the server did not deliver it.
+fn read_changelog(conn: &mut LdapConn, cursor: Option<&str>) -> Result<ChangelogBatch> {
+    let filter = match cursor {
+        None => "(objectclass=changelogentry)".to_string(),
+        Some(cursor) => {
+            let from = parse_changenumber(cursor)
+                .and_then(|cn| cn.checked_add(1))
+                .ok_or_else(|| SignError::Config(format!("invalid changelog cursor {cursor:?}")))?;
+            format!("(&(objectclass=changelogentry)(changenumber>={from}))")
+        }
+    };
+    let result = conn
+        .with_search_options(SearchOptions::new().sizelimit(CHANGELOG_BATCH_CAP))
+        .search(
+            CHANGELOG_BASE_DN,
+            Scope::Subtree,
+            &filter,
+            changelog_attrs(),
+        )
+        .map_err(|e| SignError::Config(format!("LDAP search: {e}")))?;
+    // sizeLimitExceeded (rc 4) is the expected result on a full batch —
+    // the caller continues from the batch's last changenumber; anything
+    // else fails the exchange.
+    let res = result.1;
+    if res.rc != 0 && res.rc != 4 {
+        return Err(SignError::Config(format!("LDAP search completion: {res}")));
+    }
+    let mut entries = Vec::with_capacity(result.0.len());
+    for entry in result.0 {
+        entries.push(parse_changelog_entry(&SearchEntry::construct(entry))?);
+    }
+    entries.sort_unstable_by_key(|entry| entry.changenumber);
+    Ok(ChangelogBatch { entries })
+}
+
+/// Does the changelog still retain any entry with `changenumber <= cursor`?
+/// The `(changenumber<=cursor)` probe of gap rule two: an empty delta
+/// combined with an empty probe means the directory's retained history no
+/// longer reaches our position.
+fn changelog_retains_history(conn: &mut LdapConn, cursor: u64) -> Result<bool> {
+    let filter = format!("(&(objectclass=changelogentry)(changenumber<={cursor}))");
+    let result = conn
+        .with_search_options(SearchOptions::new().sizelimit(1))
+        .search(
+            CHANGELOG_BASE_DN,
+            Scope::Subtree,
+            &filter,
+            vec!["changenumber"],
+        )
+        .map_err(|e| SignError::Config(format!("LDAP search: {e}")))?;
+    let res = result.1;
+    if res.rc != 0 && res.rc != 4 {
+        return Err(SignError::Config(format!("LDAP search completion: {res}")));
+    }
+    Ok(!result.0.is_empty())
+}
+
+/// Read the directory's current maximum changenumber, 0 when the changelog
+/// is empty.
+///
+/// Probes `changenumber>=x` with a sizelimit-1 search — the same filter
+/// shape the delta read uses, so no server capability beyond it is
+/// assumed — first exponentially then by binary search: the largest `x`
+/// with a surviving entry is the maximum. Runs only during migration and
+/// reconciliation (rare), at ~2·log2(max) round trips.
+fn read_max_changenumber(conn: &mut LdapConn) -> Result<u64> {
+    let exists = |conn: &mut LdapConn, from: u64| -> Result<bool> {
+        let filter = format!("(&(objectclass=changelogentry)(changenumber>={from}))");
+        let result = conn
+            .with_search_options(SearchOptions::new().sizelimit(1))
+            .search(
+                CHANGELOG_BASE_DN,
+                Scope::Subtree,
+                &filter,
+                vec!["changenumber"],
+            )
+            .map_err(|e| SignError::Config(format!("LDAP search: {e}")))?;
+        let res = result.1;
+        if res.rc != 0 && res.rc != 4 {
+            return Err(SignError::Config(format!("LDAP search completion: {res}")));
+        }
+        Ok(!result.0.is_empty())
+    };
+    if !exists(conn, 1)? {
+        return Ok(0);
+    }
+    let mut lo = 1u64;
+    let mut hi = 2u64;
+    while exists(conn, hi)? {
+        lo = hi;
+        hi = hi
+            .checked_mul(2)
+            .ok_or_else(|| SignError::Config("changelog changenumber out of range".into()))?;
+    }
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2;
+        if exists(conn, mid)? {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    Ok(lo)
+}
+
+/// Re-fetch one changelog target DN (base scope) and parse it as a
+/// certificate record. `Ok(None)` — an absent target — is the delete
+/// signal for add/modify entries; a malformed live target fails the
+/// exchange (fail-closed) rather than silently deleting.
+fn fetch_target_entry(conn: &mut LdapConn, target_dn: &str) -> Result<Option<StoredRecord>> {
+    let result = conn
+        .search(
+            target_dn,
+            Scope::Base,
+            "(objectclass=*)",
+            DogtagSyncConfig::attrs(),
+        )
+        .map_err(|e| SignError::Config(format!("LDAP target fetch: {e}")))?;
+    let res = result.1;
+    match res.rc {
+        0 => match result.0.into_iter().next() {
+            Some(entry) => parse_cert_entry(&SearchEntry::construct(entry)),
+            // A base-scope hit returns its entry; zero entries with rc 0
+            // is treated as absent rather than trusted as a live target.
+            None => Ok(None),
+        },
+        // noSuchObject: the target is gone.
+        32 => Ok(None),
+        _ => Err(SignError::Config(format!("LDAP target fetch: {res}"))),
+    }
+}
+
+/// Read the full certificate repository (the fullpoll LDAP exchange),
+/// split from the apply so the changelog feed's reconciliation can reuse
+/// the same read.
+fn read_full_population(
+    conn: &mut LdapConn,
+    config: &DogtagSyncConfig,
+) -> Result<Vec<StoredRecord>> {
+    let (entries, _refs) = conn
+        .search(
+            &config.base_dn,
+            Scope::Subtree,
+            &config.filter,
+            DogtagSyncConfig::attrs(),
+        )
+        .map_err(|e| SignError::Config(format!("LDAP search: {e}")))?
+        .success()
+        .map_err(|e| SignError::Config(format!("LDAP search: {e}")))?;
+    let mut records = Vec::with_capacity(entries.len());
+    for entry in entries {
+        if let Some(record) = parse_cert_entry(&SearchEntry::construct(entry))? {
+            records.push(record);
+        }
+    }
+    Ok(records)
+}
+
+/// Apply one resolved changelog batch to the mirror and stamp changelog
+/// meta.
+///
+/// After [`resolve_changelog_entries`]' collapse the ops carry distinct
+/// serials and commute, so each kind is one store call. Rows upsert with
+/// `changed_at` from the delivering entry's `changetime` — the time the
+/// values changed at the source, never the sync clock. The cursor
+/// advances to the batch's last changenumber; `complete` and
+/// `last_full_poll` carry from `resume`, because an incremental feed
+/// proves nothing about completeness by itself.
+fn apply_changelog_batch(
+    store: &Store,
+    binding: &str,
+    ops: &[ChangelogOp],
+    cursor: u64,
+    resume: Option<&MirrorMeta>,
+) -> Result<()> {
+    let upserts: Vec<MirrorRow> = ops
+        .iter()
+        .filter_map(|op| match op {
+            ChangelogOp::Upsert {
+                target_dn: _,
+                uuid,
+                record,
+                changed_at,
+            } => Some(record.to_row(uuid.clone(), *changed_at)),
+            ChangelogOp::DeleteUuid(_) | ChangelogOp::DeleteSerial(_) => None,
+        })
+        .collect();
+    let uuids: Vec<&str> = ops
+        .iter()
+        .filter_map(|op| match op {
+            ChangelogOp::DeleteUuid(uuid) => Some(uuid.as_str()),
+            _ => None,
+        })
+        .collect();
+    let serials: Vec<&[u8]> = ops
+        .iter()
+        .filter_map(|op| match op {
+            ChangelogOp::DeleteSerial(serial) => Some(serial.as_slice()),
+            _ => None,
+        })
+        .collect();
+    if !upserts.is_empty() {
+        store.upsert_rows(binding, &upserts)?;
+    }
+    if !uuids.is_empty() {
+        store.delete_by_uuid(binding, &uuids)?;
+    }
+    if !serials.is_empty() {
+        store.delete_by_serial(binding, &serials)?;
+    }
+    store.set_meta(
+        binding,
+        &MirrorMeta {
+            feed_kind: "changelog".to_string(),
+            cursor: Some(cursor.to_string()),
+            complete: resume.is_some_and(|meta| meta.complete),
+            last_sync: crate::source::unix_now()?,
+            // A changelog sync is not a reconciliation; carry the bound
+            // forward from whatever established it.
+            last_full_poll: resume.and_then(|meta| meta.last_full_poll),
+            // Batch-scoped figure, matching the other incremental feeds;
+            // record_count semantics are a deferred minor.
+            record_count: ops.len() as u64,
+        },
+    )
+}
+
+/// Degrade a binding's changelog feed position: cursor dropped,
+/// completeness unproven — Task 3's rebuild-arm ordering, run BEFORE the
+/// population clear so an interrupted reconciliation restarts the whole
+/// migration (cursor-less) instead of resuming a delta onto unproven
+/// state.
+fn degrade_changelog_position(
+    store: &Store,
+    binding: &str,
+    resume: Option<&MirrorMeta>,
+) -> Result<()> {
+    store.set_meta(
+        binding,
+        &MirrorMeta {
+            feed_kind: "changelog".to_string(),
+            cursor: None,
+            complete: false,
+            last_sync: crate::source::unix_now()?,
+            last_full_poll: resume.and_then(|meta| meta.last_full_poll),
+            record_count: 0,
+        },
+    )
+}
+
+/// Apply a changelog-feed reconciliation to the mirror: rebuild the
+/// population and establish the durable cursor — in that order.
+///
+/// The position degrades ([`degrade_changelog_position`]) BEFORE the
+/// clear, and the cursor — the max changenumber read before the poll — is
+/// written only AFTER the population is reconciled. The durable invariant
+/// after a completed reconciliation is therefore: cursor M with a
+/// population reconciled at/after M was read. Any interruption leaves
+/// `cursor: None`, so the next sync re-runs the whole reconciliation
+/// (self-healing). Changes with a changenumber > M arrive via deltas
+/// afterward; changes during the poll are idempotently re-delivered.
+fn apply_changelog_reconciliation(
+    store: &Store,
+    binding: &str,
+    records: Vec<StoredRecord>,
+    max_changenumber: u64,
+    resume: Option<&MirrorMeta>,
+) -> Result<()> {
+    degrade_changelog_position(store, binding, resume)?;
+    let now = crate::source::unix_now()?;
+    let rows: Vec<MirrorRow> = records.iter().map(|r| r.to_row(None, now)).collect();
+    let record_count = rows.len() as u64;
+    store.replace_population(binding, &rows)?;
+    store.set_meta(
+        binding,
+        &MirrorMeta {
+            feed_kind: "changelog".to_string(),
+            cursor: Some(max_changenumber.to_string()),
+            complete: true,
+            last_sync: now,
+            last_full_poll: Some(now),
+            record_count,
+        },
+    )
 }
 
 impl RevocationSource for DogtagSyncSource {
@@ -2188,5 +2861,625 @@ mod tests {
         .unwrap();
         let meta = store.get_meta("ca").unwrap().unwrap();
         assert_eq!(meta.cursor, Some(generalized_time_from_unix(5_000)));
+    }
+
+    // ── Changelog feed ──────────────────────────────────────────────────
+
+    /// The CA repository base the changelog tests target.
+    const TEST_BASE_DN: &str = "ou=certificateRepository,ou=ca,o=test";
+
+    /// Build a `cn=changelog` search entry the way 389 DS's retro changelog
+    /// delivers one, so parsing runs against wire-shaped data.
+    fn changelog_search_entry(
+        changenumber: u64,
+        changetype: &str,
+        targetdn: &str,
+        targetuniqueid: Option<&str>,
+        changetime: &str,
+    ) -> SearchEntry {
+        let mut attrs: Vec<(String, Vec<String>)> = vec![
+            ("changenumber".into(), vec![changenumber.to_string()]),
+            ("changetype".into(), vec![changetype.to_string()]),
+            ("targetdn".into(), vec![targetdn.to_string()]),
+            ("changetime".into(), vec![changetime.to_string()]),
+        ];
+        if let Some(uuid) = targetuniqueid {
+            attrs.push(("targetuniqueid".into(), vec![uuid.to_string()]));
+        }
+        SearchEntry {
+            dn: format!("cn={changenumber},{CHANGELOG_BASE_DN}"),
+            attrs: attrs.into_iter().collect(),
+            bin_attrs: Default::default(),
+        }
+    }
+
+    fn parsed_changelog_entry(
+        changenumber: u64,
+        changetype: &str,
+        targetdn: &str,
+        targetuniqueid: Option<&str>,
+        changetime: &str,
+    ) -> ChangelogEntry {
+        parse_changelog_entry(&changelog_search_entry(
+            changenumber,
+            changetype,
+            targetdn,
+            targetuniqueid,
+            changetime,
+        ))
+        .unwrap()
+    }
+
+    /// A fetch closure that fails the test if called, for entries whose
+    /// resolution must not touch the target.
+    fn no_fetch(_dn: &str) -> Result<Option<StoredRecord>> {
+        Err(SignError::Config("unexpected target fetch".into()))
+    }
+
+    #[test]
+    fn changelog_entry_parsing() {
+        let entry = parsed_changelog_entry(
+            7,
+            "add",
+            "cn=42,ou=certificateRepository,ou=ca,o=test",
+            Some("uuid-42"),
+            "20010909014640Z",
+        );
+        assert_eq!(entry.changenumber, 7);
+        assert_eq!(entry.changetype, ChangeType::Add);
+        assert_eq!(
+            entry.target_dn,
+            "cn=42,ou=certificateRepository,ou=ca,o=test"
+        );
+        assert_eq!(entry.targetuniqueid.as_deref(), Some("uuid-42"));
+        assert_eq!(entry.changetime, 1_000_000_000);
+
+        assert_eq!(
+            parsed_changelog_entry(8, "modify", "cn=1", None, "20010909014640Z").changetype,
+            ChangeType::Modify
+        );
+        assert_eq!(
+            parsed_changelog_entry(9, "delete", "cn=1", None, "20010909014640Z").changetype,
+            ChangeType::Delete
+        );
+
+        // Malformed entries fail the exchange rather than being skipped:
+        // no changenumber, an unsupported changetype, no targetdn, or an
+        // unparsable changetime.
+        let mut raw = changelog_search_entry(7, "add", "cn=42", None, "20010909014640Z");
+        raw.attrs.remove("changenumber");
+        assert!(parse_changelog_entry(&raw).is_err());
+        assert!(
+            parse_changelog_entry(&changelog_search_entry(
+                7,
+                "modrdn",
+                "cn=42",
+                None,
+                "20010909014640Z"
+            ))
+            .is_err()
+        );
+        let mut raw = changelog_search_entry(7, "add", "cn=42", None, "20010909014640Z");
+        raw.attrs.remove("targetdn");
+        assert!(parse_changelog_entry(&raw).is_err());
+        assert!(
+            parse_changelog_entry(&changelog_search_entry(
+                7,
+                "add",
+                "cn=42",
+                None,
+                "not-a-time"
+            ))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn gap_detection_forces_reconciliation() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_store(dir.path());
+
+        // A healthy changelog binding: cursor 500, complete, population
+        // 0x01/0x02, reconciliation on record at a pinned old time.
+        store
+            .upsert_rows(
+                "ca",
+                &[
+                    stored_record(&[0x01], None, false, None).to_row(None, 100),
+                    stored_record(&[0x02], None, false, None).to_row(None, 100),
+                ],
+            )
+            .unwrap();
+        let resume = MirrorMeta {
+            feed_kind: "changelog".to_string(),
+            cursor: Some("500".to_string()),
+            complete: true,
+            last_sync: 1_000,
+            last_full_poll: Some(1_000),
+            record_count: 2,
+        };
+        store.set_meta("ca", &resume).unwrap();
+
+        // The next delta read starts at 502 — cursor+2: entry 501 was
+        // trimmed or lost. The read is a gap, not a success.
+        let batch = [parsed_changelog_entry(
+            502,
+            "add",
+            "cn=3,ou=certificateRepository,ou=ca,o=test",
+            None,
+            "20010909014640Z",
+        )];
+        let err = changelog_batch_gap(&batch, 500).unwrap_err();
+        assert!(
+            matches!(&err, SignError::Config(m) if m.starts_with(CHANGELOG_GAP)),
+            "expected a changelog gap error, got: {err:?}"
+        );
+        // The contiguous batch at cursor+1 is not a gap.
+        let batch = [parsed_changelog_entry(
+            501,
+            "add",
+            "cn=3,ou=certificateRepository,ou=ca,o=test",
+            None,
+            "20010909014640Z",
+        )];
+        changelog_batch_gap(&batch, 500).unwrap();
+
+        // The feed dispatcher falls back to the full poll for that sync:
+        // the reconciliation advances last_full_poll and re-reconciles the
+        // population (0x02 deleted at the directory, 0x03 issued).
+        apply_changelog_reconciliation(
+            &store,
+            "ca",
+            vec![
+                stored_record(&[0x01], None, false, None),
+                stored_record(&[0x03], None, false, None),
+            ],
+            600,
+            store.get_meta("ca").unwrap().as_ref(),
+        )
+        .unwrap();
+        let meta = store.get_meta("ca").unwrap().unwrap();
+        assert!(
+            meta.last_full_poll.unwrap() > 1_000,
+            "reconciliation advances last_full_poll"
+        );
+        assert_eq!(meta.cursor, Some("600".to_string()));
+        assert_eq!(
+            store
+                .snapshot_rows("ca")
+                .unwrap()
+                .iter()
+                .map(|r| r.serial.clone())
+                .collect::<Vec<_>>(),
+            vec![vec![0x01], vec![0x03]],
+            "population reconciled: 0x02 absent from the poll is deleted"
+        );
+    }
+
+    #[test]
+    fn trimmed_history_detected_on_empty_delta() {
+        // Rule two: an empty delta is caught up only if the directory
+        // still retains history at our cursor — otherwise the missing
+        // entries were trimmed and the sync must reconcile.
+        assert!(
+            changelog_empty_delta_gap(500, false),
+            "empty probe ⇒ trimmed history ⇒ gap"
+        );
+        assert!(
+            !changelog_empty_delta_gap(500, true),
+            "history retained at the cursor ⇒ caught up"
+        );
+        // Cursor 0 holds the entire log trivially: there is no history
+        // below it to lose.
+        assert!(!changelog_empty_delta_gap(0, false));
+
+        // Gap ⇒ full poll: the reconciliation re-establishes the position
+        // the deltas resume from.
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_store(dir.path());
+        store
+            .upsert_rows(
+                "ca",
+                &[stored_record(&[0x01], None, false, None).to_row(None, 100)],
+            )
+            .unwrap();
+        store
+            .set_meta(
+                "ca",
+                &MirrorMeta {
+                    feed_kind: "changelog".to_string(),
+                    cursor: Some("500".to_string()),
+                    complete: true,
+                    last_sync: 1_000,
+                    last_full_poll: Some(1_000),
+                    record_count: 1,
+                },
+            )
+            .unwrap();
+        apply_changelog_reconciliation(
+            &store,
+            "ca",
+            vec![stored_record(&[0x01], None, false, None)],
+            900,
+            store.get_meta("ca").unwrap().as_ref(),
+        )
+        .unwrap();
+        let meta = store.get_meta("ca").unwrap().unwrap();
+        assert_eq!(meta.cursor, Some("900".to_string()));
+        assert!(meta.complete);
+        assert!(meta.last_full_poll.unwrap() > 1_000);
+    }
+
+    #[test]
+    fn changelog_add_modify_refetches_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_store(dir.path());
+
+        // An add entry triggers a base-scope search of the target DN; the
+        // parsed record is upserted with changed_at from the entry's
+        // changetime — never the sync clock.
+        let add = parsed_changelog_entry(
+            7,
+            "add",
+            "cn=42,ou=certificateRepository,ou=ca,o=test",
+            Some("uuid-42"),
+            "20010909014640Z",
+        );
+        let ops = resolve_changelog_entries(&[add], TEST_BASE_DN, |dn| {
+            assert_eq!(dn, "cn=42,ou=certificateRepository,ou=ca,o=test");
+            Ok(Some(stored_record(&[0x2a], None, false, None)))
+        })
+        .unwrap();
+        apply_changelog_batch(&store, "ca", &ops, 7, None).unwrap();
+        let row = store.point_lookup("ca", &[0x2a]).unwrap().unwrap();
+        assert_eq!(row.entry_uuid.as_deref(), Some("uuid-42"));
+        assert_eq!(
+            row.changed_at, 1_000_000_000,
+            "changed_at is the changetime"
+        );
+
+        // A modify of the same target refetches and restamps with the
+        // modify's changetime (the values changed at the source).
+        let modify = parsed_changelog_entry(
+            8,
+            "modify",
+            "cn=42,ou=certificateRepository,ou=ca,o=test",
+            Some("uuid-42"),
+            "20010909014650Z",
+        );
+        let ops = resolve_changelog_entries(&[modify], TEST_BASE_DN, |_| {
+            Ok(Some(stored_record(
+                &[0x2a],
+                Some((9, Some(1))),
+                false,
+                None,
+            )))
+        })
+        .unwrap();
+        apply_changelog_batch(&store, "ca", &ops, 8, None).unwrap();
+        let row = store.point_lookup("ca", &[0x2a]).unwrap().unwrap();
+        assert_eq!(
+            row.status,
+            MirrorStatus::Revoked {
+                revoked_on: 9,
+                rev_reason: Some(1)
+            }
+        );
+        assert_eq!(row.changed_at, 1_000_000_010);
+
+        // Add and modify of the same target in ONE batch: every fetch
+        // returns the target's current state, so the entries collapse to
+        // the last one — one fetch, changed_at from the later changetime
+        // (replaying the superseded add would restamp the earlier time).
+        let add = parsed_changelog_entry(
+            9,
+            "add",
+            "cn=42,ou=certificateRepository,ou=ca,o=test",
+            Some("uuid-42"),
+            "20010909014640Z",
+        );
+        let modify = parsed_changelog_entry(
+            10,
+            "modify",
+            "cn=42,ou=certificateRepository,ou=ca,o=test",
+            Some("uuid-42"),
+            "20010909014650Z",
+        );
+        let mut fetches = 0;
+        let ops = resolve_changelog_entries(&[add, modify], TEST_BASE_DN, |dn| {
+            fetches += 1;
+            assert_eq!(dn, "cn=42,ou=certificateRepository,ou=ca,o=test");
+            Ok(Some(stored_record(
+                &[0x2a],
+                Some((9, Some(1))),
+                false,
+                None,
+            )))
+        })
+        .unwrap();
+        assert_eq!(fetches, 1, "superseded entries are not refetched");
+        assert_eq!(ops.len(), 1);
+        apply_changelog_batch(&store, "ca", &ops, 10, None).unwrap();
+        // Values identical to the stored row: no write, changed_at
+        // untouched — the collapse keeps re-delivery idempotent.
+        assert_eq!(
+            store
+                .point_lookup("ca", &[0x2a])
+                .unwrap()
+                .unwrap()
+                .changed_at,
+            1_000_000_010
+        );
+
+        // An add/modify whose target is ABSENT is treated as a delete: the
+        // row is removed, here by its targetuniqueid.
+        let gone = parsed_changelog_entry(
+            11,
+            "modify",
+            "cn=42,ou=certificateRepository,ou=ca,o=test",
+            Some("uuid-42"),
+            "20010909014650Z",
+        );
+        let ops = resolve_changelog_entries(&[gone], TEST_BASE_DN, |_| Ok(None)).unwrap();
+        assert!(matches!(&ops[0], ChangelogOp::DeleteUuid(uuid) if uuid == "uuid-42"));
+        apply_changelog_batch(&store, "ca", &ops, 11, None).unwrap();
+        assert_eq!(store.point_lookup("ca", &[0x2a]).unwrap(), None);
+
+        // Entries outside the CA's repository base are not this binding's
+        // changes: no fetch, no ops (their changenumbers still advance
+        // the cursor).
+        let foreign = parsed_changelog_entry(
+            12,
+            "add",
+            "cn=req-9,ou=requests,ou=ca,o=test",
+            None,
+            "20010909014640Z",
+        );
+        let ops = resolve_changelog_entries(&[foreign], TEST_BASE_DN, no_fetch).unwrap();
+        assert!(ops.is_empty());
+
+        // Separator whitespace and case variance in the targetdn are still
+        // the same DN: a normalization mismatch must not silently skip a
+        // real change.
+        let spaced = parsed_changelog_entry(
+            13,
+            "add",
+            "CN=42, OU=certificateRepository, OU=ca, O=test",
+            Some("uuid-42"),
+            "20010909014650Z",
+        );
+        let ops = resolve_changelog_entries(&[spaced], TEST_BASE_DN, |_dn| {
+            Ok(Some(stored_record(&[0x2a], None, false, None)))
+        })
+        .unwrap();
+        assert_eq!(ops.len(), 1);
+    }
+
+    #[test]
+    fn changelog_delete_removes_by_targetuniqueid() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_store(dir.path());
+
+        // A population with known uuids: 0x2a (uuid-a), 0x0a (uuid-b),
+        // and 0xff with none.
+        store
+            .upsert_rows(
+                "ca",
+                &[
+                    stored_record(&[0x2a], None, false, None).to_row(Some("uuid-a".into()), 100),
+                    stored_record(&[0x0a], None, false, None).to_row(Some("uuid-b".into()), 100),
+                    stored_record(&[0xff], None, false, None).to_row(None, 100),
+                ],
+            )
+            .unwrap();
+
+        // A delete with targetuniqueid removes the row with that
+        // entry_uuid — without fetching the (gone) target.
+        let delete = parsed_changelog_entry(
+            20,
+            "delete",
+            "cn=42,ou=certificateRepository,ou=ca,o=test",
+            Some("uuid-a"),
+            "20010909014640Z",
+        );
+        let ops = resolve_changelog_entries(&[delete], TEST_BASE_DN, no_fetch).unwrap();
+        assert!(matches!(&ops[0], ChangelogOp::DeleteUuid(uuid) if uuid == "uuid-a"));
+        apply_changelog_batch(&store, "ca", &ops, 20, None).unwrap();
+        assert_eq!(store.point_lookup("ca", &[0x2a]).unwrap(), None);
+        assert!(store.point_lookup("ca", &[0x0a]).unwrap().is_some());
+
+        // Without targetuniqueid, the serial comes from the target DN's
+        // RDN (`cn=<decimal-or-hex-serial>`) — parse_cert_entry's serial
+        // parsers.
+        let delete = parsed_changelog_entry(
+            21,
+            "delete",
+            "cn=10,ou=certificateRepository,ou=ca,o=test",
+            None,
+            "20010909014640Z",
+        );
+        let ops = resolve_changelog_entries(&[delete], TEST_BASE_DN, no_fetch).unwrap();
+        assert!(matches!(&ops[0], ChangelogOp::DeleteSerial(s) if s == &vec![0x0a]));
+        apply_changelog_batch(&store, "ca", &ops, 21, None).unwrap();
+        assert_eq!(store.point_lookup("ca", &[0x0a]).unwrap(), None);
+
+        // Hex RDN form.
+        let delete = parsed_changelog_entry(
+            22,
+            "delete",
+            "cn=0xff,ou=certificateRepository,ou=ca,o=test",
+            None,
+            "20010909014640Z",
+        );
+        let ops = resolve_changelog_entries(&[delete], TEST_BASE_DN, no_fetch).unwrap();
+        assert!(matches!(&ops[0], ChangelogOp::DeleteSerial(s) if s == &vec![0xff]));
+        apply_changelog_batch(&store, "ca", &ops, 22, None).unwrap();
+        assert_eq!(store.point_lookup("ca", &[0xff]).unwrap(), None);
+
+        // A delete that resolves to neither a uuid nor a serial is a hard
+        // error (fail-closed), not a skip.
+        let bad = parsed_changelog_entry(
+            23,
+            "delete",
+            "cn=not-a-serial,ou=certificateRepository,ou=ca,o=test",
+            None,
+            "20010909014640Z",
+        );
+        let err = resolve_changelog_entries(&[bad], TEST_BASE_DN, no_fetch).unwrap_err();
+        assert!(
+            matches!(err, SignError::Config(ref m) if m.contains("changelog target")),
+            "expected fail-closed delete-target error: {err:?}"
+        );
+    }
+
+    #[test]
+    fn migration_closes_delete_gap_via_reconciliation() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_store(dir.path());
+
+        // Legacy import present, feed changelog: a fullpoll-produced
+        // checkpoint (no cookie) imports with cursor None — production
+        // checkpoints carry no changenumber.
+        let path = dir.path().join("checkpoint");
+        write_legacy_checkpoint(
+            &path,
+            &legacy_checkpoint(
+                "ca",
+                None,
+                true,
+                vec![
+                    ("2a".into(), stored_record(&[0x2a], None, false, None)),
+                    ("0b".into(), stored_record(&[0x0b], None, false, None)),
+                ],
+            ),
+        );
+        let legacy = load_legacy_checkpoint(&path, "ca").unwrap();
+        import_legacy_checkpoint(&store, "ca", &legacy).unwrap();
+        let meta = store.get_meta("ca").unwrap().unwrap();
+        assert_eq!(meta.cursor, None);
+
+        // The first sync (cursor None) reads the directory's max
+        // changenumber (100) BEFORE the full poll, reconciles, and only
+        // then sets the cursor. 0x0b was deleted between the legacy
+        // snapshot and this sync — the poll caught it.
+        apply_changelog_reconciliation(
+            &store,
+            "ca",
+            vec![stored_record(&[0x2a], None, false, None)],
+            100,
+            store.get_meta("ca").unwrap().as_ref(),
+        )
+        .unwrap();
+        assert_eq!(
+            store.point_lookup("ca", &[0x0b]).unwrap(),
+            None,
+            "the reconciliation poll caught the delete"
+        );
+        let meta = store.get_meta("ca").unwrap().unwrap();
+        assert_eq!(meta.cursor, Some("100".to_string()));
+        assert!(meta.complete);
+        assert!(meta.last_full_poll.is_some());
+
+        // A change occurring after the cursor read (changenumber 101) is
+        // re-delivered by the next delta — idempotently: applying it
+        // twice changes changed_at once.
+        let change = parsed_changelog_entry(
+            101,
+            "modify",
+            "cn=42,ou=certificateRepository,ou=ca,o=test",
+            Some("uuid-42"),
+            "20010909014650Z",
+        );
+        let ops = resolve_changelog_entries(&[change], TEST_BASE_DN, |dn| {
+            assert_eq!(dn, "cn=42,ou=certificateRepository,ou=ca,o=test");
+            Ok(Some(stored_record(
+                &[0x2a],
+                Some((9, Some(1))),
+                false,
+                None,
+            )))
+        })
+        .unwrap();
+        let resume = store.get_meta("ca").unwrap();
+        apply_changelog_batch(&store, "ca", &ops, 101, resume.as_ref()).unwrap();
+        let row = store.point_lookup("ca", &[0x2a]).unwrap().unwrap();
+        assert_eq!(row.changed_at, 1_000_000_010, "the delta's changetime");
+        apply_changelog_batch(
+            &store,
+            "ca",
+            &ops,
+            101,
+            store.get_meta("ca").unwrap().as_ref(),
+        )
+        .unwrap();
+        assert_eq!(
+            store
+                .point_lookup("ca", &[0x2a])
+                .unwrap()
+                .unwrap()
+                .changed_at,
+            1_000_000_010,
+            "identical re-delivery does not bump changed_at"
+        );
+        let meta = store.get_meta("ca").unwrap().unwrap();
+        assert_eq!(meta.cursor, Some("101".to_string()));
+        assert!(
+            meta.complete,
+            "completeness carries through incremental applies"
+        );
+    }
+
+    #[test]
+    fn changelog_reconciliation_interruption_self_heals() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_store(dir.path());
+
+        // A healthy cursor'd binding.
+        apply_changelog_reconciliation(
+            &store,
+            "ca",
+            vec![stored_record(&[0x01], None, false, None)],
+            500,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            store.get_meta("ca").unwrap().unwrap().cursor,
+            Some("500".to_string())
+        );
+
+        // A reconciliation interrupted after the population clear — the
+        // crash window between the clear and the final meta write. The
+        // position was degraded BEFORE the clear, so the durable state is
+        // cursor-less: the next sync re-runs the whole migration instead
+        // of resuming a delta onto the new population.
+        degrade_changelog_position(&store, "ca", store.get_meta("ca").unwrap().as_ref()).unwrap();
+        store
+            .replace_population(
+                "ca",
+                &[stored_record(&[0x02], None, false, None).to_row(None, 200)],
+            )
+            .unwrap();
+        let meta = store.get_meta("ca").unwrap().unwrap();
+        assert_eq!(
+            meta.cursor, None,
+            "interrupted reconciliation leaves no durable cursor"
+        );
+        assert!(!meta.complete);
+
+        // Self-heal: cursor None re-runs the migration — the population is
+        // re-reconciled and the cursor re-established at the new max.
+        apply_changelog_reconciliation(
+            &store,
+            "ca",
+            vec![stored_record(&[0x02], None, false, None)],
+            600,
+            store.get_meta("ca").unwrap().as_ref(),
+        )
+        .unwrap();
+        let meta = store.get_meta("ca").unwrap().unwrap();
+        assert_eq!(meta.cursor, Some("600".to_string()));
+        assert!(meta.complete);
+        assert_eq!(store.snapshot_rows("ca").unwrap().len(), 1);
     }
 }
