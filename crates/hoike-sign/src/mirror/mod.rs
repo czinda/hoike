@@ -93,6 +93,14 @@ pub struct MirrorMeta {
     pub record_count: u64,
 }
 
+/// Keyset cursor for change-ordered pages: `(changed_at, serial)` of the
+/// last returned row.
+pub type ChangeCursor = (u64, Vec<u8>);
+
+/// One page of change-ordered rows plus the cursor to continue from; the
+/// cursor is `None` when the page is the last.
+pub type ChangePage = (Vec<MirrorRow>, Option<ChangeCursor>);
+
 /// The issuance mirror store: a thread-safe handle over one storage backend.
 ///
 /// Open one `Store` per database and share it; every operation takes the
@@ -126,7 +134,7 @@ trait Backend: Send {
         binding: &str,
         after: Option<(u64, &[u8])>,
         limit: u32,
-    ) -> Result<(Vec<MirrorRow>, Option<(u64, Vec<u8>)>)>;
+    ) -> Result<ChangePage>;
     fn get_meta(&mut self, binding: &str) -> Result<Option<MirrorMeta>>;
     fn set_meta(&mut self, binding: &str, meta: &MirrorMeta) -> Result<()>;
 }
@@ -211,7 +219,7 @@ impl Store {
         binding: &str,
         after: Option<(u64, &[u8])>,
         limit: u32,
-    ) -> Result<(Vec<MirrorRow>, Option<(u64, Vec<u8>)>)> {
+    ) -> Result<ChangePage> {
         self.locked(|b| b.page_changes(binding, after, limit))
     }
 
