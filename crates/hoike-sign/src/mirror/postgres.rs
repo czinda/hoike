@@ -13,16 +13,21 @@
 //! `IS DISTINCT FROM` (PostgreSQL's NULL-safe inequality), the same
 //! contract as SQLite's `IS NOT`.
 //!
-//! Connections use `NoTls`: the DSN's `sslmode` must be compatible with a
-//! plaintext connection (`disable`, or the default `prefer` degrading to
-//! plaintext). A server that requires TLS fails loudly at connect time
-//! rather than silently downgrading; TLS-terminated tunnels or host-local
-//! sockets are the supported transports until a `MakeTlsConnect` backend
-//! is wired in.
+//! Connections use `NoTls`, so the DSN's TLS posture must be an explicit
+//! choice, checked before any connection attempt: `sslmode=disable` is
+//! allowed and logs a loud warning (issuance data and credentials transit
+//! unencrypted, FTP_ITC.1 — lab use only); an omitted sslmode or
+//! `sslmode=prefer` is a configuration error, because `prefer` silently
+//! degrades to plaintext under `NoTls`; `sslmode=require` is a
+//! configuration error naming the missing TLS connector (a tracked
+//! follow-up). TLS-terminated tunnels or host-local sockets are the
+//! supported encrypted transports until a `MakeTlsConnect` backend is
+//! wired in.
 
 use std::collections::BTreeSet;
 use std::str::FromStr;
 
+use postgres::config::SslMode;
 use postgres::types::ToSql;
 use postgres::{Client, Config, NoTls, Row as PgRow};
 
@@ -222,11 +227,47 @@ pub(super) struct PostgresBackend {
 
 impl PostgresBackend {
     /// Connect to the mirror database at `dsn`, applying the schema.
+    ///
+    /// The DSN's TLS posture is checked before any connection attempt (see
+    /// the module doc): only an explicit `sslmode=disable` proceeds.
     pub(super) fn open(dsn: &str) -> Result<PostgresBackend> {
         // Parse first so a malformed DSN is a config error, not a
         // connection error; connecting happens only for a parseable DSN.
         let config = Config::from_str(dsn)
             .map_err(|e| SignError::Config(format!("mirror store: invalid DSN: {e}")))?;
+        // `NoTls` cannot negotiate TLS, so the posture must be an explicit
+        // choice rather than a silent downgrade: `prefer` (also the value
+        // for an omitted sslmode) would hand back a plaintext stream
+        // without the operator asking for one.
+        match config.get_ssl_mode() {
+            SslMode::Disable => {
+                tracing::warn!(
+                    "mirror store: cleartext PostgreSQL connection (sslmode=disable): \
+                     issuance data and credentials transit unencrypted (FTP_ITC.1) — \
+                     lab use only"
+                );
+            }
+            SslMode::Prefer => {
+                return Err(SignError::Config(
+                    "mirror store: sslmode must be explicit in the DSN: use \
+                     sslmode=disable (cleartext, lab only) or sslmode=require \
+                     (not yet supported — the PostgreSQL TLS connector is a \
+                     tracked follow-up)"
+                        .into(),
+                ));
+            }
+            // Any TLS-requiring mode (this crate's SslMode has only
+            // `Require` today; the arm also covers future
+            // `#[non_exhaustive]` additions).
+            _ => {
+                return Err(SignError::Config(
+                    "mirror store: the DSN requires TLS but the PostgreSQL TLS \
+                     connector is not yet implemented (tracked follow-up); use \
+                     sslmode=disable for lab deployments only"
+                        .into(),
+                ));
+            }
+        }
         let mut client = config
             .connect(NoTls)
             .map_err(|e| SignError::Config(format!("mirror store: postgres connect: {e}")))?;
@@ -479,7 +520,6 @@ mod tests {
             .to_string();
         assert!(err.contains("mirror store"), "{err}");
         assert!(err.contains("invalid DSN"), "{err}");
-
         // --- schema: column-for-column the sqlite schema, PostgreSQL
         // spelling (BYTEA/BIGINT, native BOOLEAN flag, no WITHOUT ROWID) --
         assert_eq!(
@@ -637,13 +677,62 @@ mod tests {
         );
     }
 
+    /// The DSN's TLS posture must be explicit before any connection
+    /// attempt: an omitted or `prefer` sslmode would silently degrade to
+    /// plaintext under `NoTls`, so both are rejected; `require` gets an
+    /// honest not-yet-implemented error; `disable` is allowed through the
+    /// gate (the cleartext warning fires there) and proceeds to the
+    /// connect step.
+    #[test]
+    fn sslmode_posture_must_be_explicit() {
+        // Absent sslmode defaults to `prefer`: not an explicit choice.
+        let err = Store::open_postgres("postgres://u@127.0.0.1:1/db")
+            .err()
+            .expect("an omitted sslmode must be rejected before connecting")
+            .to_string();
+        assert!(err.contains("sslmode must be explicit"), "{err}");
+        assert!(err.contains("sslmode=disable"), "{err}");
+        assert!(err.contains("sslmode=require"), "{err}");
+        assert!(!err.contains("postgres connect"), "{err}");
+
+        // Explicit `prefer` is the same silent-downgrade non-choice.
+        let err = Store::open_postgres("postgres://u@127.0.0.1:1/db?sslmode=prefer")
+            .err()
+            .expect("sslmode=prefer must be rejected before connecting")
+            .to_string();
+        assert!(err.contains("sslmode must be explicit"), "{err}");
+        assert!(!err.contains("postgres connect"), "{err}");
+
+        // `require` names the missing connector honestly.
+        let err = Store::open_postgres("postgres://u@127.0.0.1:1/db?sslmode=require")
+            .err()
+            .expect("sslmode=require must be rejected before connecting")
+            .to_string();
+        assert!(
+            err.contains("TLS connector is not yet implemented"),
+            "{err}"
+        );
+        assert!(err.contains("sslmode=disable"), "{err}");
+        assert!(!err.contains("postgres connect"), "{err}");
+
+        // `disable` passes the posture gate and proceeds to the (here
+        // unreachable) connect step: the failure is a connect error, not a
+        // TLS-posture one.
+        let err = Store::open_postgres("postgres://u@127.0.0.1:1/db?sslmode=disable")
+            .err()
+            .expect("the unreachable server must fail the connect")
+            .to_string();
+        assert!(err.contains("postgres connect"), "{err}");
+    }
+
     // ---- Live integration tests ------------------------------------------
     //
     // Repo rule: feature-enabled tests do not establish live-database
     // qualification. These run only against a real PostgreSQL on explicit
-    // request:
+    // request (the DSN's sslmode must be explicit — `disable` for a local
+    // lab database):
     //
-    //   HOIKE_TEST_PG_DSN='postgres://user:pass@host:5432/db' \
+    //   HOIKE_TEST_PG_DSN='postgres://user:pass@host:5432/db?sslmode=disable' \
     //     cargo test -p hoike-sign --features mirror-postgres \
     //     mirror::postgres -- --ignored --nocapture
     //
