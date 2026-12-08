@@ -53,6 +53,11 @@ der_v08 = { package = "der", version = "0.8", features = ["alloc", "derive", "st
 spki_v08 = { package = "spki", version = "0.8", features = ["alloc", "std"] }
 x509-cert-v03 = { package = "x509-cert", version = "0.3", features = ["std"] }
 
+# SQL issuance mirror. Bundled SQLite: zero-ops embedded backend that builds
+# everywhere without a system libsqlite3 (the same "works everywhere"
+# rationale as aws-lc-rs; not a FIPS-validation claim).
+rusqlite = { version = "0.32", features = ["bundled"] }
+
 # General
 thiserror = { workspace = true }
 tracing = { workspace = true }

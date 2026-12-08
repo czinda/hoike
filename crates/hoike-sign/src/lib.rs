@@ -6,6 +6,7 @@ pub mod error;
 pub mod generate;
 pub mod keyfile;
 pub mod live;
+pub mod mirror;
 pub mod ml_dsa_bridge;
 pub mod orchestrate;
 #[cfg(feature = "pkcs11")]

@@ -1,0 +1,529 @@
+//! SQL-backed issuance mirror: the signer's own copy of the CA directory's
+//! issued-serial population.
+//!
+//! The mirror is the single source of truth between the directory and the
+//! outside world: bundle generation reads from it, it replaces the dogtag-sync
+//! JSON checkpoint, and the read-only serial query API serves from it. All CA
+//! scopes share one database, keyed by the existing source/CA binding string.
+//! One writer per state directory — the store serializes its own operations
+//! and is not designed for multi-signer shared access.
+//!
+//! # Data model
+//!
+//! [`MirrorRow`] deals only in source rows — serials, statuses, and source
+//! change times. No OCSP types are encoded or decoded here; mapping to a
+//! [`StatusSnapshot`](crate::source::StatusSnapshot) belongs to the source
+//! adapter. Serials are big-endian bytes with no leading zeros (the same form
+//! as the in-memory checkpoint today), stored as `BLOB` and compared as
+//! bytes, so SQL `ORDER BY serial` matches `BTreeMap<Vec<u8>, _>` order.
+//!
+//! `changed_at` is the time the row's *values* changed at the source, not
+//! when we last saw it. Upserts are value-diffing: an identical row is not
+//! written and its stored `changed_at` is not bumped, so full-poll
+//! reconciliation does not rewrite the whole population on every poll and
+//! change cursors stay meaningful. "Confirmed-at" freshness is carried by
+//! [`MirrorMeta::last_sync`] instead.
+//!
+//! # Backends
+//!
+//! [`Store`] is a thread-safe locking wrapper over a private [`Backend`]
+//! trait. SQLite (bundled) is the default backend; Postgres and MariaDB are
+//! planned as feature-gated backends over the same schema.
+
+use std::collections::BTreeSet;
+use std::path::Path;
+use std::sync::Mutex;
+
+mod sqlite;
+
+use crate::error::{Result, SignError};
+
+/// Issuance status of one mirrored serial, as the source directory reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MirrorStatus {
+    /// Certificate is valid (directory `certStatus = VALID`).
+    Good,
+    /// Certificate is revoked; `revoked_on` is unix seconds and `rev_reason`
+    /// is the CRL reason code when the source supplies one.
+    Revoked {
+        revoked_on: u64,
+        rev_reason: Option<u32>,
+    },
+    /// Serial is known to the source but not servable (INVALID, EXPIRED, or
+    /// otherwise outside the good/revoked dichotomy). Filtered from
+    /// enumeration and change pages; visible to point lookups.
+    Excluded,
+}
+
+/// One source row of the mirror, keyed by (`ca_binding`, serial).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MirrorRow {
+    /// Serial bytes: big-endian, no leading zeros.
+    pub serial: Vec<u8>,
+    /// Directory entryUUID when the feed supplies one; drives
+    /// [`Store::retain_uuids`] pruning and delete-by-uuid.
+    pub entry_uuid: Option<String>,
+    /// Issuance status as of the source's last report.
+    pub status: MirrorStatus,
+    /// Certificate `notAfter` in unix seconds; `None` leaves the row
+    /// un-prunable.
+    pub not_after: Option<u64>,
+    /// Unix seconds when the row's values last changed at the source.
+    /// Stamped only on real value changes (value-diffing upserts).
+    pub changed_at: u64,
+}
+
+/// Per-binding feed position and reconciliation bookkeeping.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MirrorMeta {
+    /// Which change feed produced this state:
+    /// `"changelog"` | `"timestamp"` | `"syncrepl"` | `"fullpoll"`.
+    pub feed_kind: String,
+    /// Opaque feed cursor (changenumber, modifyTimestamp, sync cookie), or
+    /// `None` for cursor-less feeds.
+    pub cursor: Option<String>,
+    /// A full snapshot has been proven for this binding.
+    pub complete: bool,
+    /// Unix seconds of the last successful sync.
+    pub last_sync: u64,
+    /// Unix seconds of the last full-poll reconciliation; drives the
+    /// delete-visibility bound for feeds that cannot see deletes.
+    pub last_full_poll: Option<u64>,
+    /// Row count cross-check used by reconciliation.
+    pub record_count: u64,
+}
+
+/// The issuance mirror store: a thread-safe handle over one storage backend.
+///
+/// Open one `Store` per database and share it; every operation takes the
+/// internal lock, so callers never hold row state across calls. The SQLite
+/// backend ([`Store::open_sqlite`]) uses one connection with WAL journaling.
+pub struct Store {
+    backend: Mutex<Box<dyn Backend>>,
+}
+
+/// Storage backend contract, private to this module.
+///
+/// Implementations are single-connection and not internally synchronized;
+/// [`Store`] provides the locking. Method semantics mirror the [`Store`]
+/// method of the same name.
+trait Backend: Send {
+    fn upsert_rows(&mut self, binding: &str, rows: &[MirrorRow]) -> Result<u64>;
+    fn delete_by_uuid(&mut self, binding: &str, uuids: &[&str]) -> Result<u64>;
+    fn delete_by_serial(&mut self, binding: &str, serials: &[&[u8]]) -> Result<u64>;
+    fn replace_population(&mut self, binding: &str, rows: &[MirrorRow]) -> Result<()>;
+    fn retain_uuids(&mut self, binding: &str, present: &BTreeSet<String>) -> Result<()>;
+    fn snapshot_rows(&mut self, binding: &str) -> Result<Vec<MirrorRow>>;
+    fn page_servable(
+        &mut self,
+        binding: &str,
+        after_serial: Option<&[u8]>,
+        limit: u32,
+    ) -> Result<(Vec<MirrorRow>, Option<Vec<u8>>)>;
+    fn point_lookup(&mut self, binding: &str, serial: &[u8]) -> Result<Option<MirrorRow>>;
+    fn page_changes(
+        &mut self,
+        binding: &str,
+        after: Option<(u64, &[u8])>,
+        limit: u32,
+    ) -> Result<(Vec<MirrorRow>, Option<(u64, Vec<u8>)>)>;
+    fn get_meta(&mut self, binding: &str) -> Result<Option<MirrorMeta>>;
+    fn set_meta(&mut self, binding: &str, meta: &MirrorMeta) -> Result<()>;
+}
+
+impl Store {
+    /// Open (creating if needed) the SQLite-backed mirror database at `path`.
+    ///
+    /// The database uses WAL journaling with `synchronous = NORMAL`: the
+    /// mirror is rebuildable from the directory, so commit points favor
+    /// throughput over maximum durability.
+    pub fn open_sqlite(path: &Path) -> Result<Store> {
+        Ok(Store {
+            backend: Mutex::new(Box::new(sqlite::SqliteBackend::open(path)?)),
+        })
+    }
+
+    /// Upsert rows for `binding`, writing only rows whose stored values
+    /// actually differ (value-diffing). Returns the number of rows changed.
+    ///
+    /// A row identical to what is stored — including its `changed_at` input —
+    /// is not written and does not bump the stored `changed_at`.
+    pub fn upsert_rows(&self, binding: &str, rows: &[MirrorRow]) -> Result<u64> {
+        self.locked(|b| b.upsert_rows(binding, rows))
+    }
+
+    /// Delete rows for `binding` by directory entryUUID. Returns the number
+    /// of rows deleted.
+    pub fn delete_by_uuid(&self, binding: &str, uuids: &[&str]) -> Result<u64> {
+        self.locked(|b| b.delete_by_uuid(binding, uuids))
+    }
+
+    /// Delete rows for `binding` by serial. Returns the number of rows
+    /// deleted.
+    pub fn delete_by_serial(&self, binding: &str, serials: &[&[u8]]) -> Result<u64> {
+        self.locked(|b| b.delete_by_serial(binding, serials))
+    }
+
+    /// Replace the entire population for `binding` in one transaction:
+    /// value-diffing upsert of `rows`, then deletion of every stored serial
+    /// absent from `rows`. An empty `rows` clears the binding.
+    pub fn replace_population(&self, binding: &str, rows: &[MirrorRow]) -> Result<()> {
+        self.locked(|b| b.replace_population(binding, rows))
+    }
+
+    /// Prune `binding` down to exactly the UUIDs in `present` — RFC 4533
+    /// refreshPresent semantics. Rows with no `entry_uuid` never match and
+    /// are pruned.
+    pub fn retain_uuids(&self, binding: &str, present: &BTreeSet<String>) -> Result<()> {
+        self.locked(|b| b.retain_uuids(binding, present))
+    }
+
+    /// All servable rows for `binding`, ordered by serial. `Excluded` rows
+    /// are filtered out.
+    pub fn snapshot_rows(&self, binding: &str) -> Result<Vec<MirrorRow>> {
+        self.locked(|b| b.snapshot_rows(binding))
+    }
+
+    /// One page of servable rows ordered by serial (keyset pagination).
+    ///
+    /// Pass the returned cursor as `after_serial` to continue. `Excluded`
+    /// rows are filtered. The cursor is `None` when no rows remain.
+    pub fn page_servable(
+        &self,
+        binding: &str,
+        after_serial: Option<&[u8]>,
+        limit: u32,
+    ) -> Result<(Vec<MirrorRow>, Option<Vec<u8>>)> {
+        self.locked(|b| b.page_servable(binding, after_serial, limit))
+    }
+
+    /// Point lookup by serial, including `Excluded` rows — the diagnostic
+    /// truth about a serial the caller explicitly asked about.
+    pub fn point_lookup(&self, binding: &str, serial: &[u8]) -> Result<Option<MirrorRow>> {
+        self.locked(|b| b.point_lookup(binding, serial))
+    }
+
+    /// One page of rows whose values changed, ordered by
+    /// `(changed_at, serial)` (keyset pagination). `Excluded` rows are
+    /// filtered. The cursor is `None` when no rows remain.
+    pub fn page_changes(
+        &self,
+        binding: &str,
+        after: Option<(u64, &[u8])>,
+        limit: u32,
+    ) -> Result<(Vec<MirrorRow>, Option<(u64, Vec<u8>)>)> {
+        self.locked(|b| b.page_changes(binding, after, limit))
+    }
+
+    /// Feed bookkeeping for `binding`, or `None` if it was never synced.
+    pub fn get_meta(&self, binding: &str) -> Result<Option<MirrorMeta>> {
+        self.locked(|b| b.get_meta(binding))
+    }
+
+    /// Store feed bookkeeping for `binding` (plain upsert, no value-diffing).
+    pub fn set_meta(&self, binding: &str, meta: &MirrorMeta) -> Result<()> {
+        self.locked(|b| b.set_meta(binding, meta))
+    }
+
+    fn locked<T>(&self, f: impl FnOnce(&mut dyn Backend) -> Result<T>) -> Result<T> {
+        let mut backend = self
+            .backend
+            .lock()
+            .map_err(|_| SignError::Config("mirror store lock poisoned".into()))?;
+        f(&mut **backend)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    /// Open a store backed by a fresh temporary database.
+    fn open() -> (tempfile::TempDir, Store) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_sqlite(&dir.path().join("mirror.sqlite")).unwrap();
+        (dir, store)
+    }
+
+    /// A minimal row: no uuid, no not_after.
+    fn row(serial: &[u8], status: MirrorStatus, changed_at: u64) -> MirrorRow {
+        MirrorRow {
+            serial: serial.to_vec(),
+            entry_uuid: None,
+            status,
+            not_after: None,
+            changed_at,
+        }
+    }
+
+    fn serials(rows: &[MirrorRow]) -> Vec<Vec<u8>> {
+        rows.iter().map(|r| r.serial.clone()).collect()
+    }
+
+    #[test]
+    fn roundtrip_upsert_and_point_lookup() {
+        let (_dir, store) = open();
+        let good = MirrorRow {
+            serial: vec![0x01],
+            entry_uuid: Some("uuid-1".to_string()),
+            status: MirrorStatus::Good,
+            not_after: Some(2_000_000_000),
+            changed_at: 10,
+        };
+        let revoked = MirrorRow {
+            serial: vec![0x02],
+            entry_uuid: None,
+            status: MirrorStatus::Revoked {
+                revoked_on: 100,
+                rev_reason: Some(1),
+            },
+            not_after: None,
+            changed_at: 20,
+        };
+
+        assert_eq!(
+            store
+                .upsert_rows("ca", &[good.clone(), revoked.clone()])
+                .unwrap(),
+            2
+        );
+
+        assert_eq!(store.point_lookup("ca", &[0x01]).unwrap(), Some(good));
+        assert_eq!(store.point_lookup("ca", &[0x02]).unwrap(), Some(revoked));
+        assert_eq!(store.point_lookup("ca", &[0x03]).unwrap(), None);
+    }
+
+    #[test]
+    fn value_identical_upsert_bumps_nothing() {
+        let (_dir, store) = open();
+        let original = MirrorRow {
+            serial: vec![0x0a],
+            entry_uuid: Some("uuid-a".to_string()),
+            status: MirrorStatus::Good,
+            not_after: Some(1_000),
+            changed_at: 100,
+        };
+        store.upsert_rows("ca", &[original.clone()]).unwrap();
+
+        // Identical values with a later changed_at input: nothing may be
+        // written and the stored changed_at must not move.
+        let identical = MirrorRow {
+            changed_at: 200,
+            ..original
+        };
+        assert_eq!(store.upsert_rows("ca", &[identical]).unwrap(), 0);
+
+        let stored = store.point_lookup("ca", &[0x0a]).unwrap().unwrap();
+        assert_eq!(stored.changed_at, 100);
+    }
+
+    #[test]
+    fn changed_value_upsert_stamps_changed_at() {
+        let (_dir, store) = open();
+        store
+            .upsert_rows("ca", &[row(&[0x0b], MirrorStatus::Good, 100)])
+            .unwrap();
+
+        let revoked = MirrorRow {
+            serial: vec![0x0b],
+            entry_uuid: None,
+            status: MirrorStatus::Revoked {
+                revoked_on: 500,
+                rev_reason: Some(1),
+            },
+            not_after: None,
+            changed_at: 250,
+        };
+        assert_eq!(store.upsert_rows("ca", &[revoked]).unwrap(), 1);
+
+        let stored = store.point_lookup("ca", &[0x0b]).unwrap().unwrap();
+        assert_eq!(stored.changed_at, 250);
+        assert_eq!(
+            stored.status,
+            MirrorStatus::Revoked {
+                revoked_on: 500,
+                rev_reason: Some(1)
+            }
+        );
+    }
+
+    #[test]
+    fn replace_population_deletes_absent() {
+        let (_dir, store) = open();
+        let s1 = MirrorRow {
+            serial: vec![0x01],
+            entry_uuid: Some("uuid-1".to_string()),
+            status: MirrorStatus::Good,
+            not_after: None,
+            changed_at: 10,
+        };
+        let s2 = MirrorRow {
+            serial: vec![0x02],
+            entry_uuid: Some("uuid-2".to_string()),
+            status: MirrorStatus::Good,
+            not_after: None,
+            changed_at: 20,
+        };
+        let s3 = row(&[0x03], MirrorStatus::Good, 30);
+        store.upsert_rows("ca", &[s1.clone(), s2, s3]).unwrap();
+
+        // New population: s1 identical, s2 revoked, s3 absent.
+        let s2_revoked = MirrorRow {
+            serial: vec![0x02],
+            entry_uuid: Some("uuid-2".to_string()),
+            status: MirrorStatus::Revoked {
+                revoked_on: 900,
+                rev_reason: None,
+            },
+            not_after: None,
+            changed_at: 40,
+        };
+        store
+            .replace_population("ca", &[s1.clone(), s2_revoked])
+            .unwrap();
+
+        // The absent serial is gone, the changed row is updated, and the
+        // identical row's changed_at is untouched.
+        assert_eq!(store.point_lookup("ca", &[0x03]).unwrap(), None);
+
+        let changed = store.point_lookup("ca", &[0x02]).unwrap().unwrap();
+        assert_eq!(
+            changed.status,
+            MirrorStatus::Revoked {
+                revoked_on: 900,
+                rev_reason: None
+            }
+        );
+        assert_eq!(changed.changed_at, 40);
+
+        let identical = store.point_lookup("ca", &[0x01]).unwrap().unwrap();
+        assert_eq!(identical.changed_at, 10);
+        assert_eq!(identical, s1);
+    }
+
+    #[test]
+    fn retain_uuids_prunes() {
+        let (_dir, store) = open();
+        let a = MirrorRow {
+            serial: vec![0x01],
+            entry_uuid: Some("A".to_string()),
+            status: MirrorStatus::Good,
+            not_after: None,
+            changed_at: 1,
+        };
+        let b = MirrorRow {
+            serial: vec![0x02],
+            entry_uuid: Some("B".to_string()),
+            status: MirrorStatus::Good,
+            not_after: None,
+            changed_at: 2,
+        };
+        store.upsert_rows("ca", &[a.clone(), b]).unwrap();
+
+        let present = BTreeSet::from(["A".to_string()]);
+        store.retain_uuids("ca", &present).unwrap();
+
+        assert_eq!(store.point_lookup("ca", &[0x01]).unwrap(), Some(a));
+        assert_eq!(store.point_lookup("ca", &[0x02]).unwrap(), None);
+    }
+
+    #[test]
+    fn pagination_keyset() {
+        let (_dir, store) = open();
+        let rows: Vec<MirrorRow> = (1u8..=5)
+            .map(|n| row(&[n], MirrorStatus::Good, u64::from(n)))
+            .collect();
+        store.upsert_rows("ca", &rows).unwrap();
+
+        let (page, cursor) = store.page_servable("ca", None, 2).unwrap();
+        assert_eq!(serials(&page), vec![vec![0x01], vec![0x02]]);
+        assert_eq!(cursor, Some(vec![0x02]));
+
+        let (page, cursor) = store.page_servable("ca", cursor.as_deref(), 2).unwrap();
+        assert_eq!(serials(&page), vec![vec![0x03], vec![0x04]]);
+        assert_eq!(cursor, Some(vec![0x04]));
+
+        let (page, cursor) = store.page_servable("ca", cursor.as_deref(), 2).unwrap();
+        assert_eq!(serials(&page), vec![vec![0x05]]);
+        assert_eq!(cursor, None);
+    }
+
+    #[test]
+    fn changes_keyset_and_excluded_filtering() {
+        let (_dir, store) = open();
+        // Distinct changed_at values plus a tie (0x03/0x05 share 7) to pin
+        // the (changed_at, serial) compound ordering. 0x02 is Excluded.
+        let rows = vec![
+            row(&[0x01], MirrorStatus::Good, 5),
+            row(&[0x02], MirrorStatus::Excluded, 9),
+            row(&[0x03], MirrorStatus::Good, 7),
+            row(&[0x04], MirrorStatus::Good, 3),
+            row(&[0x05], MirrorStatus::Good, 7),
+            row(&[0x06], MirrorStatus::Good, 8),
+        ];
+        store.upsert_rows("ca", &rows).unwrap();
+
+        // Ordered by (changed_at, serial), Excluded row filtered out.
+        let (page, cursor) = store.page_changes("ca", None, 10).unwrap();
+        assert_eq!(
+            serials(&page),
+            vec![vec![0x04], vec![0x01], vec![0x03], vec![0x05], vec![0x06]]
+        );
+        assert_eq!(cursor, None);
+
+        // Keyset continuation through limited pages.
+        let (page, cursor) = store.page_changes("ca", None, 2).unwrap();
+        assert_eq!(serials(&page), vec![vec![0x04], vec![0x01]]);
+        assert_eq!(cursor, Some((5, vec![0x01])));
+
+        let after = cursor.as_ref().map(|(t, s)| (*t, s.as_slice()));
+        let (page, cursor) = store.page_changes("ca", after, 2).unwrap();
+        assert_eq!(serials(&page), vec![vec![0x03], vec![0x05]]);
+        assert_eq!(cursor, Some((7, vec![0x05])));
+
+        // Last partial page: only the excluded row is left beyond it.
+        let after = cursor.as_ref().map(|(t, s)| (*t, s.as_slice()));
+        let (page, cursor) = store.page_changes("ca", after, 2).unwrap();
+        assert_eq!(serials(&page), vec![vec![0x06]]);
+        assert_eq!(cursor, None);
+
+        // Point lookups do surface excluded rows.
+        let excluded = store.point_lookup("ca", &[0x02]).unwrap().unwrap();
+        assert_eq!(excluded.status, MirrorStatus::Excluded);
+    }
+
+    #[test]
+    fn meta_roundtrip() {
+        let (_dir, store) = open();
+        let meta = MirrorMeta {
+            feed_kind: "changelog".to_string(),
+            cursor: Some("opaque".to_string()),
+            complete: true,
+            last_sync: 42,
+            last_full_poll: Some(7),
+            record_count: 1_234,
+        };
+        store.set_meta("ca", &meta).unwrap();
+
+        let got = store.get_meta("ca").unwrap().unwrap();
+        assert_eq!(got, meta);
+        assert_eq!(got.cursor, Some("opaque".to_string()));
+        assert_eq!(got.last_full_poll, Some(7));
+
+        // NULL / false paths round-trip too (cursor-less feeds).
+        let bare = MirrorMeta {
+            feed_kind: "fullpoll".to_string(),
+            cursor: None,
+            complete: false,
+            last_sync: 43,
+            last_full_poll: None,
+            record_count: 0,
+        };
+        store.set_meta("ca", &bare).unwrap();
+        assert_eq!(store.get_meta("ca").unwrap(), Some(bare));
+
+        // A never-synced binding has no meta.
+        assert_eq!(store.get_meta("unknown").unwrap(), None);
+    }
+}
