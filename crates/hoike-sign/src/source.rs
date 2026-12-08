@@ -41,13 +41,39 @@ pub struct CaIdentity {
     pub issuer_key_bytes: Vec<u8>,
 }
 
+/// The completeness proof a source can offer for its most recently synced
+/// scope. Delete visibility is a property of the feed, so the proof says
+/// not just *whether* a full snapshot was established but whether the
+/// source can still see deletions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CompletenessProof {
+    /// A full positive snapshot is proven and the feed sees deletions:
+    /// the source may back an `authoritative-complete` manifest.
+    Authoritative,
+    /// No complete snapshot is proven. A CA configured
+    /// `authoritative-complete` must refuse to sign.
+    Partial,
+    /// A complete snapshot was proven, but the feed cannot see deletions
+    /// and the delete view is older than the configured reconciliation
+    /// bound. Signing downgrades the generation to the existing `partial`
+    /// value rather than claiming completeness.
+    StaleReconcile {
+        /// The configured full-poll reconciliation bound, in seconds.
+        bound_secs: u64,
+        /// The age of the delete view, in seconds.
+        age_secs: u64,
+    },
+}
+
 pub trait RevocationSource: Send + Sync {
     fn snapshot(&self, ca: &CaIdentity) -> Result<StatusSnapshot>;
     fn changes_since(&self, ca: &CaIdentity, since: Epoch) -> Result<Vec<StatusChange>>;
     fn supports_streaming(&self) -> bool;
-    /// True only when the source has established complete positive issuance.
-    fn is_authoritative_complete(&self) -> bool {
-        false
+    /// Completeness proof for the most recently synced scope. Sources that
+    /// cannot prove completeness (CRLs, fresh states, store failures) keep
+    /// the `Partial` default — fail closed.
+    fn completeness(&self) -> CompletenessProof {
+        CompletenessProof::Partial
     }
 }
 

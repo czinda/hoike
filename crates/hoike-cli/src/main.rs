@@ -710,6 +710,12 @@ async fn run_signer_loop(
                 let gen_secs = gen_start.elapsed().as_secs_f64();
                 for s in &signed {
                     hoike_server::obs::record_signer_generation(&s.label, gen_secs);
+                    // The completeness-downgrade audit event is emitted by
+                    // orchestrate at the downgrade decision; the loop adds
+                    // an operational log line only.
+                    if let Some(reason) = &s.completeness_downgrade {
+                        warn!(ca = %s.label, reason = %reason, "completeness downgraded");
+                    }
                     hoike_server::obs::audit!(
                         event = "signer_generation",
                         ca = %s.label,

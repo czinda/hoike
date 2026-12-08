@@ -62,9 +62,8 @@ impl RevocationSource for MockSource {
     fn supports_streaming(&self) -> bool {
         false
     }
-    fn is_authoritative_complete(&self) -> bool {
-        false
-    }
+    // No `completeness` override: the trait's fail-closed `Partial` default
+    // is the old `is_authoritative_complete() -> false`.
 }
 
 /// Re-issue `generate_seal_cert`'s certificate for `key` with an explicit

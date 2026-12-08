@@ -98,6 +98,11 @@ mod imp {
             "hoike_nonce_requests_total",
             "Nonce handling outcomes, by CA, policy, and outcome"
         );
+        describe_counter!(
+            "hoike_completeness_downgrades_total",
+            "Generations downgraded from authoritative-complete to partial by \
+             the reconciliation bound, by CA"
+        );
         describe_gauge!("hoike_bundle_epoch", "Current epoch per CA scope");
         describe_gauge!("hoike_bundle_entries", "Entry count per CA scope");
         describe_gauge!(
@@ -152,6 +157,14 @@ mod imp {
             "ca" => ca.to_string(),
             "policy" => policy.to_string(),
             "outcome" => outcome,
+        )
+        .increment(1);
+    }
+
+    pub fn record_completeness_downgrade(ca: &str) {
+        metrics::counter!(
+            "hoike_completeness_downgrades_total",
+            "ca" => ca.to_string(),
         )
         .increment(1);
     }
@@ -219,6 +232,8 @@ mod imp {
     pub fn record_certid_alg(_ca: &str, _alg: &str) {}
     #[inline]
     pub fn record_nonce(_ca: &str, _policy: &str, _outcome: &'static str) {}
+    #[inline]
+    pub fn record_completeness_downgrade(_ca: &str) {}
     #[inline]
     pub fn record_bundle_load_failure(_ca: &str, _reason: &'static str) {}
     #[inline]
@@ -301,6 +316,7 @@ mod tests {
         record_nonce("ca-a", "ignore", "ignored");
         record_bundle_load_failure("ca-a", "rollback");
         record_signer_generation("ca-a", 0.05);
+        record_completeness_downgrade("ca-a");
 
         let scopes = [ScopeDetail {
             ca_label: "ca-a".into(),
@@ -323,6 +339,7 @@ mod tests {
             "hoike_request_duration_seconds",
             "hoike_certid_hash_alg_total",
             "hoike_nonce_requests_total",
+            "hoike_completeness_downgrades_total",
             "hoike_bundle_load_failures_total",
             "hoike_signer_generation_duration_seconds",
             "hoike_bundle_epoch",

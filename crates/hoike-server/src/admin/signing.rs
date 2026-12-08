@@ -63,6 +63,9 @@ pub async fn sign_ca(
         }
     };
     crate::obs::record_signer_generation(&signed.label, gen_start.elapsed().as_secs_f64());
+    if signed.completeness_downgrade.is_some() {
+        crate::obs::record_completeness_downgrade(&signed.label);
+    }
     crate::obs::audit!(
         event = "signer_generation",
         ca = %signed.label,
@@ -98,6 +101,7 @@ pub async fn sign_ca(
         "ca_label": signed.label,
         "epoch": signed.epoch,
         "entry_count": signed.entry_count,
+        "completeness_downgrade": signed.completeness_downgrade,
         "bundle_count": state.responder.bundle_count(),
         "total_entries": state.responder.total_entries(),
     }))
@@ -150,6 +154,9 @@ pub async fn sign_all(State(state): State<AppState>, auth: Authenticated) -> imp
     let gen_secs = gen_start.elapsed().as_secs_f64();
     for s in &signed {
         crate::obs::record_signer_generation(&s.label, gen_secs);
+        if s.completeness_downgrade.is_some() {
+            crate::obs::record_completeness_downgrade(&s.label);
+        }
         crate::obs::audit!(
             event = "signer_generation",
             ca = %s.label,
@@ -187,6 +194,7 @@ pub async fn sign_all(State(state): State<AppState>, auth: Authenticated) -> imp
                 "ca_label": s.label,
                 "epoch": s.epoch,
                 "entry_count": s.entry_count,
+                "completeness_downgrade": s.completeness_downgrade,
             })
         })
         .collect();

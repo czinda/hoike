@@ -50,6 +50,7 @@ pub use seal::{
     load_seal_certificate, validate_seal_materials,
 };
 pub use source::{
-    CaIdentity, CertificateStatus, Epoch, RevocationSource, StatusChange, StatusSnapshot,
+    CaIdentity, CertificateStatus, CompletenessProof, Epoch, RevocationSource, StatusChange,
+    StatusSnapshot,
 };
 pub use verify::verify_ocsp_response_signature;

@@ -19,7 +19,9 @@ use sha2::Digest as _;
 use tracing::{info, warn};
 
 use crate::mirror;
-use crate::{CaIdentity, CrlSource, GenerationConfig, RevocationSource, SealKey};
+use crate::{
+    CaIdentity, CompletenessProof, CrlSource, GenerationConfig, RevocationSource, SealKey,
+};
 
 /// Producer ID stamped into combined-mode bundles.
 ///
@@ -82,6 +84,13 @@ pub struct SignedScope {
     pub entry_count: usize,
     /// Epoch assigned to this generation (persisted high-water + 1).
     pub epoch: u64,
+    /// Why this generation was downgraded from the CA's configured
+    /// completeness claim to `partial` (the reconciliation-bound failure);
+    /// `None` when the configured claim held. Surfaced to callers for
+    /// metrics and admin status; the audit event is emitted by
+    /// [`sign_ca_scope`] itself. Not serialized — consumers project it
+    /// into their own surfaces.
+    pub completeness_downgrade: Option<String>,
 }
 
 /// Build the persistent revocation sources for a config. Only stateful sources
@@ -300,25 +309,58 @@ pub fn sign_ca_scope(
             .saturating_add(1)
     };
 
+    // The completeness claim is proven per generation. An
+    // authoritative-complete claim needs the source's proof; a source whose
+    // delete view aged past its reconciliation bound downgrades this
+    // generation to the existing partial value — loudly, via the audit
+    // target and the returned reason — rather than refusing to sign or
+    // silently keeping the claim (no manifest format change: mixed fleets
+    // need no rollout).
+    let (completeness, completeness_downgrade) = match ca_config.completeness.as_str() {
+        "authoritative-complete" => match source.completeness() {
+            CompletenessProof::Authoritative => (ahu::Completeness::AuthoritativeComplete, None),
+            CompletenessProof::StaleReconcile {
+                bound_secs,
+                age_secs,
+            } => {
+                // hoike-sign cannot use hoike-server's `audit!` macro; the
+                // audit event is emitted on the `audit` tracing target
+                // directly.
+                tracing::warn!(
+                    target: "audit",
+                    event = "completeness_downgraded",
+                    ca = %ca_config.label,
+                    bound_secs,
+                    age_secs,
+                    "delete view older than the reconciliation bound; \
+                     generation downgraded to partial"
+                );
+                (
+                    ahu::Completeness::Partial,
+                    Some(format!(
+                        "delete view age {age_secs}s exceeds the reconciliation \
+                         bound {bound_secs}s; downgraded to partial"
+                    )),
+                )
+            }
+            CompletenessProof::Partial => {
+                return Err(format!(
+                    "CA '{}': source cannot prove authoritative completeness; configure partial",
+                    ca_config.label
+                ));
+            }
+        },
+        "partial" => (ahu::Completeness::Partial, None),
+        other => return Err(format!("unknown completeness: {other}")),
+    };
+
     let gen_config = GenerationConfig {
         producer_id: COMBINED_PRODUCER_ID.into(),
         epoch,
         validity_secs: ca_config.validity_secs,
         jitter_secs: ca_config.jitter_secs,
         certid_compat: crate::CertIdCompat::parse(&ca_config.certid_compat)?,
-        completeness: match ca_config.completeness.as_str() {
-            "authoritative-complete" if source.is_authoritative_complete() => {
-                ahu::Completeness::AuthoritativeComplete
-            }
-            "authoritative-complete" => {
-                return Err(format!(
-                    "CA '{}': source cannot prove authoritative completeness; configure partial",
-                    ca_config.label
-                ));
-            }
-            "partial" => ahu::Completeness::Partial,
-            other => return Err(format!("unknown completeness: {other}")),
-        },
+        completeness,
         archive_cutoff_secs: ca_config.archive_cutoff_secs,
         ..Default::default()
     };
@@ -345,6 +387,7 @@ pub fn sign_ca_scope(
         entry_count: snapshot.entries.len(),
         epoch,
         bytes: bundle_bytes,
+        completeness_downgrade,
     })
 }
 
@@ -1023,9 +1066,8 @@ mod urgent_tests {
         fn supports_streaming(&self) -> bool {
             false
         }
-        fn is_authoritative_complete(&self) -> bool {
-            false
-        }
+        // No `completeness` override: these tests sign partial-claim scopes,
+        // and the trait's fail-closed `Partial` default is the old `false`.
     }
 
     fn scope_config(dir: &std::path::Path) -> Config {
@@ -1117,5 +1159,154 @@ issuer_key_bytes_b64 = "a2V5"
         assert!(revoked.contains(&vec![0x02]));
         assert!(revoked.contains(&vec![0x03]));
         assert!(!revoked.contains(&vec![0x01]));
+    }
+}
+
+#[cfg(test)]
+mod completeness_tests {
+    use super::*;
+    use crate::source::{
+        CaIdentity, CertificateStatus, CompletenessProof, Epoch, RevocationSource, StatusChange,
+        StatusSnapshot,
+    };
+
+    /// A revocation source with a fixed entry set and completeness proof,
+    /// for exercising the generation-time downgrade path without a live
+    /// directory or CRL.
+    struct MockSource {
+        entries: Vec<(Vec<u8>, CertificateStatus)>,
+        completeness: CompletenessProof,
+    }
+
+    impl MockSource {
+        fn new(entries: Vec<(Vec<u8>, CertificateStatus)>) -> Self {
+            Self {
+                entries,
+                completeness: CompletenessProof::Partial,
+            }
+        }
+
+        fn with_completeness(mut self, completeness: CompletenessProof) -> Self {
+            self.completeness = completeness;
+            self
+        }
+    }
+
+    impl RevocationSource for MockSource {
+        fn snapshot(&self, _ca: &CaIdentity) -> crate::Result<StatusSnapshot> {
+            let now = crate::source::unix_now()?;
+            Ok(StatusSnapshot {
+                entries: self.entries.iter().cloned().collect(),
+                this_update: now,
+                next_update: Some(now + 86400),
+                ..Default::default()
+            })
+        }
+        fn changes_since(
+            &self,
+            _ca: &CaIdentity,
+            _since: Epoch,
+        ) -> crate::Result<Vec<StatusChange>> {
+            Ok(vec![])
+        }
+        fn supports_streaming(&self) -> bool {
+            false
+        }
+        fn completeness(&self) -> CompletenessProof {
+            self.completeness.clone()
+        }
+    }
+
+    /// A CA scope claiming `authoritative-complete`, with state initialized
+    /// so epoch derivation succeeds and a demo signing key so no key or
+    /// seal material files are needed.
+    fn authoritative_config(dir: &std::path::Path) -> Config {
+        let config_path = dir.join("hoike.toml");
+        std::fs::write(
+            &config_path,
+            format!(
+                r#"
+[server]
+[storage]
+bundle_dir = "{}/bundles"
+state_db = "{}/state"
+[[ca]]
+label = "test"
+issuer_name_der_b64 = "bmFtZQ=="
+issuer_key_bytes_b64 = "a2V5"
+completeness = "authoritative-complete"
+
+[ca.signing_key]
+type = "demo"
+"#,
+                dir.display(),
+                dir.display()
+            ),
+        )
+        .unwrap();
+        let config = Config::from_file(&config_path).unwrap();
+        hoike_core::StateStore::initialize(&config.storage.state_db.join("state.json")).unwrap();
+        config
+    }
+
+    #[test]
+    fn stale_reconcile_downgrades_to_partial() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = authoritative_config(dir.path());
+        let source = MockSource::new(vec![(vec![0x01], CertificateStatus::Good)])
+            .with_completeness(CompletenessProof::StaleReconcile {
+                bound_secs: 60,
+                age_secs: 120,
+            });
+
+        // The generation succeeds — a missed reconciliation bound
+        // downgrades the manifest, it does not refuse to sign.
+        let signed = sign_ca_scope(&config, &config.ca[0], &source)
+            .unwrap_or_else(|e| panic!("stale reconcile must downgrade, not error: {e}"));
+
+        let reason = signed
+            .completeness_downgrade
+            .as_deref()
+            .expect("downgrade reason surfaces to callers");
+        assert!(reason.contains("60"), "reason names the bound: {reason}");
+        assert!(reason.contains("120"), "reason names the age: {reason}");
+
+        // The manifest carries the existing partial value — no format
+        // change, so mixed fleets need no rollout.
+        let bundle = ahu::Bundle::from_bytes(&signed.bytes).unwrap();
+        assert_eq!(
+            bundle.manifest.ca_scopes[0].completeness,
+            ahu::Completeness::Partial
+        );
+    }
+
+    #[test]
+    fn partial_proof_still_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = authoritative_config(dir.path());
+        let source = MockSource::new(vec![(vec![0x01], CertificateStatus::Good)]);
+        let err = sign_ca_scope(&config, &config.ca[0], &source).unwrap_err();
+        assert!(
+            err.contains("configure partial"),
+            "unprovable completeness keeps today's error: {err}"
+        );
+    }
+
+    #[test]
+    fn authoritative_proof_unaffected() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = authoritative_config(dir.path());
+        let source = MockSource::new(vec![(vec![0x01], CertificateStatus::Good)])
+            .with_completeness(CompletenessProof::Authoritative);
+        let signed = sign_ca_scope(&config, &config.ca[0], &source).unwrap();
+        assert_eq!(
+            signed.completeness_downgrade, None,
+            "a proven claim needs no downgrade reason"
+        );
+        let bundle = ahu::Bundle::from_bytes(&signed.bytes).unwrap();
+        assert_eq!(
+            bundle.manifest.ca_scopes[0].completeness,
+            ahu::Completeness::AuthoritativeComplete
+        );
     }
 }

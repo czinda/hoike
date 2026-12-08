@@ -53,8 +53,8 @@ use x509_cert::ext::pkix::CrlReason;
 use crate::error::{Result, SignError};
 use crate::mirror::{MirrorMeta, MirrorRow, MirrorStatus, Store};
 use crate::source::{
-    CaIdentity, CertificateStatus, Epoch, RevocationSource, SerialBytes, StatusChange,
-    StatusSnapshot,
+    CaIdentity, CertificateStatus, CompletenessProof, Epoch, RevocationSource, SerialBytes,
+    StatusChange, StatusSnapshot,
 };
 
 // ── Sync Request Control (RFC 4533 §2.2) ────────────────────────────────
@@ -77,13 +77,15 @@ fn encode_sync_request(_mode: u8, cookie: Option<&[u8]>) -> Vec<u8> {
 /// Which change feed populates a source's issuance mirror.
 ///
 /// Defaults to [`FeedKind::Changelog`] when configuration omits `feed`.
-/// `Changelog` and `Timestamp` are not implemented yet; their dispatch arms
-/// reject as configuration errors rather than silently doing nothing.
+/// `Changelog` is not implemented yet (Task 5); its dispatch arm rejects
+/// as a configuration error rather than silently doing nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FeedKind {
     /// 389 DS retro changelog (`cn=changelog`) — incremental, sees deletes.
     Changelog,
-    /// `(modifyTimestamp>=cursor)` search — incremental, cannot see deletes.
+    /// `(modifyTimestamp>=cursor)` search — incremental, cannot see
+    /// deletes; the delete view is bounded by `reconcile_secs` full-poll
+    /// reconciliations.
     Timestamp,
     /// RFC 4533 Content Synchronization — the retained primary path for
     /// RFC 4533-capable directories.
@@ -525,7 +527,7 @@ pub struct DogtagSyncSource {
     /// loop, on-demand signing, and urgent-revocation wakes all land here.
     sync_lock: Mutex<()>,
     /// Binding of the last successful sync or import — the binding
-    /// `is_authoritative_complete` answers for (the trait carries no CA).
+    /// `completeness` answers for (the trait carries no CA).
     last_binding: Mutex<Option<String>>,
     /// Tests only: skip the directory sync in `refresh` so store-backed
     /// serving can be pinned without a live directory.
@@ -609,12 +611,13 @@ impl DogtagSyncSource {
         let feed = self.config.feed;
         std::thread::spawn(move || match feed {
             FeedKind::Syncrepl => Self::run_syncrepl(&config, &binding, &store, resume.as_ref()),
-            FeedKind::Fullpoll => Self::do_full_poll(&config, &binding, &store),
-            // Tasks 4–5 implement these feeds; until then they are explicit
-            // configuration errors, never silent no-ops.
-            FeedKind::Changelog | FeedKind::Timestamp => {
-                Err(SignError::Config("feed not yet implemented".into()))
+            FeedKind::Timestamp => {
+                Self::do_timestamp_sync(&config, &binding, &store, resume.as_ref())
             }
+            FeedKind::Fullpoll => Self::do_full_poll(&config, &binding, &store),
+            // Task 5 implements the changelog feed; until then it is an
+            // explicit configuration error, never a silent no-op.
+            FeedKind::Changelog => Err(SignError::Config("feed not yet implemented".into())),
         })
         .join()
         .map_err(|_| SignError::Config("malformed LDAP synchronization response".into()))?
@@ -806,6 +809,105 @@ impl DogtagSyncSource {
         }
         apply_full_poll(store, binding, records)
     }
+
+    /// Run one timestamp-feed sync for `binding`.
+    ///
+    /// The incremental path searches `(modifyTimestamp>=<cursor>)` under
+    /// the configured base and filter — cheap and universally available,
+    /// but blind to deletions, so it only ever upserts. Deletions are
+    /// instead bounded by reconciliation: when the binding has no usable
+    /// timestamp cursor (never bootstrapped, a cursor-less fullpoll or
+    /// legacy-import meta, or a foreign syncrepl cursor after a feed
+    /// change) or the delete view aged past the configured
+    /// `reconcile_secs`, the sync runs a full-poll reconciliation — the
+    /// only path that sees deletions — and re-establishes the cursor.
+    fn do_timestamp_sync(
+        config: &DogtagSyncConfig,
+        binding: &str,
+        store: &Store,
+        resume: Option<&MirrorMeta>,
+    ) -> Result<()> {
+        let now = crate::source::unix_now()?;
+        // A cursor that does not parse as a generalized time is no timestamp
+        // cursor at all: bootstrap through a reconciliation rather than
+        // erroring (or worse, searching) against foreign feed state.
+        let cursor_secs = resume
+            .and_then(|meta| meta.cursor.as_deref())
+            .and_then(unix_from_generalized_time);
+        let reconcile_due = match (config.reconcile_secs, resume.and_then(|m| m.last_full_poll)) {
+            // No bound configured: the claim is partial and there is
+            // nothing to reconcile against.
+            (None, _) => false,
+            // A complete binding with no reconciliation on record —
+            // including the known deferred retry-wipe shape — reconciles
+            // immediately.
+            (Some(_), None) => true,
+            (Some(bound), Some(last)) => now.saturating_sub(last) >= bound,
+        };
+        if cursor_secs.is_none() || reconcile_due {
+            return Self::reconcile_timestamp(config, binding, store, now);
+        }
+        let cursor_secs = cursor_secs.expect("checked above");
+        let filter = format!(
+            "(&{}(modifyTimestamp>={}))",
+            config.filter,
+            generalized_time_from_unix(cursor_secs)
+        );
+        let mut attrs = DogtagSyncConfig::attrs();
+        attrs.push("modifyTimestamp");
+        let mut conn = connect(&config.ldap_url, &config.tls, config.ca_cert.as_deref())?;
+        conn.simple_bind(&config.bind_dn, &config.bind_password)
+            .map_err(|e| SignError::Config(format!("LDAP bind: {e}")))?
+            .success()
+            .map_err(|e| SignError::Config(format!("LDAP bind: {e}")))?;
+        let (entries, _refs) = conn
+            .search(&config.base_dn, Scope::Subtree, &filter, attrs)
+            .map_err(|e| SignError::Config(format!("LDAP search: {e}")))?
+            .success()
+            .map_err(|e| SignError::Config(format!("LDAP search: {e}")))?;
+        let _ = conn.unbind();
+        let mut batch = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let entry = SearchEntry::construct(entry);
+            if let Some(record) = parse_cert_entry(&entry)? {
+                batch.push((record, entry_modify_timestamp(&entry)?));
+            }
+        }
+        apply_timestamp_batch(store, binding, &batch, resume)
+    }
+
+    /// Full-poll reconciliation for the timestamp feed: rebuild the
+    /// population through the fullpoll path (which sees deletions) and
+    /// re-stamp the meta as the timestamp feed with a cursor at the
+    /// poll-start clock.
+    fn reconcile_timestamp(
+        config: &DogtagSyncConfig,
+        binding: &str,
+        store: &Store,
+        poll_started: u64,
+    ) -> Result<()> {
+        Self::do_full_poll(config, binding, store)?;
+        let meta = store
+            .get_meta(binding)?
+            .ok_or_else(|| SignError::Config("full poll left no mirror meta".into()))?;
+        store.set_meta(
+            binding,
+            &MirrorMeta {
+                feed_kind: "timestamp".to_string(),
+                // The cursor starts at the poll-start clock: entries
+                // modified during the enumeration may or may not be in its
+                // results, so the next incremental search re-delivers them
+                // (at-least-once). This assumes the directory's clock is
+                // not behind the signer's by more than the enumeration
+                // duration.
+                cursor: Some(generalized_time_from_unix(poll_started)),
+                complete: meta.complete,
+                last_sync: meta.last_sync,
+                last_full_poll: meta.last_full_poll,
+                record_count: meta.record_count,
+            },
+        )
+    }
 }
 
 /// Apply a full-poll result set to the mirror: the population is replaced
@@ -828,6 +930,82 @@ fn apply_full_poll(store: &Store, binding: &str, records: Vec<StoredRecord>) -> 
             record_count,
         },
     )
+}
+
+/// Apply one timestamp-feed exchange to the mirror and stamp timestamp
+/// meta.
+///
+/// Entries are `(record, modifyTimestamp)` pairs parsed off the wire; the
+/// apply runs only after the LDAP exchange succeeded, so a failed exchange
+/// leaves the mirror untouched. Rows upsert with `changed_at` from the
+/// entry's `modifyTimestamp` — the time the values changed at the source,
+/// never the sync clock — and the feed never deletes: a serial absent from
+/// the batch was merely unchanged, not removed (the timestamp search cannot
+/// see deletions; the delete view is bounded by the reconciliations in
+/// [`DogtagSyncSource::do_timestamp_sync`]). The cursor advances to the
+/// newest `modifyTimestamp` seen, never regressing below the resumed
+/// cursor (the search was `>=` cursor).
+fn apply_timestamp_batch(
+    store: &Store,
+    binding: &str,
+    entries: &[(StoredRecord, u64)],
+    resume: Option<&MirrorMeta>,
+) -> Result<()> {
+    // Same clone-misconfiguration guard as the syncrepl batch: two
+    // directory entries sharing one serial would coalesce
+    // last-write-wins in the store, so reject the whole batch before any
+    // write.
+    let mut serials = BTreeSet::new();
+    for (record, _) in entries {
+        if !serials.insert(record.serial.as_slice()) {
+            return Err(SignError::Config(format!(
+                "duplicate certificate serial {} in source",
+                hex::encode(&record.serial)
+            )));
+        }
+    }
+    let rows: Vec<MirrorRow> = entries
+        .iter()
+        .map(|(record, modified)| record.to_row(None, *modified))
+        .collect();
+    store.upsert_rows(binding, &rows)?;
+    let now = crate::source::unix_now()?;
+    let max_seen = entries.iter().map(|(_, modified)| *modified).max();
+    let resume_cursor = resume
+        .and_then(|meta| meta.cursor.as_deref())
+        .and_then(unix_from_generalized_time);
+    let cursor_secs = [max_seen, resume_cursor].into_iter().flatten().max();
+    store.set_meta(
+        binding,
+        &MirrorMeta {
+            feed_kind: "timestamp".to_string(),
+            cursor: cursor_secs.map(generalized_time_from_unix),
+            // The incremental feed proves nothing about completeness by
+            // itself; carry whatever the reconciliation established.
+            complete: resume.is_some_and(|meta| meta.complete),
+            last_sync: now,
+            // A timestamp sync is not a reconciliation; carry the bound
+            // forward from whatever established it.
+            last_full_poll: resume.and_then(|meta| meta.last_full_poll),
+            record_count: entries.len() as u64,
+        },
+    )
+}
+
+/// Extract an entry's `modifyTimestamp` (GeneralizedTime) as unix seconds.
+///
+/// The timestamp feed's row stamping and cursor both derive from this
+/// attribute; an entry without it cannot be honestly stamped, so it fails
+/// the exchange rather than silently falling back to the sync clock.
+fn entry_modify_timestamp(entry: &SearchEntry) -> Result<u64> {
+    let value = entry
+        .attrs
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("modifyTimestamp"))
+        .and_then(|(_, values)| values.first())
+        .ok_or_else(|| SignError::Config("entry has no modifyTimestamp".into()))?;
+    unix_from_generalized_time(value)
+        .ok_or_else(|| SignError::Config(format!("invalid modifyTimestamp {value:?}")))
 }
 
 impl RevocationSource for DogtagSyncSource {
@@ -884,20 +1062,51 @@ impl RevocationSource for DogtagSyncSource {
     fn supports_streaming(&self) -> bool {
         false
     }
-    fn is_authoritative_complete(&self) -> bool {
+    fn completeness(&self) -> CompletenessProof {
         let binding = self
             .last_binding
             .lock()
             .ok()
             .and_then(|guard| guard.clone());
-        match binding {
-            Some(binding) => self
-                .store
-                .get_meta(&binding)
-                .map(|meta| meta.is_some_and(|m| m.complete))
-                .unwrap_or(false),
-            None => false,
+        let Some(binding) = binding else {
+            return CompletenessProof::Partial;
+        };
+        let Ok(Some(meta)) = self.store.get_meta(&binding) else {
+            return CompletenessProof::Partial;
+        };
+        if !meta.complete {
+            return CompletenessProof::Partial;
         }
+        if meta.feed_kind == "timestamp" {
+            // The timestamp feed cannot see deletions between full-poll
+            // reconciliations, so its proof holds only within the
+            // configured reconciliation bound.
+            let Some(bound_secs) = self.config.reconcile_secs else {
+                // No bound configured: the delete-view age is unbounded.
+                // Config validation rejects this combination for
+                // authoritative-complete claims; fail closed regardless.
+                return CompletenessProof::Partial;
+            };
+            // A clock that cannot be read proves nothing.
+            let Ok(now) = crate::source::unix_now() else {
+                return CompletenessProof::Partial;
+            };
+            // `last_full_poll == None` while complete can only occur via
+            // the known deferred retry-wipe minor (the syncRefreshRequired
+            // retry restarts with a cleared resume). The delete-view age is
+            // then unknown; fail closed as unbounded rather than claiming
+            // the bound holds.
+            let age_secs = meta
+                .last_full_poll
+                .map_or(u64::MAX, |last| now.saturating_sub(last));
+            if age_secs > bound_secs {
+                return CompletenessProof::StaleReconcile {
+                    bound_secs,
+                    age_secs,
+                };
+            }
+        }
+        CompletenessProof::Authoritative
     }
 }
 
@@ -985,7 +1194,16 @@ fn parse_generalized_time(s: &str) -> Option<u64> {
     if s.len() >= 13 && s.len() != 14 && s.bytes().all(|b| b.is_ascii_digit()) {
         return s.parse::<u64>().ok().map(|ms| ms / 1000);
     }
-    // GeneralizedTime: YYYYMMDDHHMMSS with an optional trailing 'Z'.
+    unix_from_generalized_time(s)
+}
+
+/// Parse an LDAP GeneralizedTime (`YYYYMMDDHHMMSS`, optional trailing `Z`)
+/// into Unix seconds. Strict: anything else yields `None`.
+///
+/// The timestamp feed's cursor and `modifyTimestamp` handling both go
+/// through here; the epoch-milliseconds tolerance for Dogtag's
+/// `revokedOn`/`notAfter` lives in [`parse_generalized_time`] only.
+fn unix_from_generalized_time(s: &str) -> Option<u64> {
     let digits = s.strip_suffix('Z').unwrap_or(s);
     if digits.len() != 14 || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
@@ -1009,6 +1227,31 @@ fn parse_generalized_time(s: &str) -> Option<u64> {
     let days = era * 146097 + doe - 719468;
     let secs = days * 86400 + hour * 3600 + min * 60 + sec;
     u64::try_from(secs).ok()
+}
+
+/// Format Unix seconds as LDAP GeneralizedTime (`YYYYMMDDHHMMSSZ`, UTC).
+///
+/// Inverse of [`unix_from_generalized_time`]; the cursor format the
+/// timestamp feed stores in `mirror_meta` and searches with.
+fn generalized_time_from_unix(secs: u64) -> String {
+    let days = (secs / 86400) as i64;
+    let hour = (secs / 3600) % 24;
+    let minute = (secs / 60) % 60;
+    let second = secs % 60;
+    // Civil date from days since 1970-01-01 (Howard Hinnant's
+    // civil_from_days). `secs` is unsigned so `z` is always non-negative
+    // and the algorithm's negative-era branch cannot occur.
+    let z = days + 719_468;
+    let era = z / 146_097;
+    let doe = z - era * 146_097; // [0, 146096]
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
+    let mp = (5 * doy + 2) / 153; // [0, 11]
+    let day = doy - (153 * mp + 2) / 5 + 1; // [1, 31]
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }; // [1, 12]
+    let year = if month <= 2 { y + 1 } else { y };
+    format!("{year:04}{month:02}{day:02}{hour:02}{minute:02}{second:02}Z")
 }
 
 /// Parse a hex serial like `0x2a` or `2a` into bytes.
@@ -1806,5 +2049,144 @@ mod tests {
         // reconstruction.
         std::fs::write(&path, b"legacy-cookie").unwrap();
         assert!(load_legacy_checkpoint(&path, "source-a").is_none());
+    }
+
+    // ── Timestamp feed ──────────────────────────────────────────────────
+
+    #[test]
+    fn generalized_time_helpers_roundtrip() {
+        // Known values pinned against RFC 4517 GeneralizedTime.
+        assert_eq!(generalized_time_from_unix(0), "19700101000000Z");
+        assert_eq!(generalized_time_from_unix(1_000_000_000), "20010909014640Z");
+        // Leap-year day (2000 is a leap year: divisible by 400).
+        assert_eq!(generalized_time_from_unix(951_782_400), "20000229000000Z");
+        assert_eq!(generalized_time_from_unix(1_709_164_800), "20240229000000Z");
+        // 2100 is NOT a leap year (divisible by 100, not 400): March 1 is
+        // day 59, not 60, after New Year.
+        assert_eq!(generalized_time_from_unix(4_107_542_400), "21000301000000Z");
+        // With and without the trailing Z.
+        assert_eq!(unix_from_generalized_time("19700101000000Z"), Some(0));
+        assert_eq!(
+            unix_from_generalized_time("20010909014640"),
+            Some(1_000_000_000)
+        );
+        // Every formatted value parses back to the same instant.
+        for secs in [
+            0,
+            1,
+            951_782_400,
+            1_000_000_000,
+            1_700_000_000,
+            2_147_483_647,
+            4_107_542_400,
+        ] {
+            let gt = generalized_time_from_unix(secs);
+            assert_eq!(
+                unix_from_generalized_time(&gt),
+                Some(secs),
+                "round trip {secs}"
+            );
+        }
+        // Malformed values are rejected — the cursor is never silently wrong.
+        assert_eq!(unix_from_generalized_time("not-a-time"), None);
+        assert_eq!(unix_from_generalized_time("20011301000000Z"), None); // month 13
+        assert_eq!(unix_from_generalized_time("200109090146"), None); // too short
+        assert_eq!(unix_from_generalized_time(""), None);
+        // Pre-epoch times are out of range for the u64 cursor domain.
+        assert_eq!(unix_from_generalized_time("19691231235959Z"), None);
+    }
+
+    #[test]
+    fn timestamp_feed_changed_at_from_modifytimestamp() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_store(dir.path());
+
+        // Source-change times pinned to January 1970, far from any wall
+        // clock: changed_at must come from the entry's modifyTimestamp,
+        // never the sync clock.
+        let mtime = 1_234_567;
+        let entries = vec![
+            (stored_record(&[0x01], None, false, None), mtime),
+            (
+                stored_record(&[0x02], Some((9, Some(1))), false, Some(2_000_000_000)),
+                mtime + 10,
+            ),
+        ];
+        apply_timestamp_batch(&store, "ca", &entries, None).unwrap();
+
+        let row = store.point_lookup("ca", &[0x01]).unwrap().unwrap();
+        assert_eq!(row.changed_at, mtime);
+        let row = store.point_lookup("ca", &[0x02]).unwrap().unwrap();
+        assert_eq!(row.changed_at, mtime + 10);
+
+        // Meta: timestamp feed, cursor at the newest modifyTimestamp seen.
+        let meta = store.get_meta("ca").unwrap().unwrap();
+        assert_eq!(meta.feed_kind, "timestamp");
+        assert_eq!(meta.cursor, Some(generalized_time_from_unix(mtime + 10)));
+        assert_eq!(meta.record_count, 2);
+    }
+
+    #[test]
+    fn timestamp_feed_applies_no_deletes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_store(dir.path());
+
+        // A reconciled population: 0x01 and 0x02.
+        apply_full_poll(
+            &store,
+            "ca",
+            vec![
+                stored_record(&[0x01], None, false, None),
+                stored_record(&[0x02], None, false, None),
+            ],
+        )
+        .unwrap();
+        let resume = store.get_meta("ca").unwrap();
+        assert!(resume.as_ref().unwrap().complete);
+
+        // A timestamp batch that only mentions 0x01 (now revoked): 0x02 is
+        // absent because it is unchanged, not because it was deleted — the
+        // feed cannot see deletions, so it must never remove rows.
+        apply_timestamp_batch(
+            &store,
+            "ca",
+            &[(stored_record(&[0x01], Some((9, None)), false, None), 5_000)],
+            resume.as_ref(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            store
+                .point_lookup("ca", &[0x02])
+                .unwrap()
+                .map(|r| r.changed_at),
+            Some(resume.as_ref().unwrap().last_sync),
+            "absent-from-batch serial survives with its changed_at untouched"
+        );
+        let row = store.point_lookup("ca", &[0x01]).unwrap().unwrap();
+        assert_eq!(
+            row.status,
+            MirrorStatus::Revoked {
+                revoked_on: 9,
+                rev_reason: None
+            }
+        );
+        assert_eq!(row.changed_at, 5_000);
+        // Completeness carries through incremental applies (the batch
+        // proves nothing about completeness by itself).
+        assert!(store.get_meta("ca").unwrap().unwrap().complete);
+
+        // A later batch with an OLDER modifyTimestamp never regresses the
+        // cursor below the resumed position (the search was >= cursor).
+        let resume = store.get_meta("ca").unwrap();
+        apply_timestamp_batch(
+            &store,
+            "ca",
+            &[(stored_record(&[0x03], None, false, None), 4_000)],
+            resume.as_ref(),
+        )
+        .unwrap();
+        let meta = store.get_meta("ca").unwrap().unwrap();
+        assert_eq!(meta.cursor, Some(generalized_time_from_unix(5_000)));
     }
 }
