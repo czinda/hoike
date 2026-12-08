@@ -10,8 +10,12 @@
 //! Issued-serial state and feed position persist in the SQL issuance mirror
 //! ([`crate::mirror::Store`]): each exchange stages its effect off the wire
 //! and applies it through the store only after the directory exchange
-//! succeeds, so a failed refresh leaves the mirror untouched (the atomicity
-//! the JSON checkpoint's atomic replacement used to provide). A legacy JSON
+//! succeeds, so a failed exchange leaves the mirror untouched. The apply
+//! itself is a short sequence of store transactions, not one atomic write:
+//! a rebuild (a cookie-less initial refresh) degrades its feed position
+//! *before* clearing the population, so a rebuild interrupted by a local
+//! store failure or process kill restarts cookie-less on the next sync
+//! instead of resuming a delta onto a wiped population. A legacy JSON
 //! checkpoint is imported once, on first open of a binding with no mirror
 //! meta. Legacy cookie-only state is ignored; only syncRefreshRequired
 //! triggers a full retry.
@@ -293,8 +297,10 @@ fn decode_cursor(cursor: &str) -> Option<Vec<u8>> {
 ///
 /// Entries accumulate in stream order and touch the store only in
 /// [`SyncBatch::apply`] — after the LDAP exchange has completed — so a
-/// failed or malformed refresh leaves the mirror untouched, the same
-/// atomicity the JSON checkpoint's atomic replacement used to provide.
+/// failed or malformed exchange leaves the mirror untouched. The apply is a
+/// short sequence of store transactions rather than a single atomic write;
+/// see [`SyncBatch::apply`] for how an interrupted rebuild stays
+/// recoverable.
 struct SyncBatch {
     /// Timestamp stamped on upserted rows this exchange.
     changed_at: u64,
@@ -312,6 +318,11 @@ struct SyncBatch {
     /// SyncDone's refreshDeletes flag: when true, deletions were explicit
     /// and no present-pruning runs.
     refresh_deletes: bool,
+    /// Tests only: abort the apply immediately after the rebuild's
+    /// population clear — the crash window between the clear and the final
+    /// meta write — so the degraded-position ordering can be pinned.
+    #[cfg(test)]
+    interrupt_after_clear: bool,
 }
 
 enum SyncOp {
@@ -328,6 +339,8 @@ impl SyncBatch {
             ops: Vec::new(),
             present: BTreeSet::new(),
             refresh_deletes: false,
+            #[cfg(test)]
+            interrupt_after_clear: false,
         }
     }
 
@@ -380,16 +393,63 @@ impl SyncBatch {
     /// UUID still ends deleted), with consecutive same-kind ops coalesced
     /// into one store call so a full refresh is one upsert. A rebuild
     /// exchange (started cookie-less) clears the binding first, exactly as
-    /// the in-memory reducer cleared its staged records. In the
-    /// refreshPresent variant the population is pruned down to the present
-    /// set, exactly as the in-memory `records.retain` did.
+    /// the in-memory reducer cleared its staged records — after degrading
+    /// the feed position (see the rebuild arm). In the refreshPresent
+    /// variant the population is pruned down to the present set, exactly as
+    /// the in-memory `records.retain` did.
     fn apply(&self, store: &Store, binding: &str, resume: Option<&MirrorMeta>) -> Result<()> {
+        // Two directory entries sharing one serial is a clone
+        // misconfiguration with order-dependent status; the store's
+        // (binding, serial) key would silently coalesce them
+        // last-write-wins, so reject the whole batch before any write —
+        // the check the retired `Checkpoint::finish` ran over its record
+        // set. (Cross-exchange duplicates via store comparison are a
+        // separate, unbuilt concern.)
+        let mut serials = BTreeSet::new();
+        for op in &self.ops {
+            if let SyncOp::Upsert(row) = op {
+                if !serials.insert(row.serial.as_slice()) {
+                    return Err(SignError::Config(format!(
+                        "duplicate certificate serial {} in source",
+                        hex::encode(&row.serial)
+                    )));
+                }
+            }
+        }
+
         if self.rebuild {
             // Initial refresh: rebuild from scratch. The old reducer
             // cleared its staged records before the exchange; against the
             // store the clear is staged with the rest so a failed exchange
-            // still leaves the previous population intact.
+            // still leaves the previous population intact. Each store call
+            // is its own transaction, so a local failure or process kill
+            // mid-apply could otherwise strand the OLD feed position on a
+            // wiped population — the next sync would resume a delta onto
+            // it and the population would never be re-delivered. The
+            // position is therefore degraded BEFORE the clear: cursor
+            // dropped, completeness unproven. An interrupted rebuild then
+            // restarts cookie-less (rebuild) on the next sync and
+            // self-heals.
+            store.set_meta(
+                binding,
+                &MirrorMeta {
+                    feed_kind: "syncrepl".to_string(),
+                    cursor: None,
+                    complete: false,
+                    last_sync: crate::source::unix_now()?,
+                    last_full_poll: resume.and_then(|meta| meta.last_full_poll),
+                    record_count: 0,
+                },
+            )?;
             store.replace_population(binding, &[])?;
+            #[cfg(test)]
+            if self.interrupt_after_clear {
+                // Simulates a process kill at the worst point of the apply:
+                // population cleared, exchange never finished.
+                return Err(SignError::Config(
+                    "simulated crash after rebuild clear (test fault)".into(),
+                ));
+            }
         }
         let mut upserts: Vec<MirrorRow> = Vec::new();
         let mut deletes: Vec<String> = Vec::new();
@@ -1198,6 +1258,17 @@ mod tests {
         Store::open_sqlite(&dir.join("mirror.sqlite3")).unwrap()
     }
 
+    fn sync_state(
+        state: ldap3::controls::EntryState,
+        uuid: [u8; 16],
+    ) -> ldap3::controls::SyncState {
+        ldap3::controls::SyncState {
+            state,
+            entry_uuid: uuid.to_vec(),
+            cookie: None,
+        }
+    }
+
     fn stored_record(
         serial: &[u8],
         revoked: Option<(u64, Option<u32>)>,
@@ -1513,6 +1584,138 @@ mod tests {
         );
         let meta = store.get_meta("ca").unwrap().unwrap();
         assert_eq!(meta.cursor, Some("syncrepl:01".to_string()));
+    }
+
+    #[test]
+    fn duplicate_serials_reject_the_batch_before_any_write() {
+        use ldap3::controls::EntryState;
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_store(dir.path());
+
+        // An initialized binding to observe against.
+        let mut seed = SyncBatch::new(1_000);
+        seed.apply_entry(
+            sync_state(EntryState::Add, [1; 16]),
+            Some(stored_record(&[0x01], None, false, None)),
+        )
+        .unwrap();
+        seed.finish(None, false);
+        seed.apply(&store, "ca", None).unwrap();
+        let before_rows = store.snapshot_rows("ca").unwrap();
+        let before_meta = store.get_meta("ca").unwrap().unwrap();
+
+        // Two different uuids carrying the same serial — a clone
+        // misconfiguration with conflicting statuses that would otherwise
+        // coalesce last-write-wins, order-dependently.
+        let mut batch = SyncBatch::new(2_000);
+        batch
+            .apply_entry(
+                sync_state(EntryState::Add, [2; 16]),
+                Some(stored_record(&[0x2a], None, false, None)),
+            )
+            .unwrap();
+        batch
+            .apply_entry(
+                sync_state(EntryState::Add, [3; 16]),
+                Some(stored_record(&[0x2a], Some((9, None)), false, None)),
+            )
+            .unwrap();
+        batch.finish(None, false);
+        let err = batch.apply(&store, "ca", None).unwrap_err();
+        assert!(
+            matches!(err, SignError::Config(ref m) if m.contains("duplicate certificate serial")
+                && m.contains(hex::encode([0x2a]).as_str())),
+            "expected duplicate-serial rejection naming the serial: {err:?}"
+        );
+
+        // The batch was rejected before any write: rows and meta unchanged.
+        assert_eq!(store.snapshot_rows("ca").unwrap(), before_rows);
+        assert_eq!(store.get_meta("ca").unwrap().unwrap(), before_meta);
+    }
+
+    #[test]
+    fn interrupted_rebuild_self_heals_from_degraded_meta() {
+        use ldap3::controls::EntryState;
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_store(dir.path());
+
+        // A healthy synced binding: population plus a cookie'd, complete
+        // meta.
+        let mut healthy = SyncBatch::new(1_000);
+        healthy
+            .apply_entry(
+                sync_state(EntryState::Add, [1; 16]),
+                Some(stored_record(&[0x01], None, false, None)),
+            )
+            .unwrap();
+        healthy
+            .apply_entry(
+                sync_state(EntryState::Add, [2; 16]),
+                Some(stored_record(&[0x02], None, false, None)),
+            )
+            .unwrap();
+        healthy.finish(Some(vec![7, 7]), false);
+        healthy.apply(&store, "ca", None).unwrap();
+        let meta = store.get_meta("ca").unwrap().unwrap();
+        assert_eq!(meta.cursor, Some("syncrepl:0707".to_string()));
+        assert!(meta.complete);
+
+        // A rebuild exchange interrupted right after the population clear —
+        // the crash window between the clear and the final meta write. The
+        // population is wiped, but the meta written *before* the clear is
+        // degraded: cursor gone, completeness unproven. The next sync must
+        // not be able to resume the old position onto the wiped population.
+        let mut interrupted = SyncBatch::new(2_000);
+        interrupted.rebuild = true;
+        interrupted.interrupt_after_clear = true;
+        interrupted
+            .apply_entry(
+                sync_state(EntryState::Add, [3; 16]),
+                Some(stored_record(&[0x03], None, false, None)),
+            )
+            .unwrap();
+        interrupted.finish(Some(vec![8, 8]), false);
+        assert!(interrupted.apply(&store, "ca", None).is_err());
+
+        let meta = store.get_meta("ca").unwrap().unwrap();
+        assert_eq!(
+            meta.cursor, None,
+            "interrupted rebuild must degrade the cursor"
+        );
+        assert!(
+            !meta.complete,
+            "interrupted rebuild must not claim completeness"
+        );
+        assert!(
+            store.snapshot_rows("ca").unwrap().is_empty(),
+            "population was cleared by the interrupted rebuild"
+        );
+
+        // Self-heal: the degraded cursor makes the next exchange cookie-less
+        // (rebuild), which re-delivers and restores the full population.
+        let mut heal = SyncBatch::new(3_000);
+        heal.rebuild = true;
+        heal.apply_entry(
+            sync_state(EntryState::Add, [3; 16]),
+            Some(stored_record(&[0x03], None, false, None)),
+        )
+        .unwrap();
+        heal.apply_entry(
+            sync_state(EntryState::Add, [4; 16]),
+            Some(stored_record(&[0x04], None, false, None)),
+        )
+        .unwrap();
+        heal.finish(Some(vec![9, 9]), false);
+        heal.apply(&store, "ca", None).unwrap();
+
+        let rows = store.snapshot_rows("ca").unwrap();
+        assert_eq!(
+            rows.iter().map(|r| r.serial.clone()).collect::<Vec<_>>(),
+            vec![vec![0x03], vec![0x04]]
+        );
+        let meta = store.get_meta("ca").unwrap().unwrap();
+        assert_eq!(meta.cursor, Some("syncrepl:0909".to_string()));
+        assert!(meta.complete);
     }
 
     #[test]
