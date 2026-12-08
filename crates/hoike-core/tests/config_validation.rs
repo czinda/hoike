@@ -555,3 +555,122 @@ fn max_chain_is_no_longer_a_configurable_field() {
     assert!(err.contains("unknown field"), "{err}");
     assert!(err.contains("max_chain"), "{err}");
 }
+
+/// A combined-mode dogtag-sync CA with `source_extra` appended to its source
+/// block, so each feed/backend test only states the options it exercises.
+fn dogtag_sync_config(source_extra: &str, completeness: &str) -> Config {
+    parse_config(&format!(
+        r#"
+[server]
+mode = "combined"
+
+[storage]
+bundle_dir = "/tmp/bundles"
+
+[[ca]]
+label = "test-ca"
+completeness = "{completeness}"
+
+[ca.source]
+type = "dogtag-sync"
+ldap_url = "ldap://ds.example:3389"
+base_dn = "ou=certificateRepository,ou=ca,o=test"
+{source_extra}
+
+[ca.signing_key]
+type = "demo"
+"#
+    ))
+}
+
+#[test]
+fn dogtag_feed_rejects_unknown_values() {
+    let config = dogtag_sync_config(r#"feed = "changel0g""#, "partial");
+    let msg = config.validate_for_mode().unwrap_err().to_string();
+    assert!(msg.contains("feed"), "error must name feed: {msg}");
+    for valid in ["changelog", "timestamp", "syncrepl", "fullpoll"] {
+        assert!(
+            msg.contains(valid),
+            "error must name valid feed '{valid}': {msg}"
+        );
+    }
+}
+
+#[test]
+fn dogtag_mirror_backend_rejects_unknown_values() {
+    let config = dogtag_sync_config(r#"mirror_backend = "oracle""#, "partial");
+    let msg = config.validate_for_mode().unwrap_err().to_string();
+    assert!(
+        msg.contains("mirror_backend"),
+        "error must name mirror_backend: {msg}"
+    );
+    for valid in ["sqlite", "postgres", "mariadb"] {
+        assert!(
+            msg.contains(valid),
+            "error must name valid backend '{valid}': {msg}"
+        );
+    }
+}
+
+#[test]
+fn timestamp_feed_requires_reconcile_secs_for_authoritative_complete() {
+    let config = dogtag_sync_config(r#"feed = "timestamp""#, "authoritative-complete");
+    let msg = config.validate_for_mode().unwrap_err().to_string();
+    assert!(
+        msg.contains("reconcile_secs"),
+        "error must name reconcile_secs: {msg}"
+    );
+    assert!(
+        msg.contains("partial"),
+        "error must offer the partial fallback: {msg}"
+    );
+
+    // A reconciliation interval, or a partial completeness claim, is accepted.
+    let config = dogtag_sync_config(
+        "feed = \"timestamp\"\nreconcile_secs = 86400",
+        "authoritative-complete",
+    );
+    config.validate_for_mode().unwrap();
+    let config = dogtag_sync_config(r#"feed = "timestamp""#, "partial");
+    config.validate_for_mode().unwrap();
+}
+
+#[test]
+fn non_sqlite_backend_requires_dsn_env() {
+    let config = dogtag_sync_config(r#"mirror_backend = "postgres""#, "partial");
+    let msg = config.validate_for_mode().unwrap_err().to_string();
+    assert!(
+        msg.contains("mirror_dsn_env"),
+        "error must name mirror_dsn_env: {msg}"
+    );
+
+    let config = dogtag_sync_config(
+        "mirror_backend = \"postgres\"\nmirror_dsn_env = \"HOIKE_MIRROR_DSN\"",
+        "partial",
+    );
+    config.validate_for_mode().unwrap();
+}
+
+#[test]
+fn feed_and_backend_defaults_accepted() {
+    let config = dogtag_sync_config("", "partial");
+    config.validate_for_mode().unwrap();
+
+    // Defaults ("changelog", "sqlite") are resolved by the consumers, not
+    // baked into the core config type.
+    match config.ca[0].source.as_ref().expect("source configured") {
+        hoike_core::config::SourceConfig::DogtagSync {
+            feed,
+            reconcile_secs,
+            mirror_backend,
+            mirror_dsn_env,
+            ..
+        } => {
+            assert!(feed.is_none());
+            assert!(reconcile_secs.is_none());
+            assert!(mirror_backend.is_none());
+            assert!(mirror_dsn_env.is_none());
+        }
+        other => panic!("expected dogtag-sync source, got {other:?}"),
+    }
+}

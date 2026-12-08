@@ -71,6 +71,7 @@ pub fn create_persistent_sources(
                 filter,
                 tls,
                 ca_cert,
+                ..
             } => {
                 let password =
                     resolve_ldap_password(bind_password.as_deref(), bind_password_env.as_deref())?;

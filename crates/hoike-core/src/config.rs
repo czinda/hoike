@@ -264,6 +264,65 @@ impl CaConfig {
             "ml-dsa-44" | "ml-dsa-65" | "ml-dsa-87"
         )
     }
+
+    /// Validate source-specific options. Feed capability and backend
+    /// availability are runtime/build concerns (enforced at store
+    /// construction); this pass only rejects values that can never work and
+    /// combinations that would silently weaken the completeness claim.
+    fn validate_source(&self) -> crate::error::Result<()> {
+        let Some(SourceConfig::DogtagSync {
+            feed,
+            reconcile_secs,
+            mirror_backend,
+            mirror_dsn_env,
+            ..
+        }) = self.source.as_ref()
+        else {
+            return Ok(());
+        };
+        const FEEDS: [&str; 4] = ["changelog", "timestamp", "syncrepl", "fullpoll"];
+        const BACKENDS: [&str; 3] = ["sqlite", "postgres", "mariadb"];
+        let feed = feed.as_deref().unwrap_or("changelog");
+        if !FEEDS.contains(&feed) {
+            return Err(crate::error::CoreError::Config(format!(
+                "CA '{}' has invalid source feed '{}' — expected one of: {}",
+                self.label,
+                feed,
+                FEEDS.join(", ")
+            )));
+        }
+        let backend = mirror_backend.as_deref().unwrap_or("sqlite");
+        if !BACKENDS.contains(&backend) {
+            return Err(crate::error::CoreError::Config(format!(
+                "CA '{}' has invalid mirror_backend '{}' — expected one of: {}",
+                self.label,
+                backend,
+                BACKENDS.join(", ")
+            )));
+        }
+        if backend != "sqlite" && mirror_dsn_env.is_none() {
+            return Err(crate::error::CoreError::Config(format!(
+                "CA '{}': mirror_backend '{}' requires mirror_dsn_env naming the environment \
+                 variable that holds the DSN — the DSN is never stored in the config file",
+                self.label, backend
+            )));
+        }
+        // The timestamp feed cannot observe deletions, so an
+        // authoritative-complete claim needs a bound on the delete view.
+        if feed == "timestamp"
+            && self.completeness == "authoritative-complete"
+            && reconcile_secs.is_none()
+        {
+            return Err(crate::error::CoreError::Config(format!(
+                "CA '{}': feed = \"timestamp\" cannot observe deletions, so completeness = \
+                 \"authoritative-complete\" requires reconcile_secs (the full-poll \
+                 reconciliation interval) — configure reconcile_secs or use completeness = \
+                 \"partial\"",
+                self.label
+            )));
+        }
+        Ok(())
+    }
 }
 
 /// TOML-level key rotation configuration.
@@ -325,6 +384,9 @@ pub enum SigningKeyConfig {
 
 #[derive(Debug, Deserialize, Clone)]
 #[serde(tag = "type")]
+// Parsed once at startup and stored per CA; the variant size difference is
+// irrelevant, so prefer the flat field list over boxing for consumers.
+#[allow(clippy::large_enum_variant)]
 pub enum SourceConfig {
     #[serde(rename = "crl")]
     Crl {
@@ -366,6 +428,27 @@ pub enum SourceConfig {
         /// Optional PEM CA bundle to validate the directory server's TLS
         /// certificate against (instead of the system roots).
         ca_cert: Option<PathBuf>,
+        /// Change feed for steady-state issuance mirror updates:
+        /// `"changelog"` (default), `"timestamp"`, `"syncrepl"`, or
+        /// `"fullpoll"`. Whether the directory supports the selected feed is
+        /// a runtime concern, not a configuration error.
+        #[serde(default)]
+        feed: Option<String>,
+        /// Full-poll reconciliation interval in seconds — the backstop that
+        /// bounds how stale the delete view can be. Required for the
+        /// `timestamp` feed when the CA claims `authoritative-complete`.
+        #[serde(default)]
+        reconcile_secs: Option<u64>,
+        /// Issuance mirror backend: `"sqlite"` (default), `"postgres"`, or
+        /// `"mariadb"`. Build-feature availability is enforced at store
+        /// construction.
+        #[serde(default)]
+        mirror_backend: Option<String>,
+        /// Environment variable holding the SQL mirror DSN (never the DSN
+        /// itself — same indirection as `bind_password_env`). Required for
+        /// non-sqlite backends; SQLite lives under `storage.state_db`.
+        #[serde(default)]
+        mirror_dsn_env: Option<String>,
     },
 }
 
@@ -585,6 +668,7 @@ impl Config {
                     ca.label, ca.max_age_fraction
                 )));
             }
+            ca.validate_source()?;
         }
         if self.needs_signing() {
             for ca in &self.ca {
