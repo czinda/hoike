@@ -1,7 +1,7 @@
 # SQL Issuance Mirror — Design
 
 Date: 2026-12-08
-Status: Draft for approval
+Status: Implemented
 Scope: B1 + B2 from the December 2026 program review extraction
 ("Ted's thing": a database-backed serial-number query path that does not load
 the CA directory). C1 (bundle pull-on-announce) is a separate project and is

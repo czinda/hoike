@@ -53,6 +53,11 @@ cargo run --bin hoike -- query --url http://localhost:2560 --serial 0A --issuer-
 - `cms` 0.3.0-pre.2 uses `der` 0.8. CMS seal creation in `hoike-sign/src/seal.rs`
   bridges: signs with the `der` 0.7 key, embeds raw bytes into `der` 0.8 CMS structures.
 - `cryptoki` 0.12 is behind the `pkcs11` feature flag (links against C library).
+- The issuance mirror's SQLite backend (`rusqlite` 0.32, bundled SQLite) is an
+  unconditional `hoike-sign` dependency — it builds in every feature combination,
+  including the default. The PostgreSQL (`postgres` 0.19) and MariaDB (`mysql` 28)
+  mirror backends are optional (`mirror-postgres` / `mirror-mariadb` features) and
+  never enter default or `dogtag-sync` builds.
 - Compression in the ahu format is metadata-only: the manifest carries a
   `Compression` profile but nothing links a compression library, and admission
   rejects compressed bundles before activation (decompression is unimplemented).
@@ -100,9 +105,11 @@ cargo run --bin hoike -- query --url http://localhost:2560 --serial 0A --issuer-
 - **OCSP query client**: `hoike query` CLI diagnostic tool with `--prefer` for
   algorithm negotiation.
 - **389 DS syncrepl adapter**: RFC 4533 Content Synchronization source for Dogtag
-  certificate databases in `hoike-sign/src/dogtag_sync.rs`. Source-bound atomic
-  population/cookie checkpoints, UUID deletion/present handling, and positive issuance
-  after successful complete refresh. Legacy cookie-only files require reconstruction.
+  certificate databases in `hoike-sign/src/dogtag_sync.rs`. Sync exchanges stage into a
+  `SyncBatch` that applies to the SQL mirror only after the LDAP exchange completes (an
+  interrupted initial refresh self-heals from degraded meta), with UUID deletion/present
+  handling and positive issuance after successful complete refresh. Legacy cookie-only
+  checkpoint files require reconstruction.
 - **On-demand signing endpoint**: `POST /api/admin/sign/{label}` and `/api/admin/sign`
   produce a bundle and hot-reload it, sharing the background loop's `SignerContext`
   mutex so epoch derivation and `.ahu` writes never race. Orchestration lives in
@@ -138,6 +145,38 @@ cargo run --bin hoike -- query --url http://localhost:2560 --serial 0A --issuer-
   One-byte frame tag (`0x01`, unambiguous vs. legacy `{` JSON) keeps a frame-aware mixed
   fleet interoperable; the documented rollout is provision → permissive → sign → required.
   `hoike check` reports the effective mode and unsigned-acceptance posture.
+- **SQL issuance mirror**: `crates/hoike-sign/src/mirror/` — the signer's single copy of
+  truth, replacing the dogtag-sync JSON checkpoint. SQLite is the default backend (one
+  database per CA label under `storage.state_db/mirror/<label>.sqlite3`, bundled, no
+  DSN); PostgreSQL and MariaDB sit behind the `mirror-postgres` / `mirror-mariadb`
+  features with the DSN supplied by `mirror_dsn_env` (an environment-variable *name* —
+  DSNs never appear in config). Both non-sqlite backends require an explicit TLS
+  decision in the DSN: cleartext needs an explicit opt-out (`sslmode=disable` /
+  `ssl-mode=DISABLED`) and warns loudly at open (FTP_ITC.1); TLS-requesting values fail
+  with an honest connector-not-implemented error — no silent cleartext default. Upserts
+  are value-diffing (`changed_at` is the source-value change time, never wall clock);
+  legacy JSON checkpoints import on first open of a binding (an interrupted import
+  re-runs on the next open).
+- **Dogtag change feeds**: `feed = "changelog" | "timestamp" | "syncrepl" | "fullpoll"`
+  on the `[ca.X.source]` block, default `changelog`. Changelog reads the 389 DS retro
+  changelog with two-sided gap detection — a trimmed log or a changenumber gap forces a
+  full-poll reconciliation before incremental state is trusted, and migration
+  establishes the cursor with one reconciliation (not a re-bootstrap). Timestamp
+  searches `modifyTimestamp` incrementals and never deletes: an
+  `authoritative-complete` claim requires `reconcile_secs`, and a missed bound
+  downgrades that generation to `partial` loudly (audit event, metric, admin
+  `completeness_downgrade` field; no manifest format change). Syncrepl is the retained
+  RFC 4533 path; fullpoll is the fallback and the reconciliation vehicle.
+  `reconcile_secs` is consumed by the timestamp feed only — changelog/syncrepl accept
+  it but do not act on it (tracked follow-up).
+- **Serials query API**: read-only `GET /api/admin/serials*` routes (enumerate, point
+  lookup, changes) over the mirror — minimum role Viewer, every request audit-logged
+  (`serials_query`) and counted in `hoike_serials_query_total{ca,kind}` (fixed
+  `unknown` sentinel for unresolved labels). Enumeration filters `excluded` rows;
+  point lookups include them (`status: "excluded"`). `next_cursor` means
+  more-rows-remain on `/serials` but resume-position on `/serials/changes` — a null
+  changes cursor is an empty page, not "walk complete, stop polling" (see the README
+  route table).
 
 ## What is NOT implemented
 
@@ -147,6 +186,15 @@ cargo run --bin hoike -- query --url http://localhost:2560 --serial 0A --issuer-
   surface.
 - **Gossip bundle pull-on-announce**: Receiving a `GenerationAnnouncement` records it in
   the generation table but does not yet fetch/verify/swap the peer's bundle.
+- **SQL mirror TLS connectors**: the PostgreSQL and MariaDB backends connect cleartext
+  or not at all. An explicit `sslmode=disable` / `ssl-mode=DISABLED` opt-out proceeds
+  with a loud warning; TLS-requesting DSN values fail with a connector-not-implemented
+  error. A rustls connector with CA pinning is the tracked follow-up; use TLS tunnels
+  or host-local sockets for encrypted transports until it lands.
+- **Changelog/syncrepl reconcile backstop**: `reconcile_secs` bounds the delete view on
+  the timestamp feed only. The changelog and syncrepl feeds accept the setting but have
+  no periodic full-poll backstop — their reconciliation triggers are gap detection,
+  feed failure, and migration.
 - **General PKIX path building**: Seal admission supports exact certificate pins or
   a bounded direct-issued CA profile, not arbitrary intermediate chains/policies.
 - **SCVP**: Server-based Certificate Validation Protocol — separate protocol, not planned.
@@ -155,14 +203,17 @@ cargo run --bin hoike -- query --url http://localhost:2560 --serial 0A --issuer-
 
 All five milestones (M0–M5) plus post-milestone features (CMS seal, PKCS#11,
 delegated cert, live nonce, key rotation, syncrepl, on-demand signing, Prometheus
-metrics + audit log, ahu admin tooling, and the M4 gossip fleet view) are
+metrics + audit log, ahu admin tooling, the M4 gossip fleet view, and the SQL
+issuance mirror with dogtag change feeds and the serials query API) are
 implemented. The design doc (`hoike-design.md`) is the roadmap — it describes the
 target architecture including automatic bundle pull-on-announce, which is not built. The README describes what runs today.
 
 See `docs/review-remediation.md` for all 29 review findings, migrations and evidence,
-and `docs/audit-remediation-2026-10-23.md` for the October 2026 twelve-finding audit
+`docs/audit-remediation-2026-10-23.md` for the October 2026 twelve-finding audit
 closure (per-finding fixes, regression tests, migration contract, integrated
-release evidence, and remaining qualification).
+release evidence, and remaining qualification), and
+`docs/superpowers/specs/2026-12-08-sql-issuance-mirror-design.md` for the SQL
+issuance mirror design.
 Keep one writer per state directory; immutable committed bundle snapshots and rollback
 marks must be backed up/restored together. Default delta apply is an unsigned
 intermediate: authenticate inputs and use a real authorized seal before installation.

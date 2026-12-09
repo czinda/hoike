@@ -387,6 +387,131 @@ signing covers the configured ECDSA software key. ML-DSA live nonce signing
 and HSM-backed seal keys are separate extensions, not implied by the signing
 key's backend.
 
+### Directory sources and the issuance mirror
+
+`type = "dogtag-sync"` sources (build with `dogtag-sync`) replicate the CA
+directory into the signer's **SQL issuance mirror** — the single copy of truth
+that replaced the JSON checkpoint. The signer generates bundles from the
+mirror and the [serials query API](#serials-query-api) reads the same store;
+there is no second replica to drift. Legacy JSON checkpoints import on first
+open of a binding — an interrupted import re-runs on the next open — so an
+upgrade keeps its population.
+
+```toml
+# Add to the relevant [[ca]] table (signer or combined mode):
+[ca.source]
+type = "dogtag-sync"
+ldap_url = "ldaps://directory.example.com"
+base_dn = "ou=certificateRepository,ou=ca,o=example-ca"
+bind_dn = "cn=hoike-sync,ou=services,dc=example,dc=com"
+bind_password_env = "HOIKE_LDAP_PASSWORD"
+tls = "ldaps"                 # "ldaps" | "starttls" | "none" (default)
+
+feed = "changelog"            # changelog (default) | timestamp | syncrepl | fullpoll
+reconcile_secs = 86400        # timestamp feed: delete-visibility bound, required
+                              # for authoritative-complete; accepted but not yet
+                              # acted on by changelog/syncrepl
+mirror_backend = "sqlite"     # sqlite (default) | postgres | mariadb
+# mirror_dsn_env = "HOIKE_MIRROR_DSN"   # postgres/mariadb only: NAME of the env
+                                        # var holding the DSN — never the DSN itself
+```
+
+Feed semantics and delete visibility:
+
+- **`changelog`** (default) — reads the 389 DS retro changelog (`cn=changelog`)
+  incrementally; the only incremental feed that sees deletions. Two-sided gap
+  detection: a trimmed log or a changenumber gap is treated as a failure and
+  forces a full-poll reconciliation before any incremental state is trusted —
+  never a silent skip. Upgrading from a JSON checkpoint (which carries no
+  changenumber cursor) runs one such reconciliation to establish the cursor;
+  the population is reconciled in place, not cleared and re-bootstrapped.
+  Requires the retro changelog plugin on the 389 DS instance.
+- **`timestamp`** — searches `modifyTimestamp >= cursor`; cheap and universally
+  available, but **cannot see deletions** between reconciliations. A timestamp
+  CA may claim `authoritative-complete` only with `reconcile_secs` set; a
+  generation whose delete view is older than that bound is downgraded to
+  `partial` loudly — an audit event, the
+  `hoike_completeness_downgrades_total` metric, and a
+  `completeness_downgrade` field on the admin sign response. No manifest
+  format change: downgraded generations carry the existing `partial` value.
+- **`syncrepl`** — the RFC 4533 Content Synchronization path (the pre-mirror
+  behavior for RFC 4533-capable directories); delete visibility follows
+  present/delete semantics.
+- **`fullpoll`** — full enumeration each sync, reconciled against the mirror
+  (value-diffing upserts plus deletes of rows absent from the result). Also
+  the automatic fallback whenever the configured feed fails.
+
+`authoritative-complete` keeps its meaning on `changelog`, `syncrepl`, and
+`fullpoll` (deletes visible); the `timestamp` feed bounds it by
+`reconcile_secs`. A mirror row's `changed_at` is the time its values changed
+at the source (stamped from the directory's `changetime`/`modifyTimestamp`,
+never the signer's clock), so reconciliation does not rewrite unchanged rows.
+
+Operational warnings:
+
+- **One writer per state directory** — the mirror lives under
+  `storage.state_db` (`mirror/<label>.sqlite3` for the default backend) and
+  follows the same single-writer invariant as the rest of the signer state.
+  Multi-signer shared databases are not supported.
+- **SQL backend TLS posture** — the PostgreSQL and MariaDB backends require an
+  *explicit* TLS decision in the DSN; there is no silent cleartext default.
+  Cleartext requires an explicit opt-out (`sslmode=disable` for PostgreSQL,
+  `ssl-mode=DISABLED` for MariaDB) and emits a loud warning at open: issuance
+  data and credentials transit unencrypted (FTP_ITC.1) — lab use only.
+  TLS-requesting values fail with an honest connector-not-implemented error;
+  use TLS tunnels or host-local sockets for encrypted transports until the
+  connectors land. Selecting `postgres`/`mariadb` in a build without the
+  matching `mirror-postgres`/`mirror-mariadb` feature fails at signer startup
+  with a feature-gate error.
+- **Qualification** — the feeds' wire-level behavior against real directories
+  (retro changelog changenumber contiguity, `modifyTimestamp` formats) is not
+  established by the test suite: feature-enabled tests do not constitute live
+  389 DS or live-database qualification. Lab-qualify the chosen feed against
+  the target directory before relying on it.
+
+## Serials query API
+
+The signer's issuance mirror is exposed to external tooling (proof-set
+builders) through read-only routes on the authenticated admin surface —
+minimum role `Viewer`; no `Authorization` header yields `401`. Every request
+is audit-logged (`event = "serials_query"`, with the requested label and
+operator) and counted in `hoike_serials_query_total{ca,kind}` (`kind` is
+`enumerate`, `point`, or `changes`; queries whose label does not resolve count
+under the fixed `ca="unknown"` sentinel). These routes never mutate the
+mirror.
+
+| Route | Contract |
+|---|---|
+| `GET /api/admin/serials?ca=&cursor=&limit=` | `200 {"ca","rows":[…],"next_cursor"}` — servable rows ordered by serial (hex); keyset pagination, default limit 10000, valid range 1..=50000 |
+| `GET /api/admin/serials/{serial-hex}?ca=` | `200` row — including `status:"excluded"` rows — or `404 {"detail":"serial not found"}` |
+| `GET /api/admin/serials/changes?ca=&since=` | rows ordered by `(changed_at, serial)`; `since` is `<changed_at>:<serial-hex>`, absent starts from the beginning. Accepts no `limit` — pages are bounded by the default 10000 |
+| any | unknown label → `404 {"detail":"unknown CA label"}`; CRL-backed label → `404 {"detail":"CA scope has no issuance mirror"}`; edge node (no signer) → `404 {"detail":"no issuance mirror on this node"}`; bad serial hex, limit, or cursor → `400` with detail |
+
+Row shape (all row-returning routes): `serial` is hex; `status` is
+`"good" | "revoked" | "excluded"`; `revoked_on`/`rev_reason` are null unless
+revoked; `not_after` is unix seconds or null; `changed_at` is unix seconds.
+
+Enumeration and `/changes` filter `excluded` rows, matching snapshot and
+bundle semantics — proof-set builders get the servable population. Point
+lookups *do* return excluded rows with `status: "excluded"`: the diagnostic
+truth about exactly the serial the caller asked for.
+
+**Cursor semantics differ between the two paginated routes — read this
+before writing a poller:**
+
+- `GET /serials`: `next_cursor` is the last returned serial (hex); pass it
+  back as `cursor`. **Null means no more pages remain** — the enumeration
+  walk is complete.
+- `GET /serials/changes`: `next_cursor` is the **resume position** (the last
+  returned row's `<changed_at>:<serial-hex>`; null only for an empty page).
+  **A null changes cursor does not mean the walk is complete** — it means no
+  rows existed past your position at poll time. Incremental consumers
+  persist the cursor and keep polling; new changes can arrive at any time.
+
+A well-formed `since` cursor that predates available history (for example
+after a reconciliation) pages from its position — never a silently wrong
+delta.
+
 ## Workspace layout
 
 ```
@@ -420,6 +545,7 @@ changes, regression evidence, migration requirements, and remaining release gate
 | **M5** | ML-DSA-44/65/87, batching benchmarks, RFC 9919/9654 conformance suite | Done |
 | **Post** | CMS seal, PKCS#11 HSM, delegated cert, key rotation, 389 DS syncrepl | Done |
 | **Ops** | On-demand signing API, Prometheus `/metrics` + audit log, gossip fleet view (members + generation propagation), ahu diff/extract/apply over admin API + web UI | Done |
+| **Mirror** | SQL issuance mirror (SQLite default; PostgreSQL/MariaDB feature-gated), dogtag change feeds (changelog/timestamp/syncrepl/fullpoll), serials query API | Done |
 
 ## Known limitations
 
@@ -449,6 +575,16 @@ changes, regression evidence, migration requirements, and remaining release gate
   validation is unsupported. Configure producer/CA authorizations where needed.
 - **CRL profile** — authenticated direct complete CRLs only; unsupported algorithms,
   delta/indirect CRLs and unsupported critical extensions reject explicitly.
+- **SQL mirror TLS connectors** — the PostgreSQL and MariaDB mirror backends connect
+  cleartext or not at all: an explicit `sslmode=disable` / `ssl-mode=DISABLED` opt-out
+  proceeds with a loud warning, and TLS-requesting DSN values fail with a
+  connector-not-implemented error. Use TLS tunnels or host-local sockets for encrypted
+  transports; a rustls connector with CA pinning is a tracked follow-up.
+- **Change feeds and SQL backends: lab qualification outstanding** — the feeds'
+  wire-level behavior against real 389 DS directories (retro changelog changenumber
+  contiguity, `modifyTimestamp` formats) and the SQL backends' behavior against live
+  databases are not established by the feature-enabled test suite. Lab-qualify the
+  chosen feed and backend before relying on them.
 - **Serving profile** — only full, uncompressed bundles are admitted. Deltas,
   tombstones, Zstd compression, and nonempty delta-chain metadata are ahu
   *format* features the serving path rejects at admission; runtime delta
