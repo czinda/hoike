@@ -2,6 +2,7 @@ mod auth;
 mod bundles;
 mod query;
 mod rbac;
+mod serials;
 mod signing;
 mod status;
 
@@ -41,6 +42,13 @@ pub fn build_admin_router(state: AppState) -> Router {
         .route("/sign/all", post(signing::sign_all))
         .route("/sign/{label}", post(signing::sign_ca))
         .route("/rotate/{label}", post(signing::rotate_ca))
+        // Serial query over the issuance mirror (Viewer+, read-only).
+        // `/serials/changes` is a literal route so it wins over the
+        // `/serials/{serial}` parameter route (axum matches literals
+        // first); the contract test pins that precedence.
+        .route("/serials", get(serials::enumerate))
+        .route("/serials/changes", get(serials::changes))
+        .route("/serials/{serial}", get(serials::point))
         // Query / debug (Viewer+)
         .route("/query", post(query::ocsp_query))
         .layer(DefaultBodyLimit::max(ADMIN_BODY_LIMIT))

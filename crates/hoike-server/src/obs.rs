@@ -99,6 +99,10 @@ mod imp {
             "Nonce handling outcomes, by CA, policy, and outcome"
         );
         describe_counter!(
+            "hoike_serials_query_total",
+            "Serials query API requests, by CA and kind (enumerate|point|changes)"
+        );
+        describe_counter!(
             "hoike_completeness_downgrades_total",
             "Generations downgraded from authoritative-complete to partial by \
              the reconciliation bound, by CA"
@@ -157,6 +161,15 @@ mod imp {
             "ca" => ca.to_string(),
             "policy" => policy.to_string(),
             "outcome" => outcome,
+        )
+        .increment(1);
+    }
+
+    pub fn record_serials_query(ca: &str, kind: &'static str) {
+        metrics::counter!(
+            "hoike_serials_query_total",
+            "ca" => ca.to_string(),
+            "kind" => kind,
         )
         .increment(1);
     }
@@ -232,6 +245,8 @@ mod imp {
     pub fn record_certid_alg(_ca: &str, _alg: &str) {}
     #[inline]
     pub fn record_nonce(_ca: &str, _policy: &str, _outcome: &'static str) {}
+    #[inline]
+    pub fn record_serials_query(_ca: &str, _kind: &'static str) {}
     #[inline]
     pub fn record_completeness_downgrade(_ca: &str) {}
     #[inline]
@@ -314,6 +329,7 @@ mod tests {
         record_request_duration("ca-a", 0.001);
         record_certid_alg("ca-a", "2.16.840.1.101.3.4.2.1");
         record_nonce("ca-a", "ignore", "ignored");
+        record_serials_query("ca-a", "enumerate");
         record_bundle_load_failure("ca-a", "rollback");
         record_signer_generation("ca-a", 0.05);
         record_completeness_downgrade("ca-a");
@@ -339,6 +355,7 @@ mod tests {
             "hoike_request_duration_seconds",
             "hoike_certid_hash_alg_total",
             "hoike_nonce_requests_total",
+            "hoike_serials_query_total",
             "hoike_completeness_downgrades_total",
             "hoike_bundle_load_failures_total",
             "hoike_signer_generation_duration_seconds",
