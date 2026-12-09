@@ -300,10 +300,11 @@ impl CaConfig {
                 BACKENDS.join(", ")
             )));
         }
-        if backend != "sqlite" && mirror_dsn_env.is_none() {
+        if backend != "sqlite" && mirror_dsn_env.as_deref().is_none_or(str::is_empty) {
             return Err(crate::error::CoreError::Config(format!(
                 "CA '{}': mirror_backend '{}' requires mirror_dsn_env naming the environment \
-                 variable that holds the DSN — the DSN is never stored in the config file",
+                 variable that holds the DSN (a set, non-empty value) — the DSN is never \
+                 stored in the config file",
                 self.label, backend
             )));
         }

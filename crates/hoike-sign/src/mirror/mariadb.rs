@@ -88,6 +88,14 @@ CREATE TABLE IF NOT EXISTS mirror_meta (
 );
 "#;
 
+/// Force session strict mode at connect: without `STRICT_TRANS_TABLES`
+/// the server silently truncates over-length values (the one
+/// silent-mangling window in this backend), so the session flags are
+/// extended rather than auditing the server's default. Appending a flag
+/// the session already carries is accepted, so this is idempotent on a
+/// server that is already strict.
+const STRICT_MODE_SQL: &str = "SET SESSION sql_mode = CONCAT(@@sql_mode, ',STRICT_TRANS_TABLES')";
+
 /// Value-diffing upsert: `ON DUPLICATE KEY UPDATE` runs for every
 /// conflicting row, so each assignment is wrapped in `IF` — the stored
 /// value is replaced only when it differs from the incoming one, and an
@@ -394,7 +402,8 @@ pub(super) struct MariadbBackend {
 }
 
 impl MariadbBackend {
-    /// Connect to the mirror database at `dsn`, applying the schema.
+    /// Connect to the mirror database at `dsn`, forcing session strict
+    /// mode and applying the schema.
     ///
     /// The DSN's TLS posture is checked before any connection attempt
     /// (see the module doc): only an explicit `ssl-mode=DISABLED`
@@ -408,6 +417,11 @@ impl MariadbBackend {
             .map_err(|e| SignError::Config(format!("mirror store: invalid DSN: {e}")))?;
         let mut conn = Conn::new(opts)
             .map_err(|e| SignError::Config(format!("mirror store: mariadb connect: {e}")))?;
+        // Strict mode before any data statement: a server provisioned
+        // without STRICT_TRANS_TABLES would silently truncate over-length
+        // values, so the connection is not usable until the session flag
+        // is set. Idempotent on an already-strict server.
+        conn.query_drop(STRICT_MODE_SQL).map_err(db_err)?;
         // Multi-statement DDL is safe as one text query: the client sets
         // CLIENT_MULTI_STATEMENTS and drains pending result sets when the
         // query result is dropped.
@@ -683,6 +697,15 @@ mod tests {
              last_sync BIGINT NOT NULL, \
              last_full_poll BIGINT, \
              record_count BIGINT NOT NULL );"
+        );
+
+        // --- connect: session strict mode is forced before any data
+        // statement, so a server provisioned without STRICT_TRANS_TABLES
+        // cannot silently truncate over-length values; appending the
+        // flag is idempotent on an already-strict server ---------------
+        assert_eq!(
+            one_line(STRICT_MODE_SQL),
+            "SET SESSION sql_mode = CONCAT(@@sql_mode, ',STRICT_TRANS_TABLES')"
         );
 
         // --- upsert: ? placeholders, ON DUPLICATE KEY UPDATE with a

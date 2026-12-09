@@ -644,11 +644,28 @@ fn non_sqlite_backend_requires_dsn_env() {
         "error must name mirror_dsn_env: {msg}"
     );
 
+    // A set, non-empty name completes the pair.
     let config = dogtag_sync_config(
         "mirror_backend = \"postgres\"\nmirror_dsn_env = \"HOIKE_MIRROR_DSN\"",
         "partial",
     );
     config.validate_for_mode().unwrap();
+}
+
+#[test]
+fn empty_dsn_env_is_rejected_at_validation() {
+    // `mirror_dsn_env = ""` is the same missing choice as omitting it:
+    // without this check it passes validation and fails at startup with
+    // a confusing environment-variable error.
+    let config = dogtag_sync_config(
+        "mirror_backend = \"postgres\"\nmirror_dsn_env = \"\"",
+        "partial",
+    );
+    let msg = config.validate_for_mode().unwrap_err().to_string();
+    assert!(
+        msg.contains("mirror_dsn_env"),
+        "error must name mirror_dsn_env: {msg}"
+    );
 }
 
 #[test]

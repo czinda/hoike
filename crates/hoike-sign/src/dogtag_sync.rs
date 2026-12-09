@@ -54,7 +54,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use ldap3::{LdapConn, LdapConnSettings, Scope, SearchEntry, SearchOptions};
+use ldap3::{LdapConn, LdapConnSettings, LdapResult, Scope, SearchEntry, SearchOptions};
 
 use x509_cert::ext::pkix::CrlReason;
 
@@ -900,10 +900,23 @@ impl DogtagSyncSource {
         )
     }
 
-    /// Changelog dispatch with the feed-failure fallback: any failure of
-    /// the incremental path (detected gap, LDAP error) runs the full-poll
-    /// reconciliation for this sync, which re-establishes the cursor the
-    /// deltas then resume from — matching Task 3's in-dispatch fallback.
+    /// Changelog dispatch with the feed-failure fallbacks.
+    ///
+    /// - An absent retro changelog — rc 32 on the `cn=changelog` searches,
+    ///   i.e. the plugin is off, the dominant 389 DS deployment —
+    ///   escalates this sync to a plain full poll, the same tier the
+    ///   syncrepl feed uses for a directory without RFC 4533: the
+    ///   population is re-read and reconciled, `complete` is proven, and
+    ///   no cursor is left. Without this tier every changelog sync would
+    ///   fail — the reconciliation it falls back to searches the same
+    ///   absent backend — and signing would never succeed, breaking the
+    ///   spec's non-breaking-fallback case on the default feed.
+    /// - Any other failure (a detected gap, an LDAP error) keeps the
+    ///   changelog reconciliation, which re-establishes the cursor the
+    ///   deltas then resume from — matching Task 3's in-dispatch
+    ///   fallback. The original delta error is logged first: recurring
+    ///   reconciliations are the top signal of changelog trimming, and
+    ///   they are unexplainable if the delta error is swallowed.
     fn run_changelog(
         config: &DogtagSyncConfig,
         binding: &str,
@@ -911,7 +924,27 @@ impl DogtagSyncSource {
         resume: Option<&MirrorMeta>,
     ) -> Result<()> {
         match Self::do_changelog_sync(config, binding, store, resume) {
-            Err(_) => Self::reconcile_changelog(config, binding, store, resume),
+            Err(err) => match ChangelogFailure::of_error(&err).fallback_tier() {
+                ChangelogFallback::FullPoll => {
+                    tracing::warn!(
+                        binding,
+                        "retro changelog unavailable on this directory ({err}); the \
+                         changelog feed fell back to a full poll for this sync — configure \
+                         feed = \"timestamp\" (with reconcile_secs) or \"fullpoll\" for \
+                         steady-state operation"
+                    );
+                    Self::do_full_poll(config, binding, store)
+                }
+                ChangelogFallback::Reconcile => {
+                    tracing::warn!(
+                        binding,
+                        error = %err,
+                        "changelog sync failed; running the full-poll reconciliation for \
+                         this sync"
+                    );
+                    Self::reconcile_changelog(config, binding, store, resume)
+                }
+            },
             Ok(()) => Ok(()),
         }
     }
@@ -1113,6 +1146,13 @@ const CHANGELOG_BATCH_CAP: i32 = 5000;
 /// (and every feed failure) answers with a full-poll reconciliation.
 const CHANGELOG_GAP: &str = "changelog gap";
 
+/// Sentinel prefix of absent-backend errors: the `cn=changelog` base is
+/// missing (rc 32, noSuchObject), so the retro changelog plugin is not
+/// enabled. The changelog dispatcher answers this with a plain full poll
+/// (see [`DogtagSyncSource::run_changelog`]) — the reconciliation it
+/// would otherwise fall back to searches the same absent backend.
+const CHANGELOG_ABSENT: &str = "changelog unavailable";
+
 /// Attributes requested from a changelog entry.
 fn changelog_attrs() -> Vec<&'static str> {
     vec![
@@ -1266,6 +1306,69 @@ fn changelog_empty_delta_gap(cursor: u64, retains_history_at_cursor: bool) -> bo
     cursor > 0 && !retains_history_at_cursor
 }
 
+/// Why a `cn=changelog` search failed — the changelog dispatch's fallback
+/// classifier.
+///
+/// The dominant 389 DS deployment runs no retro changelog plugin: the
+/// `cn=changelog` base is absent, every changelog search answers
+/// rc 32 (noSuchObject), and no changelog-shaped sync can ever succeed.
+/// That environment is the spec's explicit non-breaking case — it gets
+/// the full-poll escalation tier, never a perpetual sync error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChangelogFailure {
+    /// The `cn=changelog` base is missing (rc 32): the retro changelog
+    /// plugin is off — no changelog search can succeed this sync.
+    Absent,
+    /// Anything else (connect/bind failures, unexpected result codes):
+    /// possibly transient. The changelog reconciliation — the only path
+    /// that re-establishes the cursor the deltas resume from — remains
+    /// the right fallback.
+    Transient,
+}
+
+impl ChangelogFailure {
+    /// Classify one `cn=changelog` search result code off the wire.
+    fn of_result_code(rc: u32) -> Self {
+        // 32: noSuchObject — the searched base does not exist.
+        if rc == 32 {
+            Self::Absent
+        } else {
+            Self::Transient
+        }
+    }
+
+    /// Classify an error propagated out of the changelog paths by its
+    /// stable marker — the same string-marker convention as
+    /// [`CHANGELOG_GAP`].
+    fn of_error(err: &SignError) -> Self {
+        match err {
+            SignError::Config(message) if message.starts_with(CHANGELOG_ABSENT) => Self::Absent,
+            _ => Self::Transient,
+        }
+    }
+
+    /// The dispatch's fallback tier for one sync that failed this way.
+    fn fallback_tier(self) -> ChangelogFallback {
+        match self {
+            Self::Absent => ChangelogFallback::FullPoll,
+            Self::Transient => ChangelogFallback::Reconcile,
+        }
+    }
+}
+
+/// How one failed changelog sync continues.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChangelogFallback {
+    /// The directory has no retro changelog: sync through the plain
+    /// full-poll tier — population re-read and reconciled, `complete`
+    /// proven, no cursor — the same tier the syncrepl feed uses for a
+    /// directory without RFC 4533.
+    FullPoll,
+    /// Run the changelog reconciliation, which rebuilds the population
+    /// and re-establishes the cursor the deltas then resume from.
+    Reconcile,
+}
+
 /// Is `target_dn` strictly under `base_dn` (a proper DN-suffix match)?
 /// The retro changelog covers the whole DIT; only entries under the CA's
 /// certificate repository concern this binding. The base entry itself is
@@ -1389,6 +1492,25 @@ fn resolve_changelog_entries(
     Ok(ops)
 }
 
+/// Check the completion of one `cn=changelog` search: success and the
+/// expected sizeLimitExceeded (rc 4, a capped read) pass; anything else
+/// fails the exchange classified — an absent backend
+/// ([`ChangelogFailure::Absent`]) carries its [`CHANGELOG_ABSENT`]
+/// marker so the dispatch can escalate to a plain full poll.
+fn changelog_search_completion(res: LdapResult) -> Result<()> {
+    if res.rc == 0 || res.rc == 4 {
+        return Ok(());
+    }
+    match ChangelogFailure::of_result_code(res.rc) {
+        ChangelogFailure::Absent => Err(SignError::Config(format!(
+            "{CHANGELOG_ABSENT}: the retro changelog is not enabled on this directory ({res})"
+        ))),
+        ChangelogFailure::Transient => {
+            Err(SignError::Config(format!("LDAP search completion: {res}")))
+        }
+    }
+}
+
 /// Read one capped batch of retro changelog entries.
 ///
 /// Searches under `cn=changelog` for `changenumber >= cursor + 1` (all
@@ -1417,11 +1539,9 @@ fn read_changelog(conn: &mut LdapConn, cursor: Option<&str>) -> Result<Changelog
         .map_err(|e| SignError::Config(format!("LDAP search: {e}")))?;
     // sizeLimitExceeded (rc 4) is the expected result on a full batch —
     // the caller continues from the batch's last changenumber; anything
-    // else fails the exchange.
-    let res = result.1;
-    if res.rc != 0 && res.rc != 4 {
-        return Err(SignError::Config(format!("LDAP search completion: {res}")));
-    }
+    // else fails the exchange classified (a missing `cn=changelog` base
+    // escalates upstream, see `changelog_search_completion`).
+    changelog_search_completion(result.1)?;
     let mut entries = Vec::with_capacity(result.0.len());
     for entry in result.0 {
         entries.push(parse_changelog_entry(&SearchEntry::construct(entry))?);
@@ -1445,10 +1565,7 @@ fn changelog_retains_history(conn: &mut LdapConn, cursor: u64) -> Result<bool> {
             vec!["changenumber"],
         )
         .map_err(|e| SignError::Config(format!("LDAP search: {e}")))?;
-    let res = result.1;
-    if res.rc != 0 && res.rc != 4 {
-        return Err(SignError::Config(format!("LDAP search completion: {res}")));
-    }
+    changelog_search_completion(result.1)?;
     Ok(!result.0.is_empty())
 }
 
@@ -1472,10 +1589,7 @@ fn read_max_changenumber(conn: &mut LdapConn) -> Result<u64> {
                 vec!["changenumber"],
             )
             .map_err(|e| SignError::Config(format!("LDAP search: {e}")))?;
-        let res = result.1;
-        if res.rc != 0 && res.rc != 4 {
-            return Err(SignError::Config(format!("LDAP search completion: {res}")));
-        }
+        changelog_search_completion(result.1)?;
         Ok(!result.0.is_empty())
     };
     if !exists(conn, 1)? {
@@ -1764,19 +1878,27 @@ impl RevocationSource for DogtagSyncSource {
             let Ok(now) = crate::source::unix_now() else {
                 return CompletenessProof::Partial;
             };
-            // `last_full_poll == None` while complete can only occur via
-            // the known deferred retry-wipe minor (the syncRefreshRequired
-            // retry restarts with a cleared resume). The delete-view age is
-            // then unknown; fail closed as unbounded rather than claiming
-            // the bound holds.
-            let age_secs = meta
-                .last_full_poll
-                .map_or(u64::MAX, |last| now.saturating_sub(last));
-            if age_secs > bound_secs {
-                return CompletenessProof::StaleReconcile {
-                    bound_secs,
-                    age_secs,
-                };
+            // `last_full_poll == None` while complete fails closed: the
+            // timestamp feed treats a configured bound with no
+            // reconciliation on record as reconcile-immediately, so
+            // `None` surviving to proof evaluation means that reconcile
+            // did not complete and the delete-view age is unknown. A
+            // `u64::MAX` age sentinel would pass any bound (including a
+            // configured `reconcile_secs = u64::MAX`) and print absurd
+            // ages in the downgrade reason, so the explicit `None` arm
+            // returns `Partial`: refuse to sign rather than upgrading an
+            // unproven claim.
+            match meta.last_full_poll {
+                None => return CompletenessProof::Partial,
+                Some(last) => {
+                    let age_secs = now.saturating_sub(last);
+                    if age_secs > bound_secs {
+                        return CompletenessProof::StaleReconcile {
+                            bound_secs,
+                            age_secs,
+                        };
+                    }
+                }
             }
         }
         CompletenessProof::Authoritative
@@ -2686,6 +2808,126 @@ mod tests {
         assert_eq!(snap.entries.len(), 1);
     }
 
+    /// The source-backed arms of the completeness proof, driven against
+    /// meta written straight to the store (the offline seam above): the
+    /// fail-closed conditions prove `Partial`, a delete-seeing feed
+    /// proven complete is `Authoritative`, and the timestamp feed's
+    /// delete-view bound downgrades only past the boundary.
+    #[test]
+    fn completeness_offline_arms() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(open_store(dir.path()));
+        let mut source =
+            DogtagSyncSource::new(test_config(&dir.path().join("checkpoint")), store.clone());
+        source.offline = true;
+        let ca = CaIdentity {
+            label: "test".into(),
+            issuer_name_der: b"name".to_vec(),
+            issuer_key_bytes: b"key".to_vec(),
+        };
+
+        // No sync landed yet: nothing is proven for any binding.
+        assert_eq!(source.completeness(), CompletenessProof::Partial);
+
+        let binding = source.binding(&ca);
+        source.remember_binding(&binding);
+        let meta = |feed_kind: &str, complete: bool, last_full_poll: Option<u64>| MirrorMeta {
+            feed_kind: feed_kind.to_string(),
+            cursor: (feed_kind == "timestamp").then(|| generalized_time_from_unix(1_000)),
+            complete,
+            last_sync: 1_000,
+            last_full_poll,
+            record_count: 0,
+        };
+
+        // No meta at all: unproven.
+        assert_eq!(source.completeness(), CompletenessProof::Partial);
+
+        // complete = false: unproven on every feed.
+        store
+            .set_meta(&binding, &meta("fullpoll", false, Some(1_000)))
+            .unwrap();
+        assert_eq!(source.completeness(), CompletenessProof::Partial);
+
+        // A feed that sees deletions, proven complete: authoritative.
+        store
+            .set_meta(&binding, &meta("fullpoll", true, Some(1_000)))
+            .unwrap();
+        assert_eq!(source.completeness(), CompletenessProof::Authoritative);
+
+        // The timestamp feed with no bound configured: the delete-view
+        // age is unbounded, fail closed.
+        store
+            .set_meta(&binding, &meta("timestamp", true, Some(1_000)))
+            .unwrap();
+        assert_eq!(source.completeness(), CompletenessProof::Partial);
+
+        source.config.reconcile_secs = Some(3_600);
+
+        // The timestamp feed with no reconciliation on record fails
+        // closed — the feed reconciles immediately in that shape, so a
+        // surviving `None` means the reconcile did not complete.
+        store
+            .set_meta(&binding, &meta("timestamp", true, None))
+            .unwrap();
+        assert_eq!(source.completeness(), CompletenessProof::Partial);
+
+        // A fresh-enough delete view is authoritative.
+        let now = crate::source::unix_now().unwrap();
+        store
+            .set_meta(&binding, &meta("timestamp", true, Some(now)))
+            .unwrap();
+        assert_eq!(source.completeness(), CompletenessProof::Authoritative);
+
+        // The bound is strict: age == bound is fresh, age just past it
+        // downgrades with the exact figures. Both stamps are sampled
+        // off the clock and retried when the wall second ticks between
+        // the stamp and the evaluation — a tick moves the age, it can
+        // never flip correctness.
+        let mut fresh_at_bound = false;
+        for _ in 0..64 {
+            let now = crate::source::unix_now().unwrap();
+            store
+                .set_meta(&binding, &meta("timestamp", true, Some(now - 3_600)))
+                .unwrap();
+            match source.completeness() {
+                CompletenessProof::Authoritative => {
+                    fresh_at_bound = true;
+                    break;
+                }
+                // The clock moved after the stamp: resample and retry.
+                CompletenessProof::StaleReconcile { age_secs, .. } if age_secs > 3_600 => {}
+                proof => panic!("age == bound must stay fresh, got {proof:?}"),
+            }
+        }
+        assert!(
+            fresh_at_bound,
+            "age == bound is fresh: the downgrade comparison is strict"
+        );
+
+        let mut stale_over_bound = false;
+        for _ in 0..64 {
+            let now = crate::source::unix_now().unwrap();
+            store
+                .set_meta(&binding, &meta("timestamp", true, Some(now - 3_601)))
+                .unwrap();
+            match source.completeness() {
+                CompletenessProof::StaleReconcile {
+                    bound_secs: 3_600,
+                    age_secs: 3_601,
+                } => {
+                    stale_over_bound = true;
+                    break;
+                }
+                CompletenessProof::StaleReconcile { age_secs, .. } if age_secs > 3_601 => {}
+                proof => panic!(
+                    "age just past the bound must downgrade with the exact figures, got {proof:?}"
+                ),
+            }
+        }
+        assert!(stale_over_bound, "age > bound downgrades to StaleReconcile");
+    }
+
     #[test]
     fn load_legacy_checkpoint_rejects_foreign_incomplete_and_cookie_only() {
         let dir = tempfile::tempdir().unwrap();
@@ -2971,6 +3213,93 @@ mod tests {
                 "not-a-time"
             ))
             .is_err()
+        );
+    }
+
+    /// One raw LDAP completion as it comes off the wire, so the
+    /// changelog search classification runs against result codes rather
+    /// than reconstructed strings.
+    fn ldap_completion(rc: u32) -> ldap3::LdapResult {
+        ldap3::LdapResult {
+            rc,
+            matched: String::new(),
+            text: if rc == 32 {
+                "No such object".into()
+            } else {
+                String::new()
+            },
+            refs: Vec::new(),
+            ctrls: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn absent_changelog_escalates_to_full_poll() {
+        // rc 32 (noSuchObject) on a cn=changelog search classifies the
+        // backend as absent — the retro changelog plugin is off, the
+        // dominant 389 DS deployment — and the dispatch escalates to the
+        // plain full-poll tier, never the changelog reconciliation
+        // (which searches the same absent backend and would fail every
+        // sync).
+        assert_eq!(
+            ChangelogFailure::of_result_code(32),
+            ChangelogFailure::Absent
+        );
+        let absent = changelog_search_completion(ldap_completion(32)).unwrap_err();
+        assert!(
+            matches!(&absent, SignError::Config(m) if m.starts_with(CHANGELOG_ABSENT)),
+            "an absent backend must carry its marker, got: {absent:?}"
+        );
+        assert_eq!(
+            ChangelogFailure::of_error(&absent).fallback_tier(),
+            ChangelogFallback::FullPoll,
+            "an absent changelog must take the full-poll tier"
+        );
+
+        // Success and the expected sizeLimitExceeded pass the check.
+        changelog_search_completion(ldap_completion(0)).unwrap();
+        changelog_search_completion(ldap_completion(4)).unwrap();
+
+        // The full-poll tier's settle: the population is present,
+        // completeness is proven, and no cursor remains — signing works
+        // against a directory with no retro changelog.
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_store(dir.path());
+        apply_full_poll(
+            &store,
+            "ca",
+            vec![stored_record(&[0x01], None, false, None)],
+        )
+        .unwrap();
+        let meta = store.get_meta("ca").unwrap().unwrap();
+        assert!(meta.complete, "the full poll proves completeness");
+        assert_eq!(meta.cursor, None, "the full poll leaves no cursor");
+        assert_eq!(
+            store
+                .snapshot_rows("ca")
+                .unwrap()
+                .iter()
+                .map(|r| r.serial.clone())
+                .collect::<Vec<_>>(),
+            vec![vec![0x01]],
+            "the full poll reconciles the population"
+        );
+
+        // Transient classifications keep the reconcile fallback: an
+        // unexpected result code is not base-absence, and neither is a
+        // detected gap.
+        let transient = changelog_search_completion(ldap_completion(52)).unwrap_err();
+        assert_eq!(
+            ChangelogFailure::of_error(&transient).fallback_tier(),
+            ChangelogFallback::Reconcile
+        );
+        let gap = SignError::Config(format!(
+            "{CHANGELOG_GAP}: first changenumber 502 after cursor 500 (expected 501)"
+        ));
+        assert_eq!(
+            ChangelogFailure::of_error(&gap).fallback_tier(),
+            ChangelogFallback::Reconcile,
+            "a detected gap is the reconciliation trigger, not base-absence"
         );
     }
 

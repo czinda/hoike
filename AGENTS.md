@@ -161,7 +161,12 @@ cargo run --bin hoike -- query --url http://localhost:2560 --serial 0A --issuer-
   on the `[ca.X.source]` block, default `changelog`. Changelog reads the 389 DS retro
   changelog with two-sided gap detection — a trimmed log or a changenumber gap forces a
   full-poll reconciliation before incremental state is trusted, and migration
-  establishes the cursor with one reconciliation (not a re-bootstrap). Timestamp
+  establishes the cursor with one reconciliation (not a re-bootstrap). A
+  directory without the retro changelog plugin (`cn=changelog` absent, rc 32 — the
+  dominant 389 DS deployment) escalates each sync to a plain full poll, the same tier
+  syncrepl uses for a directory without RFC 4533, with a loud warning that
+  steady-state should run `feed = "timestamp"` (with `reconcile_secs`) or
+  `"fullpoll"`; transient failures keep the reconcile-only fallback. Timestamp
   searches `modifyTimestamp` incrementals and never deletes: an
   `authoritative-complete` claim requires `reconcile_secs`, and a missed bound
   downgrades that generation to `partial` loudly (audit event, metric, admin
