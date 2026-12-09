@@ -18,8 +18,11 @@
 //!   page), so incremental consumers can persist it across polls.
 //!
 //! Every request that passes RBAC is audit-logged (`event =
-//! "serials_query"`) and counted (`hoike_serials_query_total{ca,kind}`).
-//! These handlers never mutate the mirror.
+//! "serials_query"`, with the raw requested label) and counted
+//! (`hoike_serials_query_total{ca,kind}`) under the resolved CA label —
+//! the fixed `"unknown"` sentinel when resolution fails, so counter
+//! cardinality bounds to the configured CA set plus one. These handlers
+//! never mutate the mirror.
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
@@ -119,7 +122,6 @@ pub async fn enumerate(
     if let Err(e) = auth.require_role(OperatorRole::Viewer) {
         return e;
     }
-    crate::obs::record_serials_query(&params.ca, "enumerate");
     crate::obs::audit!(
         event = "serials_query",
         ca = %params.ca,
@@ -128,7 +130,7 @@ pub async fn enumerate(
         "serial enumeration queried"
     );
 
-    let store = match resolve_mirror(&state, &params.ca).await {
+    let store = match resolve_and_count(&state, &params.ca, "enumerate").await {
         Ok(store) => store,
         Err(e) => return e,
     };
@@ -161,7 +163,6 @@ pub async fn point(
     if let Err(e) = auth.require_role(OperatorRole::Viewer) {
         return e;
     }
-    crate::obs::record_serials_query(&params.ca, "point");
     crate::obs::audit!(
         event = "serials_query",
         ca = %params.ca,
@@ -171,7 +172,7 @@ pub async fn point(
         "serial point lookup queried"
     );
 
-    let store = match resolve_mirror(&state, &params.ca).await {
+    let store = match resolve_and_count(&state, &params.ca, "point").await {
         Ok(store) => store,
         Err(e) => return e,
     };
@@ -195,7 +196,6 @@ pub async fn changes(
     if let Err(e) = auth.require_role(OperatorRole::Viewer) {
         return e;
     }
-    crate::obs::record_serials_query(&params.ca, "changes");
     crate::obs::audit!(
         event = "serials_query",
         ca = %params.ca,
@@ -204,7 +204,7 @@ pub async fn changes(
         "serial change page queried"
     );
 
-    let store = match resolve_mirror(&state, &params.ca).await {
+    let store = match resolve_and_count(&state, &params.ca, "changes").await {
         Ok(store) => store,
         Err(e) => return e,
     };
@@ -270,6 +270,40 @@ async fn resolve_mirror(state: &AppState, label: &str) -> Result<Arc<Store>, Res
         sources.mirrors().get(label).cloned()
     };
     store.ok_or_else(|| not_found("CA scope has no issuance mirror"))
+}
+
+/// Sentinel `ca` label for serials queries whose label did not resolve:
+/// bounds the request counter's cardinality to the configured CA set plus
+/// one, whatever clients send.
+const UNRESOLVED_CA_LABEL: &str = "unknown";
+
+/// Resolve `label` to its issuance mirror for a `kind` query and count the
+/// request under the resolution outcome.
+///
+/// The counter's `ca` value is the RESOLVED label — on success the
+/// configured CA label (the requested label, which resolution matched
+/// against `config.ca`), on any resolution 404 the fixed
+/// [`UNRESOLVED_CA_LABEL`] sentinel — never raw query input: an
+/// authenticated client must not be able to mint unbounded or unboundedly
+/// long `hoike_serials_query_total` series. Every request is still
+/// counted, resolved or not; the raw requested label stays in the audit
+/// event.
+// The Err variant is a full axum Response by design (handlers `return` it
+// directly), matching `Authenticated::require_role`'s accepted large-move.
+#[allow(clippy::result_large_err)]
+async fn resolve_and_count(
+    state: &AppState,
+    label: &str,
+    kind: &'static str,
+) -> Result<Arc<Store>, Response> {
+    let resolved = resolve_mirror(state, label).await;
+    let counted_ca = if resolved.is_ok() {
+        label
+    } else {
+        UNRESOLVED_CA_LABEL
+    };
+    crate::obs::record_serials_query(counted_ca, kind);
+    resolved
 }
 
 /// Keyset cursor for enumeration: the hex serial of the last returned row.

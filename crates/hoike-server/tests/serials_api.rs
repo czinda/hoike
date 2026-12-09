@@ -587,7 +587,9 @@ async fn viewer_role_sufficient_unauthenticated_rejected() {
 
 /// Metrics: every serials request increments
 /// `hoike_serials_query_total{ca,kind}` for its kind
-/// (`enumerate|point|changes`).
+/// (`enumerate|point|changes`) — under the RESOLVED CA label when
+/// resolution succeeds, and under the fixed `"unknown"` sentinel (never
+/// the raw client-controlled label) when it does not.
 ///
 /// The paired audit event (`event = "serials_query"` with `ca` and `kind`
 /// fields on the `audit` tracing target) is emitted via
@@ -616,6 +618,19 @@ async fn audit_and_metrics_emitted() {
         assert_eq!(status, 200, "{json}");
     }
 
+    // Unresolved labels still count every request — under the fixed
+    // "unknown" sentinel, never the raw client-controlled label: an
+    // authenticated viewer must not be able to mint unbounded (or
+    // unboundedly long) `hoike_serials_query_total` series.
+    for path in [
+        "/serials?ca=no-such-metrics-ca",
+        "/serials/01?ca=no-such-metrics-ca",
+        "/serials/changes?ca=no-such-metrics-ca",
+    ] {
+        let (status, json) = server.get(path, Some(&server.token)).await;
+        assert_eq!(status, 404, "{json}");
+    }
+
     let body = hoike_server::obs::render().expect("recorder installed");
     // The unique CA label isolates this test's series from any concurrently
     // running test in the same process once the recorder is installed.
@@ -629,5 +644,19 @@ async fn audit_and_metrics_emitted() {
             found,
             "expected a hoike_serials_query_total{{ca=\"metrics-ca\",kind=\"{kind}\"}} series in:\n{body}"
         );
+
+        let unknown = body.lines().any(|line| {
+            line.starts_with("hoike_serials_query_total{")
+                && line.contains(r#"ca="unknown""#)
+                && line.contains(&format!(r#"kind="{kind}""#))
+        });
+        assert!(
+            unknown,
+            "expected a hoike_serials_query_total{{ca=\"unknown\",kind=\"{kind}\"}} series in:\n{body}"
+        );
     }
+    assert!(
+        !body.contains("no-such-metrics-ca"),
+        "the raw unresolved label must not become a metric series:\n{body}"
+    );
 }
