@@ -15,8 +15,8 @@
 //! [`StatusSnapshot`](crate::source::StatusSnapshot) belongs to the source
 //! adapter. Serials are big-endian bytes with no leading zeros (the same form
 //! as the in-memory checkpoint today), stored as raw bytes (`BLOB` in
-//! SQLite, `BYTEA` in PostgreSQL) and compared as bytes, so SQL
-//! `ORDER BY serial` matches `BTreeMap<Vec<u8>, _>` order.
+//! SQLite, `BYTEA` in PostgreSQL, `VARBINARY` in MariaDB) and compared as
+//! bytes, so SQL `ORDER BY serial` matches `BTreeMap<Vec<u8>, _>` order.
 //!
 //! `changed_at` is the time the row's *values* changed at the source, not
 //! when we last saw it. Upserts are value-diffing: an identical row is not
@@ -29,13 +29,15 @@
 //!
 //! [`Store`] is a thread-safe locking wrapper over a private [`Backend`]
 //! trait. SQLite (bundled) is the default backend; PostgreSQL is available
-//! behind the `mirror-postgres` feature over the same schema, and MariaDB
-//! is planned likewise.
+//! behind the `mirror-postgres` feature and MariaDB behind `mirror-mariadb`,
+//! over the same schema.
 
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Mutex;
 
+#[cfg(feature = "mirror-mariadb")]
+mod mariadb;
 #[cfg(feature = "mirror-postgres")]
 mod postgres;
 mod sqlite;
@@ -275,6 +277,22 @@ impl Store {
     pub fn open_postgres(dsn: &str) -> Result<Store> {
         Ok(Store {
             backend: Mutex::new(Box::new(postgres::PostgresBackend::open(dsn)?)),
+        })
+    }
+
+    /// Open (creating if needed) the MariaDB-backed mirror database at
+    /// `dsn` (behind the `mirror-mariadb` feature).
+    ///
+    /// The DSN is resolved from `mirror_dsn_env` — never stored in the
+    /// config file. All CA scopes share one database keyed by
+    /// `ca_binding`, exactly like the SQLite backend. The client is
+    /// synchronous, matching the blocking `Backend` calls on the sync
+    /// thread. See the backend module for the connection's TLS posture
+    /// (an explicit `ssl-mode` is required before any connection).
+    #[cfg(feature = "mirror-mariadb")]
+    pub fn open_mariadb(dsn: &str) -> Result<Store> {
+        Ok(Store {
+            backend: Mutex::new(Box::new(mariadb::MariadbBackend::open(dsn)?)),
         })
     }
 

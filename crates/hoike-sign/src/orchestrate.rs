@@ -170,9 +170,22 @@ pub fn create_persistent_sources(
                             mirror::Store::open_postgres(dsn)
                                 .map_err(|e| format!("CA '{}': {e}", ca_config.label))?
                         }
-                        // MariaDB constructs behind its mirror-mariadb
-                        // feature (Task 7); without a feature these are
-                        // configuration errors, never silent fallbacks.
+                        // MariaDB connects to the same kind of resolved
+                        // DSN, behind its own feature.
+                        #[cfg(feature = "mirror-mariadb")]
+                        "mariadb" => {
+                            let dsn = mirror_dsn.as_deref().ok_or_else(|| {
+                                format!(
+                                    "CA '{}': mirror_backend 'mariadb' requires mirror_dsn_env",
+                                    ca_config.label
+                                )
+                            })?;
+                            mirror::Store::open_mariadb(dsn)
+                                .map_err(|e| format!("CA '{}': {e}", ca_config.label))?
+                        }
+                        // Any other backend — or a known backend compiled
+                        // without its feature — is a configuration error,
+                        // never a silent fallback to sqlite.
                         other => {
                             return Err(format!(
                                 "CA '{}': mirror_backend '{other}' requires --features mirror-{other}",
@@ -975,10 +988,10 @@ bundle_file = "{}"
     }
 }
 
-// Both tests in this module exercise `create_persistent_sources`'s
+// The tests in this module exercise `create_persistent_sources`'
 // dogtag-sync arm, so the module (and its `use super::*`) compiles only
-// with that feature; `feature_gate_error` additionally requires the
-// absence of `mirror-postgres`.
+// with that feature; the feature-gate tests additionally require the
+// absence of their backend's feature.
 #[cfg(all(test, feature = "dogtag-sync"))]
 mod persistent_sources_tests {
     use super::*;
@@ -1107,6 +1120,64 @@ type = "demo"
             .expect("postgres backend without the feature must be a config error");
         assert!(
             err.contains("mirror_backend 'postgres' requires --features mirror-postgres"),
+            "unexpected error: {err}"
+        );
+    }
+
+    /// A mariadb mirror in a build without `mirror-mariadb` is a loud
+    /// configuration error naming the missing feature — never a silent
+    /// fallback to sqlite. (Same placement rule as the postgres gate test
+    /// above: it belongs to the no-`mirror-mariadb` build and cannot live
+    /// in the feature-gated `mirror::mariadb` module.)
+    #[cfg(all(feature = "dogtag-sync", not(feature = "mirror-mariadb")))]
+    #[test]
+    fn mariadb_feature_gate_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("hoike.toml");
+        std::fs::write(
+            &config_path,
+            format!(
+                r#"
+[server]
+[storage]
+bundle_dir = "{dir}/bundles"
+state_db = "{dir}/state"
+
+[[ca]]
+label = "lab"
+issuer_name_der_b64 = "bmFtZQ=="
+issuer_key_bytes_b64 = "a2V5"
+
+[ca.source]
+type = "dogtag-sync"
+ldap_url = "ldap://127.0.0.1:1"
+base_dn = "ou=certificateRepository,ou=ca,o=lab"
+bind_password = "secret"
+feed = "syncrepl"
+mirror_backend = "mariadb"
+mirror_dsn_env = "HOIKE_TEST_MY_GATE_DSN"
+
+[ca.signing_key]
+type = "demo"
+"#,
+                dir = dir.path().display()
+            ),
+        )
+        .unwrap();
+        // Config validation requires mirror_dsn_env for non-sqlite backends
+        // and the DSN resolves before the backend match, so the variable
+        // must exist for the gate error to be reached; its value is never
+        // used (construction is rejected first).
+        //
+        // SAFETY: this variable is unique to this test; no other thread
+        // reads or writes it, so there is no concurrent-access hazard.
+        unsafe { std::env::set_var("HOIKE_TEST_MY_GATE_DSN", "mysql://gate-unused") };
+        let config = Config::from_file(&config_path).unwrap();
+        let err = create_persistent_sources(&config)
+            .err()
+            .expect("mariadb backend without the feature must be a config error");
+        assert!(
+            err.contains("mirror_backend 'mariadb' requires --features mirror-mariadb"),
             "unexpected error: {err}"
         );
     }
