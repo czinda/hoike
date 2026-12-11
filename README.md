@@ -425,7 +425,10 @@ Feed semantics and delete visibility:
   never a silent skip. Upgrading from a JSON checkpoint (which carries no
   changenumber cursor) runs one such reconciliation to establish the cursor;
   the population is reconciled in place, not cleared and re-bootstrapped.
-  Requires the retro changelog plugin on the 389 DS instance.
+  Needs the retro changelog plugin on the 389 DS instance; a directory
+  without it (`cn=changelog` absent) escalates every sync to a warned full
+  poll — run `feed = "timestamp"` (with `reconcile_secs`) or `"fullpoll"`
+  there instead.
 - **`timestamp`** — searches `modifyTimestamp >= cursor`; cheap and universally
   available, but **cannot see deletions** between reconciliations. A timestamp
   CA may claim `authoritative-complete` only with `reconcile_secs` set; a
