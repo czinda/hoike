@@ -10,6 +10,14 @@ on:
   schedule:
     - cron: '0 7 1 * *'  # Monthly 1st, 07:00 UTC — security audit
 
+# A branch with an open pull request now matches both `push` and
+# `pull_request`, which would otherwise run the whole pipeline twice. Collapse
+# per ref, and cancel superseded runs — except on tags and the default branch,
+# where every run is release evidence and must finish.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/tags/v') }}
+
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
