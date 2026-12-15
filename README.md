@@ -76,21 +76,55 @@ toolchain. The signing crate uses AWS-LC for RSA CRL verification, including
 builds without TLS. On Debian-based builders these packages are
 `build-essential cmake pkg-config`.
 
-```bash
-cargo build --release
+**Every crate defaults to `features = []`.** A plain `cargo build --release`
+produces a responder with no management plane at all: no admin or metrics TLS,
+no `/metrics`, no directory source, no HSM support and no web UI. That is the
+right default for a library build and the wrong one for a deployment, so build
+with the feature set you intend to run.
 
-# With PKCS#11 HSM support (requires PKCS#11 C library at link time)
-cargo build --release --features pkcs11
+```bash
+# Build the web UI first — the embed-webui feature compiles webui/dist into
+# the binary, and a missing or stale dist silently ships an empty UI.
+(cd webui && npm ci --no-audit --no-fund && npm run build)
+
+# The shipped feature set (matches RELEASE_FEATURES in CI and the container
+# image). PKCS#11 links against the host's PKCS#11 library at load time, not
+# build time, so this builds without an HSM present.
+cargo build --release --features tls,metrics,pkcs11,dogtag-sync,embed-webui
+
+# Minimal responder: serves pre-signed bundles over plain OCSP and nothing
+# else. `hoike check` refuses a config whose features this build lacks.
+cargo build --release
 ```
 
-Binaries:
-- `target/release/hoike` — the OCSP responder (~8 MB)
-- `target/release/ahu` — bundle inspection and management tool (~1 MB)
+| Feature | Without it |
+|---------|------------|
+| `tls` | `admin_tls` / `metrics_tls` are refused at startup — management traffic has no trusted path (FTP_TRP.1) |
+| `metrics` | `metrics_listen` is refused at startup; no `/metrics` endpoint |
+| `dogtag-sync` | No 389 DS source, no issuance mirror, no `authoritative-complete` scopes |
+| `pkcs11` | No HSM key custody; file or demo keys only |
+| `embed-webui` | No built-in admin UI (`server.webui.static_dir` can still serve one) |
+
+Binaries (release profile, stripped, x86-64 Linux):
+
+| | Default features | Shipped feature set |
+|---|---|---|
+| `target/release/hoike` | ~12 MB | ~16 MB |
+| `target/release/ahu` | ~3 MB | ~3 MB |
 
 Running tests:
 
 ```bash
 cargo test --workspace
+cargo test --workspace --features tls,metrics,pkcs11,dogtag-sync
+```
+
+These are overlapping configurations, not two independent suites. Supply-chain
+checks run the same way CI runs them:
+
+```bash
+cargo audit --deny unsound --deny yanked
+cargo deny check licenses bans sources
 ```
 
 The October 2026 audit remediation is closed out in
@@ -406,6 +440,9 @@ base_dn = "ou=certificateRepository,ou=ca,o=example-ca"
 bind_dn = "cn=hoike-sync,ou=services,dc=example,dc=com"
 bind_password_env = "HOIKE_LDAP_PASSWORD"
 tls = "ldaps"                 # "ldaps" | "starttls" | "none" (default)
+                              # Set it explicitly — see the note below; the
+                              # permissive default is a compatibility wart,
+                              # not a recommendation.
 
 feed = "changelog"            # changelog (default) | timestamp | syncrepl | fullpoll
 reconcile_secs = 86400        # timestamp feed: delete-visibility bound, required
@@ -415,6 +452,19 @@ mirror_backend = "sqlite"     # sqlite (default) | postgres | mariadb
 # mirror_dsn_env = "HOIKE_MIRROR_DSN"   # postgres/mariadb only: NAME of the env
                                         # var holding the DSN — never the DSN itself
 ```
+
+> **`tls` defaults to `"none"`, and that default is inconsistent with the rest
+> of the tree.** With `tls` unset, the directory bind password crosses the
+> network in cleartext. Every other transport added since requires an explicit
+> decision — cleartext forwarding needs `forward_insecure`, and the SQL mirror
+> backends need `sslmode=disable` / `ssl-mode=DISABLED` spelled out and warn
+> loudly at open. The LDAP path kept a permissive default for backward
+> compatibility with configurations written before those gates existed.
+> Set `tls = "ldaps"` or `tls = "starttls"` on anything but a loopback
+> directory; with `starttls` the upgrade completes *before* the bind, so the
+> password is never sent in the clear. Making `"none"` an explicit opt-in is a
+> breaking configuration change and is tracked as a decision for the next
+> release, not applied silently here.
 
 Feed semantics and delete visibility:
 
@@ -542,10 +592,10 @@ changes, regression evidence, migration requirements, and remaining release gate
 |--|-------|--------|
 | **M0** | `ahu` crate: read, write, verify, CLI | Done |
 | **M1** | Single-CA edge server: GET/POST, RFC 9919 headers | Done |
-| **M2** | Signer tier: CRL adapter, ECDSA/ML-DSA signing, batch production | Done |
+| **M2** | Signer tier: CRL adapter, ECDSA/ML-DSA signing, batch production | Done — full generations only; delta production is not implemented |
 | **M3** | Multi-CA routing, nonce policies (ignore/forward/live), combined mode | Done |
 | **M4** | Gossip (SWIM/foca), enclave import, anti-rollback persistence | Done |
-| **M5** | ML-DSA-44/65/87, batching benchmarks, RFC 9919/9654 conformance suite | Done |
+| **M5** | ML-DSA-44/65/87, batching benchmarks, RFC 9919/9654 conformance suite | Done — the batching benchmark exists as an example; no bucket-size config and no published curve |
 | **Post** | CMS seal, PKCS#11 HSM, delegated cert, key rotation, 389 DS syncrepl | Done |
 | **Ops** | On-demand signing API, Prometheus `/metrics` + audit log, gossip fleet view (members + generation propagation), ahu diff/extract/apply over admin API + web UI | Done |
 | **Mirror** | SQL issuance mirror (SQLite default; PostgreSQL/MariaDB feature-gated), dogtag change feeds (changelog/timestamp/syncrepl/fullpoll), serials query API | Done |
@@ -588,6 +638,28 @@ changes, regression evidence, migration requirements, and remaining release gate
   contiguity, `modifyTimestamp` formats) and the SQL backends' behavior against live
   databases are not established by the feature-enabled test suite. Lab-qualify the
   chosen feed and backend before relying on them.
+- **Delta bundles are read-only — nothing here produces one** — the `ahu`
+  format defines deltas and `ahu apply` materializes them, but no hoike code
+  path emits a delta bundle: `hoike sign` has no `--delta`, and
+  `urgent_revocation` triggers an off-cycle *full* generation plus a gossip
+  notice. The design's `[--full|--delta]` CLI and "full and delta generations"
+  milestone describe an intent, not shipped behaviour.
+- **No signer election** — one active signer per CA is an operational
+  convention, not an enforced one. There is no lease, fencing token or
+  automatic failover; the `.writer.lock` below bounds writers on one host
+  only. Signer failover is a manual procedure.
+- **CRL sources read a local file, not a URL** — `[ca.source] type = "crl"`
+  takes `path`, and there is no HTTP(S) retrieval. Fetching and rotating the
+  CRL is the operator's job (cron, systemd timer, or a distribution hook).
+- **Revocation source adapters** — CRL file and 389 DS (syncrepl/changelog/
+  timestamp/fullpoll) only. The Dogtag/RHCS REST, akamu and generic SQL
+  adapters named in the design are not implemented.
+- **`bundle_id` is always the nil UUID** — the manifest field exists and the
+  format spec recommends UUIDv7, but the signer never populates it. Identify a
+  generation by its manifest digest and epoch instead.
+- **`hoike query` needs pre-extracted CertID parameters** — it takes
+  `--issuer-name-b64` and `--issuer-key-b64`, not certificate files. See
+  `demo/scripts/extract-certid-params.py` for the extraction.
 - **Serving profile** — only full, uncompressed bundles are admitted. Deltas,
   tombstones, Zstd compression, and nonempty delta-chain metadata are ahu
   *format* features the serving path rejects at admission; runtime delta

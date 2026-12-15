@@ -2,6 +2,17 @@
 
 - **Date:** 2026-12-15
 - **Baseline:** `ef453a4` (branch `claude/busy-allen-3roqu4`), workspace v0.2.0
+
+> **Phase 1 status (same day):** the release-readiness phase in §4 is
+> implemented except for cutting the tag itself. Closed: **A2, A3, A4, A5,
+> A6, B1, B2, B3, B5, F1, F2, D6**, and **F3** by the documentation exit.
+> Partially closed: **B4** (`cms` moved pre.2 → rc.2; PatternFly is still
+> prerelease), **G1** (the M2 and M5 rows are qualified; the full
+> implemented × qualified matrix is phase 3). Still open and unchanged:
+> **A1** (no tag), all of **C**, **D1–D5**, **E**, **G2**, **G3**.
+> `cargo audit` now reports zero vulnerabilities and zero yanked crates.
+> See `CHANGELOG.md` for the per-change record. The findings below are kept
+> as written, as the evidence they were raised on.
 - **Question asked:** what stands between the current tree and something that can
   actually be *delivered* to an operator?
 - **Scope:** the whole workspace (41,185 lines of Rust across six crates), the
@@ -407,7 +418,7 @@ needs a scope decision first.
 | 1.6 | `signature = { version = "2", features = ["std"] }`; add `cargo check -p hoike-sign --features pkcs11` (single-crate) to CI | F1 | The single-crate check passes in CI |
 | 1.7 | Cap serials query parameter lengths (`ca` ≤ 256 B, serial/cursor ≤ 1 KiB) and truncate the audited `ca` value | F2 | Over-length parameters return 400; test-pinned |
 | 1.8 | Decide `tls = "none"`: either make it an explicit opt-in mirroring `forward_insecure`, or document the asymmetry in the TLS follow-up | F3 | One of the two, written down |
-| 1.9 | Write `CHANGELOG.md`, tag `v0.2.0`, confirm the release and container jobs run | A1 | Signed tag; artifacts and image published; checksums verified |
+| 1.9 | Write `CHANGELOG.md`, tag `v0.2.0`, confirm the release and container jobs run | A1 | Signed tag; artifacts and image published; checksums verified — **changelog written, tag not cut: publishing a release is the owner's call** |
 
 ### Phase 2 — Make it operable *(≈1–2 weeks, parallel)*
 

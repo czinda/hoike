@@ -58,4 +58,4 @@ tls = ["hoike-server/tls"]
 tempfile = "3"
 uuid = { workspace = true }
 # Test-only gossip identity generation; same locked version as hoike-gossip.
-ed25519-dalek = { version = "2", features = ["pkcs8", "pem"] }
+ed25519-dalek = { version = "3", features = ["pkcs8", "pem"] }

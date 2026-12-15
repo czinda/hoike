@@ -42,6 +42,43 @@ const DEFAULT_LIMIT: u32 = 10_000;
 /// Largest accepted `limit` value.
 const MAX_LIMIT: u32 = 50_000;
 
+/// Longest accepted `?ca=` value. Real labels are short, and config
+/// validation already bounds them; this bounds what an *unresolved* label can
+/// cost before it is rejected.
+const MAX_CA_LEN: usize = 256;
+/// Longest accepted serial, cursor or `since` value, in bytes.
+///
+/// Comfortably above any real serial (RFC 5280 caps them at 20 octets, so 40
+/// hex characters) while keeping `hex::decode` allocations and audit lines
+/// bounded. Hyper applies no default URI-length cap, so without this an
+/// authenticated Viewer could spend arbitrary request body on allocation and
+/// log volume.
+const MAX_PARAM_LEN: usize = 1024;
+
+/// Reject an over-long query parameter before it reaches `hex::decode`, an
+/// allocation, or the audit log.
+fn bounded<'a>(name: &str, value: &'a str, max: usize) -> Result<&'a str, String> {
+    if value.len() > max {
+        return Err(format!(
+            "invalid {name}: longer than {max} bytes ({} given)",
+            value.len()
+        ));
+    }
+    Ok(value)
+}
+
+/// Bound every parameter a request carries, before anything is logged or
+/// decoded. Returns the detail string for a 400 on the first violation.
+fn bounded_all(ca: &str, params: &[(&str, Option<&str>)]) -> Result<(), String> {
+    bounded("ca", ca, MAX_CA_LEN)?;
+    for (name, value) in params {
+        if let Some(value) = value {
+            bounded(name, value, MAX_PARAM_LEN)?;
+        }
+    }
+    Ok(())
+}
+
 #[derive(Deserialize)]
 pub struct EnumerateParams {
     #[serde(default)]
@@ -122,6 +159,17 @@ pub async fn enumerate(
     if let Err(e) = auth.require_role(OperatorRole::Viewer) {
         return e;
     }
+    // Bound before the audit line: an over-long `ca` must not be written to
+    // the log at full length on its way to being rejected.
+    if let Err(detail) = bounded_all(
+        &params.ca,
+        &[
+            ("cursor", params.cursor.as_deref()),
+            ("limit", params.limit.as_deref()),
+        ],
+    ) {
+        return bad_request(&detail);
+    }
     crate::obs::audit!(
         event = "serials_query",
         ca = %params.ca,
@@ -163,6 +211,9 @@ pub async fn point(
     if let Err(e) = auth.require_role(OperatorRole::Viewer) {
         return e;
     }
+    if let Err(detail) = bounded_all(&params.ca, &[("serial", Some(&serial_hex))]) {
+        return bad_request(&detail);
+    }
     crate::obs::audit!(
         event = "serials_query",
         ca = %params.ca,
@@ -195,6 +246,9 @@ pub async fn changes(
 ) -> impl IntoResponse {
     if let Err(e) = auth.require_role(OperatorRole::Viewer) {
         return e;
+    }
+    if let Err(detail) = bounded_all(&params.ca, &[("since", params.since.as_deref())]) {
+        return bad_request(&detail);
     }
     crate::obs::audit!(
         event = "serials_query",

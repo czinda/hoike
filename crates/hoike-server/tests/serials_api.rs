@@ -660,3 +660,75 @@ async fn audit_and_metrics_emitted() {
         "the raw unresolved label must not become a metric series:\n{body}"
     );
 }
+
+/// Hyper applies no default URI-length cap, so every query parameter is
+/// bounded explicitly: an authenticated Viewer must not be able to spend
+/// arbitrary allocation and audit-log volume on one request. Closes LOW-1 of
+/// the 2026-12-09 differential review.
+#[tokio::test]
+async fn over_long_query_parameters_are_rejected() {
+    let server = spawn_server("bounds-ca", true).await;
+    let store = server.store.as_ref().unwrap();
+    store
+        .upsert_rows("bounds-ca", &[row(&[0x01], MirrorStatus::Good, 10)])
+        .unwrap();
+    let token = &server.token;
+
+    let long_ca = "a".repeat(257);
+    let long_param = "0".repeat(1025);
+
+    // `ca` is bounded at 256 bytes, on every route shape. The 400 precedes
+    // label resolution, so the body is the length error, not "unknown CA
+    // label" — the point is that the value never reaches the audit log or a
+    // hex decode at full length.
+    for path in [
+        format!("/serials?ca={long_ca}"),
+        format!("/serials/changes?ca={long_ca}"),
+        format!("/serials/01?ca={long_ca}"),
+    ] {
+        let (status, json) = server.get(&path, Some(token)).await;
+        assert_eq!(status, 400, "{path}: {json}");
+        let detail = json["detail"].as_str().unwrap_or_default();
+        assert!(
+            detail.contains("invalid ca") && detail.contains("longer than 256 bytes"),
+            "{path}: {json}"
+        );
+    }
+
+    // Serial, cursor and since are bounded at 1 KiB.
+    for (path, name) in [
+        (
+            format!("/serials?ca=bounds-ca&cursor={long_param}"),
+            "cursor",
+        ),
+        (
+            format!("/serials/changes?ca=bounds-ca&since=10:{long_param}"),
+            "since",
+        ),
+        (format!("/serials/{long_param}?ca=bounds-ca"), "serial"),
+    ] {
+        let (status, json) = server.get(&path, Some(token)).await;
+        assert_eq!(status, 400, "{path}: {json}");
+        let detail = json["detail"].as_str().unwrap_or_default();
+        assert!(
+            detail.contains(&format!("invalid {name}")) && detail.contains("longer than 1024"),
+            "{path}: {json}"
+        );
+    }
+
+    // Values at the limit still work: the cap bounds cost, it does not
+    // narrow the usable API. A 1 KiB hex cursor is well-formed and simply
+    // finds nothing beyond it.
+    let max_cursor = "0".repeat(1024);
+    let (status, json) = server
+        .get(
+            &format!("/serials?ca=bounds-ca&cursor={max_cursor}"),
+            Some(token),
+        )
+        .await;
+    assert_eq!(status, 200, "{json}");
+
+    // Unauthenticated callers are still rejected before any of this.
+    let (status, _) = server.get(&format!("/serials?ca={long_ca}"), None).await;
+    assert_eq!(status, 401);
+}

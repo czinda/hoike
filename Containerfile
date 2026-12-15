@@ -2,8 +2,25 @@
 #
 # Build:  podman build -f Containerfile -t hoike .
 # Run:    podman run -p 2560:2560 -v ./hoike.toml:/etc/hoike/hoike.toml:ro hoike serve --config /etc/hoike/hoike.toml
+#
+# Built with the shipped feature set, not cargo's defaults. The crates default
+# to `features = []`, which yields a binary with no admin/metrics TLS, no
+# /metrics, no directory source, no HSM support and no web UI — correct for a
+# library build, useless as a product image. Keep this list in step with
+# RELEASE_FEATURES in .github/workflows/ci.yml.
 
-# ── Stage 1: Build ──────────────────────────────
+# ── Stage 1: Web UI ─────────────────────────────
+# Built first: the `embed-webui` feature compiles webui/dist into the binary
+# via include_dir, so the directory must exist and be populated before cargo
+# runs. A stale or empty dist silently ships an empty UI.
+FROM docker.io/library/node:20-slim AS webui
+WORKDIR /webui
+COPY webui/package.json webui/package-lock.json ./
+RUN npm ci --no-audit --no-fund
+COPY webui/ ./
+RUN npm run build
+
+# ── Stage 2: Build ──────────────────────────────
 FROM docker.io/library/rust:1.97-slim AS builder
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -12,16 +29,21 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /build
 COPY . .
+COPY --from=webui /webui/dist ./webui/dist
 
-RUN cargo build --release --locked \
+ARG RELEASE_FEATURES=tls,metrics,pkcs11,dogtag-sync,embed-webui
+RUN cargo build --release --locked --features "${RELEASE_FEATURES}" \
     && strip target/release/hoike target/release/ahu
 
-# ── Stage 2: Runtime ────────────────────────────
+# ── Stage 3: Runtime ────────────────────────────
 FROM gcr.io/distroless/cc-debian12:nonroot
 
 COPY --from=builder /build/target/release/hoike /usr/local/bin/hoike
 COPY --from=builder /build/target/release/ahu /usr/local/bin/ahu
 
+# 2560 OCSP data plane. Management listeners (server.admin_listen,
+# server.metrics_listen) are operator-chosen and deliberately not exposed
+# here — publish them explicitly, on a private interface.
 EXPOSE 2560
 USER nonroot:nonroot
 

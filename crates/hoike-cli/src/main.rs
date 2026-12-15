@@ -201,7 +201,7 @@ async fn run_server(config_path: PathBuf) {
         std::process::exit(1);
     });
 
-    if let Err(e) = config.validate_transport(cfg!(feature = "tls")) {
+    if let Err(e) = config.validate_transport(cfg!(feature = "tls"), cfg!(feature = "metrics")) {
         eprintln!("Configuration error: {e}");
         std::process::exit(1);
     }
@@ -1229,8 +1229,11 @@ fn run_check(config_path: PathBuf) {
     println!("  Listen:    {}", config.server.listen);
     println!("  Bundle:    {}", config.storage.bundle_dir.display());
 
-    if let Err(e) = config.validate_transport(cfg!(feature = "tls")) {
-        eprintln!("  Mode:      FAIL — {e}");
+    if let Err(e) = config.validate_transport(cfg!(feature = "tls"), cfg!(feature = "metrics")) {
+        // Labelled for what it checks: build features, listener pairing and
+        // mode constraints — not the `mode` value printed above, which is
+        // what the old "Mode: FAIL" label implied.
+        eprintln!("  Build/transport: FAIL — {e}");
         std::process::exit(1);
     }
 
@@ -1314,8 +1317,16 @@ fn check_bundles(
         if !checked.insert(path.canonicalize().unwrap_or_else(|_| path.clone())) {
             continue;
         }
-        let bundle = ahu::Bundle::from_file(path)?;
-        let trust = admit_bundle(&bundle, &config.storage, now)?;
+        // Name the file in both arms. `ahu::Bundle::from_file` surfaces a bare
+        // `I/O error: No such file or directory (os error 2)`, which left an
+        // operator with no way to see *which* path was expected — and the
+        // `bundle_dir/<label>.ahu` convention is easy to miss.
+        let bundle = ahu::Bundle::from_file(path).map_err(|e| {
+            hoike_core::CoreError::Config(format!("reading bundle {}: {e}", path.display()))
+        })?;
+        let trust = admit_bundle(&bundle, &config.storage, now).map_err(|e| {
+            hoike_core::CoreError::Config(format!("admitting bundle {}: {e}", path.display()))
+        })?;
         println!("\n  Bundle:    {}", path.display());
         match trust {
             AdmissionTrust::Authenticated { signer_sha256 } => {

@@ -207,12 +207,13 @@ fn connect(ldap_url: &str, tls: &str, ca_cert: Option<&Path>) -> Result<LdapConn
 /// Pinned to the aws-lc-rs provider explicitly so it is independent of whatever
 /// process-default provider other components installed.
 fn client_config_with_ca(ca_path: &Path) -> Result<rustls::ClientConfig> {
+    use rustls::pki_types::pem::PemObject;
     let file = std::fs::File::open(ca_path)
         .map_err(|e| SignError::Config(format!("opening LDAP CA {}: {e}", ca_path.display())))?;
     let mut reader = std::io::BufReader::new(file);
     let mut roots = rustls::RootCertStore::empty();
     let mut added = 0usize;
-    for cert in rustls_pemfile::certs(&mut reader) {
+    for cert in rustls::pki_types::CertificateDer::pem_reader_iter(&mut reader) {
         let cert = cert.map_err(|e| {
             SignError::Config(format!("parsing LDAP CA {}: {e}", ca_path.display()))
         })?;

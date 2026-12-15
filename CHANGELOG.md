@@ -1,0 +1,150 @@
+# Changelog
+
+All notable changes to this project are recorded here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
+[Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+Status words in this file describe *implementation*, never production
+qualification or any certification. See
+[`docs/delivery-gap-analysis-2026-12-15.md`](docs/delivery-gap-analysis-2026-12-15.md)
+for what is built versus what is qualified.
+
+## [Unreleased]
+
+Release-readiness work (phase 1 of the delivery gap analysis). No behavioural
+change to the OCSP data plane: request parsing, routing, bundle admission and
+response serving are untouched. Both test suites pass — 335 on default
+features and 384 with `tls,metrics,pkcs11,dogtag-sync`, up from 333 and 382 by
+the two regression tests added below — alongside a clean
+`cargo clippy --all-features -D warnings`, `cargo audit` and `cargo deny`.
+
+### Security
+
+- **Dependency advisories closed.** `cargo audit` reported seven advisories
+  and five yanked crates. All are resolved: `serde_json` 1.0.151 → 1.0.157
+  (RUSTSEC-2026-0650 stack overflow parsing untrusted input, plus
+  RUSTSEC-2026-0649 and -0659), `url` 2.5.8 → 2.5.9 (RUSTSEC-2026-0592),
+  `rustix` 1.1.4 → 1.1.6 (RUSTSEC-2026-0486), `quinn-udp` 0.5.15 → 0.5.16
+  (RUSTSEC-2026-0538), and the yanked `ecdsa` 0.17.0 → 0.17.1,
+  `serde`/`serde_core`/`serde_derive` 1.0.229 → 1.0.230 and `pin-project-lite`.
+
+  Two needed dependency bumps rather than a lockfile refresh. `ed25519-dalek`
+  2 → 3 carries `curve25519-dalek` 4.1.3 → 5.1.0, closing RUSTSEC-2026-0620
+  (scalar-multiplication bug in the AVX-512 backend) under the Ed25519
+  verification that authenticates gossip broadcasts. `rusqlite` 0.32 → 0.44
+  carries `libsqlite3-sys` to 0.41, closing RUSTSEC-2026-0459
+  (CVE-2026-119375) in the issuance mirror. Neither required a source change.
+
+  The two reachable from untrusted input were the `serde_json` overflow — the
+  gossip handler deserializes peer payloads with `serde_json::from_slice` —
+  and the curve25519 defect beneath the signature check that gates them.
+
+- **Serials query parameters are bounded.** `?ca=` is capped at 256 bytes and
+  `?cursor=`, `?since=` and the `/{serial}` path segment at 1 KiB, checked
+  before the audit line is written and before any hex decode. Hyper applies no
+  default URI-length cap, so an authenticated Viewer could previously spend
+  arbitrary allocation and audit-log volume on one request. Closes LOW-1 of the
+  2026-12-09 differential review.
+
+- **`rustls-pemfile` removed from first-party code.** PEM loading in
+  `hoike-server/src/tls.rs` and the LDAPS CA bundle loader in
+  `hoike-sign/src/dogtag_sync.rs` now use `rustls::pki_types::pem::PemObject`.
+  The crate is unmaintained (RUSTSEC-2025-0134) with no fixed upgrade; it
+  remains in the tree only transitively, through `axum-server`.
+
+### Added
+
+- `CHANGELOG.md` (this file).
+- `deny.toml` and a `cargo-deny` gate covering licences, banned crates
+  (a second TLS stack: `openssl`, `openssl-sys`, `native-tls`) and source
+  provenance. The workspace's deliberate licence split — `ahu` under
+  Apache-2.0 OR MIT so other responders can implement against the reference
+  reader, server crates under GPL-3.0-or-later — is now enforced, not just
+  documented.
+- `[profile.release]`: thin LTO, one codegen unit, symbol stripping, and
+  `panic = "abort"` so a panicking signer crashes cleanly rather than
+  unwinding while holding the writer lock.
+
+### Changed
+
+- **Shipped artifacts now carry the management plane.** Every crate defaults
+  to `features = []`, and both the release build and the container image built
+  with cargo's defaults — so the published binaries and image had no admin or
+  metrics TLS, no `/metrics`, no directory source, no HSM support and no web
+  UI, three of which the NIAP matrix credits as implemented. Both now build
+  with `tls,metrics,pkcs11,dogtag-sync,embed-webui` (`RELEASE_FEATURES`), the
+  Containerfile builds the web UI in its own stage first, and the release job
+  fails if the resulting binary cannot serve a `metrics_listen` config.
+
+- **`metrics_listen` without the `metrics` feature is refused.** It previously
+  bound the port and answered every scrape with HTTP 503, with no startup
+  warning and nothing from `hoike check` — an operator would wire up a
+  Prometheus job that silently never worked. It is now a config error at
+  startup and in `hoike check`, the same contract `admin_tls` already had.
+  `Config::validate_transport` takes a second `metrics_supported` argument.
+
+- **CI runs on pushes.** The GitHub workflow had no `push` trigger beyond
+  tags, so branch pushes ran nothing, and the `container` and `audit` jobs
+  were unreachable by their own `if:` conditions — `Security Audit` reported
+  `skipped` on every pull request, meaning the one gate that would have caught
+  the advisories above had never gated anything. `push: branches: ['**']` is
+  added and the audit job now runs on every event. GitLab gained an equivalent
+  `supply-chain-audit` job, which it had lacked entirely.
+
+- **CI checks `hoike-sign` with `pkcs11` on its own**, in addition to the
+  existing multi-package check, which unified features and hid the break
+  below.
+
+- `hoike check` labels build and transport failures `Build/transport:` rather
+  than `Mode:`, which described the wrong thing.
+
+### Fixed
+
+- **`cargo check -p hoike-sign --features pkcs11` no longer fails.**
+  `signature` 2.2.0 gates `Error::from_source` behind its `std` feature, and
+  `hoike-sign` declared a bare `signature = "2"`; the workspace build only
+  worked because another member happened to enable `std`. Any downstream crate
+  depending on `hoike-sign` with `pkcs11` alone hit `E0599`. Open since the
+  2026-12-09 differential review (LOW-3).
+
+- **Bundle errors in `hoike check` name the file.** A missing bundle produced
+  a bare `I/O error: No such file or directory (os error 2)` with no path,
+  leaving no way to see which `bundle_dir/<label>.ahu` was expected.
+
+### Documentation
+
+- README: the build section now states that the crates default to no
+  features, gives the shipped feature set, tabulates what each feature gates,
+  and corrects the binary sizes — `hoike` is ~12 MB at default features and
+  ~16 MB with the shipped set, not the ~8 MB claimed, and `ahu` is ~3 MB, not
+  ~1 MB.
+- README: documents that `[ca.source] tls` defaults to `"none"`, which sends
+  the directory bind password in cleartext, and that this is inconsistent with
+  the explicit opt-outs required for cleartext forwarding and the SQL mirror
+  backends. Making `"none"` an explicit opt-in is a breaking configuration
+  change, deferred to a decision rather than applied silently. Closes LOW-2 of
+  the 2026-12-09 review as documented-not-fixed.
+- README: new limitations for gaps that were real but undisclosed — no delta
+  production, no signer election, CRL sources read a local file rather than a
+  URL, only two revocation adapters exist, `bundle_id` is always the nil UUID,
+  and `hoike query` needs pre-extracted CertID parameters.
+- README: the M2 and M5 milestone rows are qualified rather than bare "Done".
+- `docs/delivery-gap-analysis-2026-12-15.md`: the gap register and the phased
+  plan this work implements.
+
+### Known gaps carried forward
+
+Nothing in this release closes the architecture gaps: gossip still announces
+without pulling, deltas have no producer, there is no signer election, and no
+live 389 DS, SQL, HSM, interop or load qualification exists. See the gap
+analysis §4 phase 4 for the open scope decisions.
+
+## [0.2.0] — unreleased
+
+No tag has been cut. The version string in the six `Cargo.toml` files has read
+`0.2.0` through the M0–M5 work, the post-milestone features (CMS seal,
+PKCS#11, delegated certificates, live nonce signing, key rotation, 389 DS
+syncrepl, on-demand signing, Prometheus metrics and audit log, the gossip
+fleet view, ahu admin tooling) and the SQL issuance mirror with its change
+feeds and serials query API. Treat the history before this changelog as
+pre-release; the remediation ledgers in `docs/` are its record.

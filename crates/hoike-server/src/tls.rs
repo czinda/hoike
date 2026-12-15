@@ -18,6 +18,7 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
 
+use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::{RootCertStore, ServerConfig};
 
@@ -80,7 +81,7 @@ fn load_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>, String> {
     let file = std::fs::File::open(path)
         .map_err(|e| format!("opening certificate file {}: {e}", path.display()))?;
     let mut reader = BufReader::new(file);
-    let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut reader)
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_reader_iter(&mut reader)
         .collect::<Result<_, _>>()
         .map_err(|e| format!("parsing certificates from {}: {e}", path.display()))?;
     if certs.is_empty() {
@@ -93,9 +94,15 @@ fn load_key(path: &Path) -> Result<PrivateKeyDer<'static>, String> {
     let file = std::fs::File::open(path)
         .map_err(|e| format!("opening private key file {}: {e}", path.display()))?;
     let mut reader = BufReader::new(file);
-    rustls_pemfile::private_key(&mut reader)
-        .map_err(|e| format!("parsing private key from {}: {e}", path.display()))?
-        .ok_or_else(|| format!("no private key found in {}", path.display()))
+    // `rustls-pki-types` reports an empty/keyless file as `NoItemsFound`
+    // rather than `Ok(None)`, so map that arm back to the explicit
+    // "no private key" message operators already key their runbooks on.
+    PrivateKeyDer::from_pem_reader(&mut reader).map_err(|e| match e {
+        rustls::pki_types::pem::Error::NoItemsFound => {
+            format!("no private key found in {}", path.display())
+        }
+        other => format!("parsing private key from {}: {other}", path.display()),
+    })
 }
 
 /// Serve an axum `Router` over TLS on `addr`, blocking until the listener exits.

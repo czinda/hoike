@@ -2,6 +2,7 @@ name: CI
 
 on:
   push:
+    branches: ['**']      # every branch: day-to-day work is gated too
     tags: ['v*']
   pull_request:
     branches: [main]
@@ -12,6 +13,12 @@ on:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
+  # Feature set for every *shipped* artifact (release tarballs, container
+  # image). The crates default to `[]`, so a plain `cargo build --release`
+  # produces a binary with no management plane at all: no admin/metrics TLS,
+  # no /metrics, no directory source, no HSM, no web UI. Anything published
+  # must be built with this set.
+  RELEASE_FEATURES: tls,metrics,pkcs11,dogtag-sync,embed-webui
 
 jobs:
   # ──────────────────────────────────────────────
@@ -47,6 +54,14 @@ jobs:
         run: cargo check --workspace --locked
       - name: cargo check (pkcs11 feature)
         run: cargo check -p hoike-sign -p hoike-cli --features pkcs11 --locked
+      # Checked on its own as well: a multi-package check unifies features, so
+      # it hid `signature`'s `std` gate (Error::from_source) being unmet in
+      # hoike-sign alone. Any downstream crate depending on hoike-sign with
+      # `pkcs11` and nothing else sees this build, so CI must too.
+      - name: cargo check (hoike-sign + pkcs11, single crate)
+        run: cargo check -p hoike-sign --features pkcs11 --locked
+      - name: cargo check (release feature set)
+        run: cargo check --workspace --features "$RELEASE_FEATURES" --locked
       - name: cargo clippy (all features)
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       - name: cargo fmt
@@ -174,13 +189,53 @@ jobs:
         if: matrix.use_cross
         run: cargo install cross --git https://github.com/cross-rs/cross
 
+      # The embed-webui feature compiles webui/dist in via include_dir, so the
+      # UI must be built before the binary, on every target.
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: webui/package-lock.json
+      - name: Build web UI
+        working-directory: webui
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
+
       - name: Build (native)
         if: ${{ !matrix.use_cross }}
-        run: cargo build --release --locked --target ${{ matrix.target }}
+        run: cargo build --release --locked --features "$RELEASE_FEATURES" --target ${{ matrix.target }}
 
       - name: Build (cross)
         if: matrix.use_cross
-        run: cross build --release --locked --target ${{ matrix.target }}
+        run: cross build --release --locked --features "$RELEASE_FEATURES" --target ${{ matrix.target }}
+
+      # Guards the whole point of RELEASE_FEATURES: a binary that silently lost
+      # the management plane must not ship. `hoike check` fails a config whose
+      # metrics_listen it cannot serve, so a feature-less build cannot pass.
+      - name: Verify shipped features are present
+        if: ${{ !matrix.use_cross }}
+        run: |
+          set -euo pipefail
+          BIN="target/${{ matrix.target }}/release/hoike"
+          "$BIN" --help > /dev/null
+          tmp="$(mktemp -d)"
+          cat > "$tmp/hoike.toml" <<EOF
+          [server]
+          mode = "edge"
+          listen = "127.0.0.1:2560"
+          metrics_listen = "127.0.0.1:2561"
+          [storage]
+          bundle_dir = "$tmp/bundles"
+          state_db = "$tmp/state"
+          EOF
+          mkdir -p "$tmp/bundles"
+          # Exits nonzero for want of a bundle, not for want of the feature;
+          # the feature-missing message is the failure we are ruling out.
+          if "$BIN" check --config "$tmp/hoike.toml" 2>&1 | grep -q 'without the metrics feature'; then
+            echo "::error::release binary was built without the metrics feature"
+            exit 1
+          fi
 
       - name: Package
         run: |
@@ -246,7 +301,9 @@ jobs:
     name: Container Image
     runs-on: ubuntu-latest
     needs: [check, test]
-    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
+    # Now reachable: `push` covers main as well as tags. Before the trigger
+    # fix this condition could only ever be true on a tag.
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
     permissions:
       contents: read
       packages: write
@@ -286,19 +343,31 @@ jobs:
           platforms: linux/amd64
 
   # ──────────────────────────────────────────────
-  # 6. Security audit (main + weekly schedule)
+  # 6. Security audit (every event) + licence/bans policy
   # ──────────────────────────────────────────────
+  # Runs on every event, pull requests included. It used to be gated on
+  # `refs/heads/main`, which was never a push trigger, so in practice it only
+  # ever ran on the monthly cron and reported `skipped` on every PR — the one
+  # gate that would have caught an advisory never gated anything.
   audit:
     name: Security Audit
     runs-on: ubuntu-latest
-    if: github.ref == 'refs/heads/main' || github.event_name == 'schedule'
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
           key: audit
-      - name: Install cargo-audit
-        run: cargo install cargo-audit
+      - name: Install cargo-audit and cargo-deny
+        run: cargo install cargo-audit cargo-deny --locked
+      # Vulnerabilities and yanked crates fail the build. Unmaintained-crate
+      # warnings do not: the one we carry (rustls-pemfile) reaches us only
+      # through axum-server and has no fixed upgrade, so `--deny warnings`
+      # here would be a permanently red gate rather than a signal.
       - name: Run audit
-        run: cargo audit
+        run: cargo audit --deny unsound --deny yanked
+      # Licence and duplicate-version policy — the workspace deliberately
+      # splits Apache-2.0 OR MIT (ahu) from GPL-3.0-or-later (server crates),
+      # so drift there matters.
+      - name: Run cargo-deny
+        run: cargo deny check licenses bans sources

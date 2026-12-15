@@ -584,12 +584,27 @@ impl Config {
     }
 
     /// Validate the actual build before binding listeners or producing bundles.
-    pub fn validate_transport(&self, tls_supported: bool) -> crate::error::Result<()> {
+    pub fn validate_transport(
+        &self,
+        tls_supported: bool,
+        metrics_supported: bool,
+    ) -> crate::error::Result<()> {
         let fail = |s: &str| crate::error::CoreError::Config(s.into());
         if (self.server.admin_tls.is_some() || self.server.metrics_tls.is_some()) && !tls_supported
         {
             return Err(fail(
                 "TLS configured but this binary was built without the tls feature",
+            ));
+        }
+        // A binary without the `metrics` feature compiles the recorder to
+        // no-ops, so `metrics_listen` would bind a port that answers every
+        // scrape with 503. Refuse the config instead: an operator who wires up
+        // a Prometheus job deserves a startup error, not a listener that is
+        // silently and permanently empty. Same contract as `admin_tls` above.
+        if self.server.metrics_listen.is_some() && !metrics_supported {
+            return Err(fail(
+                "metrics_listen configured but this binary was built without the metrics feature; \
+                 rebuild with --features metrics or remove metrics_listen",
             ));
         }
         if self.server.admin_tls.is_some() && self.server.admin_listen.is_none() {

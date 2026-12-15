@@ -464,6 +464,52 @@ label = "test-ca"
     assert!(config.validate_for_mode().is_ok());
 }
 
+/// A build without the `metrics` feature compiles the recorder to no-ops, so
+/// `metrics_listen` would bind a port answering every scrape with 503. That
+/// must be a refused config, not a silently dead listener.
+#[test]
+fn metrics_listen_requires_the_metrics_feature() {
+    let config = parse_config(
+        r#"
+[server]
+mode = "edge"
+metrics_listen = "127.0.0.1:2561"
+
+[storage]
+bundle_dir = "/tmp/bundles"
+
+[[ca]]
+label = "test-ca"
+"#,
+    );
+    let err = config
+        .validate_transport(true, false)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("without the metrics feature"),
+        "unexpected error: {err}"
+    );
+    // The same config is fine on a binary that has the feature.
+    assert!(config.validate_transport(true, true).is_ok());
+
+    // And a config that never asks for a metrics listener is unaffected by
+    // the feature being absent.
+    let no_metrics = parse_config(
+        r#"
+[server]
+mode = "edge"
+
+[storage]
+bundle_dir = "/tmp/bundles"
+
+[[ca]]
+label = "test-ca"
+"#,
+    );
+    assert!(no_metrics.validate_transport(true, false).is_ok());
+}
+
 #[test]
 fn configured_tls_never_degrades_to_plaintext() {
     let config = parse_config(
@@ -479,17 +525,17 @@ bundle_dir = "/tmp/bundles"
     );
     assert!(
         config
-            .validate_transport(false)
+            .validate_transport(false, true)
             .unwrap_err()
             .to_string()
             .contains("without the tls feature")
     );
-    assert!(config.validate_transport(true).is_ok());
+    assert!(config.validate_transport(true, true).is_ok());
     let mut no_listener = config.clone();
     no_listener.server.admin_listen = None;
     assert!(
         no_listener
-            .validate_transport(true)
+            .validate_transport(true, true)
             .unwrap_err()
             .to_string()
             .contains("admin_listen")
