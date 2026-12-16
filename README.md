@@ -194,6 +194,13 @@ example, Prometheus alerting rules with promtool unit tests, and a Grafana
 dashboard. [`deploy/README.md`](deploy/README.md) explains what each file is
 and what has not been qualified.
 
+A container image is published to `ghcr.io/czinda/hoike` on a push to `main` or
+a `v*` tag, built from `Containerfile` with the shipped feature set,
+`linux/amd64` only. It runs as `nonroot` (uid 65532), so volumes it writes must
+be owned by that uid. `scripts/container-smoke.sh` runs the built image — signs
+a bundle with it, serves it, reads back REVOKED and GOOD, scrapes `/metrics` —
+between build and push, so an image that cannot start is caught on the build.
+
 Operational procedure — first start, publishing a generation, key rotation,
 backup and restore, and what to do when an alert fires — is
 [`docs/operations.md`](docs/operations.md).

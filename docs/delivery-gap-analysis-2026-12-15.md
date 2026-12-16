@@ -28,10 +28,16 @@
 > but never consumed, and a serial in both the CRL and `--good-serials`
 > produces a duplicate entry key that only fails at load.
 >
-> Still open and unchanged: **A1** (no tag), **C1–C6**, **C10**, **D5**,
-> **E**, **G2**, **G3**. Two findings are newly raised and open: **C11**
-> (`check_interval_hours` dead knob) and **C12** (duplicate entry key from
-> overlapping CRL and good-serial inputs). See `CHANGELOG.md` for the per-change record. The
+> Still open and unchanged: **A1** (no tag for this work), **C1–C6**, **C10**,
+> **D5**, **E**, **G2**, **G3**. Three findings are newly raised: **C11**
+> (`check_interval_hours` dead knob, open), **C12** (duplicate entry key from
+> overlapping CRL and good-serial inputs, open) and **C13** (the published
+> container image cannot start — fixed 2026-12-16, with a smoke-test gate).
+>
+> **On A1:** a `v0.2.0` tag already exists, on a commit from 2026-08-27 that is
+> now 72 commits behind `main`, and it published a GitHub release and a
+> container image. Releasing this work therefore needs a *new* version — the
+> crates are all still at `0.2.0` — not a re-cut of `v0.2.0`. See `CHANGELOG.md` for the per-change record. The
 > findings below are kept as written, as the evidence they were raised on.
 - **Question asked:** what stands between the current tree and something that can
   actually be *delivered* to an operator?
@@ -325,6 +331,26 @@ never serves — but it is detected on the wrong side of the transfer, which for
 an enclave means the error surfaces after the air gap. `generate.rs` should
 refuse the conflict, or decide revocation wins, at production time.
 
+**C13 — The published container image cannot start, and never could.** 🔴
+*(found 2026-12-16 while preparing a release)* The build stage is
+`rust:1.97-slim`, which floats to the current Debian — trixie today, **glibc
+2.41**. The runtime stage is `gcr.io/distroless/cc-debian12`, which provides
+**GLIBC_2.36** at most (measured: `strings libc.so.6 | grep GLIBC_2`). A binary
+built in the first cannot run in the second:
+
+```
+hoike: /lib/x86_64-linux-gnu/libc.so.6: version `GLIBC_2.38' not found (required by hoike)
+```
+
+The `Container Image` job reported success anyway, because it pushed straight
+from the builder and nothing ever executed the result. The image published from
+`v0.2.0` on 2026-08-29 is therefore both unrunnable *and* built from
+`cargo build --release --locked` with no features — no `/metrics`, no admin
+TLS, no directory source, no HSM, no web UI — which is A3/A4 shipped to a
+registry. Fixed by pinning both bases to the same Debian release
+(`rust:1.97-slim-trixie` + `distroless/cc-debian13`, glibc 2.41 on both) and by
+`scripts/container-smoke.sh`, which the job now runs between build and push.
+
 ### D. Operability — high
 
 **D1 — There is no operations documentation.** `docs/` contains five audit and
@@ -339,8 +365,13 @@ outside the design doc itself.
 **D2 — No packaging.** No systemd units, no RPM spec, no Debian packaging, no
 Helm chart, no Ansible. The stated market is "enterprise, federal and DoD" on
 RHEL-family systems; the only delivery vehicles are a tarball of two binaries
-(from a job that has never run) and a distroless image (from a job its own
-trigger cannot reach).
+and a distroless image, both from jobs reachable only on a `v*` tag.
+
+> *Correction (2026-12-16):* this originally said the image came from "a job
+> its own trigger cannot reach". That overstated A2, which has it right: the
+> tag path did work. `Container Image` ran successfully once, on `v0.2.0` on
+> 2026-08-29, and published an image. What that image contains is the real
+> problem — see **C13**.
 
 **D3 — No alerting rules.** Design §9 names the two alerts that matter —
 `hoike_bundle_next_update_seconds` trending to zero, and any nonzero

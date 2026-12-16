@@ -191,6 +191,33 @@ added below — alongside a clean `cargo clippy --all-features -D warnings`,
   now says which it is, naming the OCSP data plane as the only channel and why
   it is plaintext by design. The enclave CI job asserts that line.
 
+- **The container image could not start, and never could.** The build stage
+  (`rust:1.97-slim`, which floats to the current Debian — trixie, glibc 2.41)
+  and the runtime stage (`gcr.io/distroless/cc-debian12`, which provides
+  GLIBC_2.36 at most) had drifted apart, so the binary's dynamic linking could
+  not be satisfied:
+
+  ```
+  hoike: /lib/x86_64-linux-gnu/libc.so.6: version `GLIBC_2.38' not found (required by hoike)
+  ```
+
+  The `Container Image` job reported success regardless, because it pushed
+  straight from the builder and nothing executed the result — the image
+  published from the `v0.2.0` tag on 2026-08-29 has this defect *and* was built
+  with cargo's default features, so it has no `/metrics`, no admin TLS, no
+  directory source, no HSM and no web UI.
+
+  Both bases are now pinned to an explicit, matching Debian release
+  (`rust:1.97-slim-trixie` and `distroless/cc-debian13`, glibc 2.41 on each),
+  and the job builds with `load: true`, runs `scripts/container-smoke.sh`, and
+  pushes only the exact image that passed. The script checks the entrypoint and
+  dynamic linking, signs a bundle with the image's own `hoike sign`, inspects it
+  with the image's own `ahu`, serves it and reads back REVOKED and GOOD, scrapes
+  `/metrics` for `hoike_*` series (which a cargo-default build cannot serve),
+  and asserts the nonroot posture. Verified in both directions: the fixed image
+  passes, the `cc-debian12` one fails on the first check with the production
+  error.
+
 - **`hoike-edge.service` referenced a man page that does not exist.**
   `Documentation=man:hoike(8)` named a page the project does not ship (and
   that the signer and combined units did not claim), so
@@ -240,6 +267,11 @@ added below — alongside a clean `cargo clippy --all-features -D warnings`,
 - README: the M2 and M5 milestone rows are qualified rather than bare "Done".
 - `docs/delivery-gap-analysis-2026-12-15.md`: the gap register and the phased
   plan this work implements.
+- `scripts/container-smoke.sh`: runs a built container image end to end before
+  it is published.
+- `deploy/README.md`: a container-image section covering the published tags,
+  the `linux/amd64`-only platform, the uid-65532 volume-ownership requirement
+  and the pinned-base rule.
 - **`docs/operations.md`: the runbook.** Deployment topologies, the signer
   outage budget (`validity_secs − batch_interval`, 23 hours at the defaults)
   that design §6.1 asks be stated for operators, the state-directory layout,

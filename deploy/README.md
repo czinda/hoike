@@ -120,6 +120,39 @@ signed `unknown`. To answer GOOD for a specific population, either pass
 configuration key for it) or use a directory source that sees the whole
 population and can prove `authoritative-complete`.
 
+## Container image
+
+`ghcr.io/czinda/hoike`, built from `Containerfile` with the shipped feature set
+(`tls,metrics,pkcs11,dogtag-sync,embed-webui`), published by the `Container
+Image` CI job on a push to `main` or a `v*` tag. `linux/amd64` only.
+
+Two things to know before mounting anything:
+
+- **It runs as `nonroot:nonroot`, uid 65532.** Every directory the responder
+  writes — the state directory above all — must be writable by that uid.
+  `chown -R 65532:65532` the volume, or the first write fails with
+  `publish …: I/O error: Permission denied (os error 13)`. The bundle
+  directory can stay read-only on an edge.
+- **Only 2560 is exposed.** The admin and metrics listeners are
+  operator-chosen and deliberately not published by the image; expose them
+  explicitly, on a private interface.
+
+```bash
+podman run -p 2560:2560 \
+  -v ./hoike.toml:/etc/hoike/hoike.toml:ro \
+  -v ./bundles:/var/lib/hoike/bundles:ro \
+  -v ./state:/var/lib/hoike/state \
+  ghcr.io/czinda/hoike:latest
+```
+
+The build and runtime base images are pinned to an explicit Debian release on
+**both** sides, and they must stay equal: the binary is dynamically linked
+against the build stage's glibc and the distroless runtime provides only its
+own. `scripts/container-smoke.sh IMAGE` runs the image before CI pushes it —
+entrypoint, a bundle signed by the image itself, a served REVOKED and GOOD
+answer, `/metrics`, and the nonroot posture — so an image that cannot start is
+caught on the build rather than by whoever pulls it first.
+
 ## Prometheus and Grafana
 
 ```bash

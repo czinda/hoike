@@ -71,7 +71,11 @@ directory, nothing else.
 
 `deploy/systemd/` ships a hardened unit per profile and `deploy/README.md`
 gives the install commands and the measured `systemd-analyze security`
-exposure scores.
+exposure scores. The container image (`ghcr.io/czinda/hoike`) runs as
+`nonroot:nonroot`, **uid 65532**: every volume the responder writes, the state
+directory above all, must be writable by that uid or the first write fails with
+`Permission denied (os error 13)`. Only port 2560 is exposed; publish the admin
+and metrics listeners yourself, on a private interface.
 
 How a bundle gets from signer to edge is your choice and hoike does not do it
 for you: a shared read-only volume, `rsync`, an artifact store, or a USB stick.
@@ -701,6 +705,8 @@ Collected from the sections above, for the person reading this at 3 a.m.:
   that is measurable CPU.
 - Gossip carries no serving dependency: a gossip alert is informational.
   Pull-on-announce is not implemented.
+- The container image runs as uid 65532. Mounted state volumes must be
+  writable by it; the bundle volume may stay read-only.
 
 ---
 

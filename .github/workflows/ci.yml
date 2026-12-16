@@ -459,17 +459,42 @@ jobs:
             type=semver,pattern={{major}}.{{minor}}
             type=sha
 
-      - name: Build and push
+      # Build into the local daemon first. Pushing straight from the builder
+      # publishes an image nobody has executed: the build stage's glibc and the
+      # distroless runtime's must agree, and when they drifted apart the image
+      # could not start at all while this job still reported success. Loading,
+      # smoke-testing and only then pushing is what makes that visible.
+      - name: Build
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
           file: Containerfile
-          push: true
+          push: false
+          load: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
           platforms: linux/amd64
+
+      - name: Smoke-test the image
+        run: |
+          set -euo pipefail
+          IMAGE=$(printf '%s\n' '${{ steps.meta.outputs.tags }}' | head -n1)
+          ./scripts/container-smoke.sh "$IMAGE"
+
+      # Pushes the exact image that was just smoke-tested, rather than letting
+      # the action re-export from cache: for a release gate, "these bytes
+      # answered a query" is worth more than the provenance attestation that
+      # build-push-action would add on its own push. Revisit if attestations
+      # become a requirement.
+      - name: Push
+        run: |
+          set -euo pipefail
+          printf '%s\n' '${{ steps.meta.outputs.tags }}' | while read -r tag; do
+            [ -n "$tag" ] || continue
+            docker push "$tag"
+          done
 
   # ──────────────────────────────────────────────
   # 6. Security audit (every event) + licence/bans policy
