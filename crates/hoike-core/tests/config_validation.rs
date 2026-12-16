@@ -737,3 +737,131 @@ fn feed_and_backend_defaults_accepted() {
         other => panic!("expected dogtag-sync source, got {other:?}"),
     }
 }
+
+fn crypto_agility_config(crypto: &str, ca_extra: &str, signing: &str) -> Config {
+    parse_config(&format!(
+        r#"
+[server]
+mode = "signer"
+
+[storage]
+bundle_dir = "/tmp/bundles"
+{crypto}
+[[ca]]
+label = "test-ca"
+seal_key = "/etc/hoike/seal-key.p8"
+seal_cert = "/etc/hoike/seal-signer.pem"
+{ca_extra}
+
+[ca.source]
+type = "crl"
+path = "/tmp/test.crl"
+issuer_cert = "/tmp/issuer.pem"
+
+[ca.signing_key]
+{signing}
+"#
+    ))
+}
+
+const FILE_KEY: &str = "type = \"file\"\npath = \"/etc/hoike/ocsp.p8\"";
+
+/// Every registered `sig_alg` validates with a file key; unknown names do not.
+#[test]
+fn sig_alg_accepts_every_registered_algorithm() {
+    for alg in hoike_core::config::SIGNATURE_ALGORITHMS {
+        crypto_agility_config("", &format!("sig_alg = \"{alg}\""), FILE_KEY)
+            .validate_for_mode()
+            .unwrap_or_else(|e| panic!("{alg}: {e}"));
+    }
+    for alg in ["rsa", "ecdsa-p224", "ed25519", "rsa-pss-sha1", "ECDSA-P384"] {
+        let err = crypto_agility_config("", &format!("sig_alg = \"{alg}\""), FILE_KEY)
+            .validate_for_mode()
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("invalid sig_alg"), "{alg}: {err}");
+    }
+}
+
+/// RSA and the larger curves exist only in the software provider: a demo or
+/// PKCS#11 key is refused at validation rather than silently substituted,
+/// and live nonce signing is refused too.
+#[test]
+fn new_algorithms_require_a_file_key_and_presigned_responses() {
+    let pkcs11 =
+        "type = \"pkcs11\"\nmodule = \"/usr/lib/softhsm/libsofthsm2.so\"\nkey_label = \"k\"";
+    for alg in [
+        "ecdsa-p384",
+        "ecdsa-p521",
+        "rsa-pss-sha384",
+        "rsa-pkcs1-sha256",
+    ] {
+        for signing in ["type = \"demo\"", pkcs11] {
+            let err = crypto_agility_config("", &format!("sig_alg = \"{alg}\""), signing)
+                .validate_for_mode()
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("requires a file-based signing key"),
+                "{alg}: {err}"
+            );
+        }
+        let err = crypto_agility_config(
+            "",
+            &format!("sig_alg = \"{alg}\"\nnonce_policy = \"live\""),
+            FILE_KEY,
+        )
+        .validate_for_mode()
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("nonce_policy=live is not yet supported"),
+            "{alg}: {err}"
+        );
+    }
+}
+
+/// `[crypto]` is optional and defaults to the compatibility profile; unknown
+/// profiles, curves and fields are rejected.
+#[test]
+fn crypto_policy_section_is_validated() {
+    let config = crypto_agility_config("", "", FILE_KEY);
+    assert_eq!(config.crypto.policy, "compatibility");
+    config.validate_for_mode().unwrap();
+
+    for profile in hoike_core::config::CRYPTO_POLICY_PROFILES {
+        crypto_agility_config(&format!("[crypto]\npolicy = \"{profile}\"\n"), "", FILE_KEY)
+            .validate_for_mode()
+            .unwrap_or_else(|e| panic!("{profile}: {e}"));
+    }
+    let custom = crypto_agility_config(
+        "[crypto]\npolicy = \"enterprise\"\nminimum_rsa_bits = 4096\nallowed_curves = [\"p384\", \"p521\"]\nallow_sha1_certid = false\n",
+        "",
+        FILE_KEY,
+    );
+    custom.validate_for_mode().unwrap();
+    assert_eq!(custom.crypto.minimum_rsa_bits, Some(4096));
+
+    let err = crypto_agility_config("[crypto]\npolicy = \"fips\"\n", "", FILE_KEY)
+        .validate_for_mode()
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("not a known profile"), "{err}");
+    let err = crypto_agility_config("[crypto]\nallowed_curves = [\"p224\"]\n", "", FILE_KEY)
+        .validate_for_mode()
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("unknown curve"), "{err}");
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(
+        &path,
+        "[server]\n[storage]\nbundle_dir = \"/tmp/b\"\n[crypto]\nallow_software_fallback = true\n",
+    )
+    .unwrap();
+    assert!(
+        Config::from_file(&path).is_err(),
+        "unknown [crypto] keys are rejected"
+    );
+}

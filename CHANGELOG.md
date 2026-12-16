@@ -14,10 +14,44 @@ for what is built versus what is qualified.
 Release-readiness and operability work (phases 1 and 2 of the delivery gap
 analysis). The OCSP data plane's decisions are unchanged: request parsing,
 routing, bundle admission and status selection answer exactly as before. Both
-test suites pass — 342 on default features and 391 with
+test suites pass — 373 on default features and 422 with
 `tls,metrics,pkcs11,dogtag-sync`, up from 333 and 382 by the regression tests
 added below — alongside a clean `cargo clippy --all-features -D warnings`,
 `cargo audit` and `cargo deny`.
+
+### Added
+
+- **RSA and larger-curve OCSP signing.** `sig_alg` (and `hoike sign
+  --sig-alg`) now accepts `ecdsa-p384`, `ecdsa-p521`,
+  `rsa-pkcs1-sha256|384|512` and `rsa-pss-sha256|384|512` for file-based
+  signing keys, alongside `ecdsa-p256` and ML-DSA. RSA keys from 2048 to 8192
+  bits are accepted. RSASSA-PSS identifiers carry full RFC 4055 parameters.
+  PKCS#11 and demo keys remain P-256/ML-DSA only and are refused, not
+  substituted, for the new algorithms; live nonce signing remains P-256 only.
+- **Cryptographic provider layer** (`hoike_sign::crypto`): a central
+  algorithm/OID registry, a `CryptoProvider` trait with opaque key handles
+  and capability reporting, and a software provider. File-key signing for
+  every algorithm, OCSP response verification and CRL authentication now go
+  through it. P-256 signing still uses the same deterministic implementation.
+- **`[crypto]` policy.** Profiles `compatibility` (default), `enterprise`,
+  `high-assurance`, `cnsa-1.0`, `pqc-only`, `cnsa-2.0`, with
+  `minimum_rsa_bits`, `allowed_curves` and `allow_sha1_certid` overrides,
+  enforced on every signing pass before a key is used.
+- **Wider verification.** `ahu verify` and CRL sources accept ECDSA
+  P-384/P-521 and RSASSA-PSS issuers and responders.
+- Interoperability tests against the OpenSSL command line
+  (`crates/hoike-sign/tests/crypto_agility.rs`), and a cryptographic
+  inventory and gap analysis (`docs/crypto-inventory-2026-12-16.md`).
+
+### Changed
+
+- A file-based signing key whose type does not match `sig_alg`, or a
+  configured `responder_cert` that does not certify the file-based signing
+  key, now fails the signing pass. Previously a mismatched responder
+  certificate was embedded and produced responses relying parties could not
+  verify.
+- OCSP response verification checks the responder certificate's key type and
+  curve against the signature algorithm instead of assuming P-256.
 
 ### Security
 

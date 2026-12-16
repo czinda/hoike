@@ -222,7 +222,7 @@ backup and restore, and what to do when an alert fires — is
 **`hoike sign` options:**
 - `--signing-key PATH`: PKCS#8 PEM or DER signing key file (mutually exclusive with `--demo-key`)
 - `--demo-key`: use an ephemeral key for testing (NOT FOR PRODUCTION)
-- `--sig-alg`: `ecdsa-p256` (default), `ml-dsa-44`, `ml-dsa-65`, `ml-dsa-87`
+- `--sig-alg`: `ecdsa-p256` (default), `ecdsa-p384`, `ecdsa-p521`, `rsa-pkcs1-sha256|384|512`, `rsa-pss-sha256|384|512`, `ml-dsa-44`, `ml-dsa-65`, `ml-dsa-87`. The key file's type must match; RSA and the larger curves require `--signing-key` (not `--demo-key`)
 - `--certid-compat`: `dual` (default, SHA-1 + SHA-256), `sha256`, `sha1`
 - `--epoch N`: epoch number for this generation
 - `--good-serials FILE`: hex serial numbers to mark as good (one per line)
@@ -473,10 +473,60 @@ guide for source-bound snapshot/cookie checkpoints and full-refresh requirements
 The live/seal backend matrix is deliberately narrow: configured bundle seals
 are P-256 software keys (`seal_key` PKCS#8 file; ML-DSA seals remain available
 through the library and `ahu apply --seal-key` path), batch OCSP signing
-covers ECDSA software, ECDSA PKCS#11, and ML-DSA software keys, and live nonce
-signing covers the configured ECDSA software key. ML-DSA live nonce signing
-and HSM-backed seal keys are separate extensions, not implied by the signing
+covers the algorithms in the table below, and live nonce signing covers the
+configured ECDSA P-256 key. Live nonce signing with any other algorithm and
+HSM-backed seal keys are separate extensions, not implied by the signing
 key's backend.
+
+### Signature algorithms and cryptographic policy
+
+`sig_alg` on a `[[ca]]` selects the OCSP response signature. The signing key's
+type must match it exactly — a mismatch fails before anything is written, and
+a configured `responder_cert` must certify the loaded key.
+
+| `sig_alg` | Key | File key | PKCS#11 | Demo |
+|---|---|---|---|---|
+| `ecdsa-p256` (default) | EC P-256 | yes | yes | yes |
+| `ecdsa-p384` | EC P-384 | yes | no | no |
+| `ecdsa-p521` | EC P-521 | yes | no | no |
+| `rsa-pkcs1-sha256`, `-sha384`, `-sha512` | RSA 2048–8192 | yes | no | no |
+| `rsa-pss-sha256`, `-sha384`, `-sha512` | RSA 2048–8192 | yes | no | no |
+| `ml-dsa-44`, `ml-dsa-65`, `ml-dsa-87` | ML-DSA | yes | yes | yes |
+
+A "no" is refused at configuration validation; Hoike never substitutes a
+different algorithm or a software key for a hardware one. RSASSA-PSS uses MGF1
+over the same digest with a salt as long as the digest. Verification — of OCSP
+responses (`ahu verify`) and of CRL sources — accepts ECDSA on all three
+curves with SHA-256/384/512, RSA PKCS#1 v1.5 and RSASSA-PSS, and ML-DSA.
+
+An optional `[crypto]` section restricts what the signer will use:
+
+```toml
+[crypto]
+policy = "enterprise"           # default: "compatibility"
+# Optional overrides on top of the profile:
+# minimum_rsa_bits = 4096
+# allowed_curves = ["p384", "p521"]
+# allow_sha1_certid = false     # then use certid_compat = "sha256"
+```
+
+| Profile | RSA minimum | Curves | ML-DSA | Signature digests |
+|---|---|---|---|---|
+| `compatibility` | 2048 | P-256, P-384, P-521 | 44, 65, 87 | SHA-256/384/512 |
+| `enterprise` | 3072 | P-256, P-384, P-521 | 44, 65, 87 | SHA-256/384/512 |
+| `high-assurance` | 4096 | P-384, P-521 | 44, 65, 87 | SHA-384/512 |
+| `cnsa-1.0` | 3072 | P-384 | — | SHA-384 |
+| `pqc-only` | disabled | — | 44, 65, 87 | — |
+| `cnsa-2.0` | disabled | — | 87 | — |
+
+The policy is checked on every signing pass, for every key backend, before a
+key is used. SHA-1 signatures are never generated under any profile; SHA-1
+CertIDs are a separate switch (`cnsa-1.0` and `cnsa-2.0` turn them off). A
+profile restricts algorithms — it does not make a deployment CNSA or FIPS 140-3
+compliant, and no provider in this build is a validated module. The policy
+does not yet govern CMS seals (P-256 or ML-DSA) or CRL verification.
+See [`docs/crypto-inventory-2026-12-16.md`](docs/crypto-inventory-2026-12-16.md)
+for the full inventory and what is not yet built.
 
 ### Directory sources and the issuance mirror
 
