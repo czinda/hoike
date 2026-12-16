@@ -68,7 +68,8 @@ mkdir -p "$WORK/bundles" "$WORK/state"
 # The image runs as nonroot (uid 65532), so a bind-mounted directory it has
 # to write must be writable by that uid. A real deployment chowns the volume
 # to 65532; this is scratch, so widen it instead.
-chmod 0777 "$WORK" "$WORK/bundles" "$WORK/state"
+chmod 0711 "$WORK"
+chmod 0777 "$WORK/bundles" "$WORK/state"
 cat > "$WORK/hoike.toml" <<EOF
 [server]
 mode = "edge"
@@ -158,6 +159,11 @@ docker run --rm \
     -v "$WORK/state:/var/lib/hoike/state" \
     "$IMAGE" init-state --config /etc/hoike/hoike.toml >/dev/null 2>&1 \
     || fail "init-state failed in the image"
+
+# init-state requires an empty directory. Create the snapshot directory
+# afterwards as the runner so it can unlink files written by uid 65532
+# during cleanup, even when Docker and the runner use different UIDs.
+mkdir -m 0777 "$WORK/state/generations"
 
 docker run -d --name "$NAME" \
     -p "127.0.0.1:$PORT:2560" -p "127.0.0.1:$MPORT:2561" \
