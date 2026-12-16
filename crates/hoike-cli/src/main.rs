@@ -94,15 +94,22 @@ enum Commands {
         /// Responder URL (e.g. http://localhost:2560)
         #[arg(long)]
         url: String,
-        /// Hex-encoded serial number
+        /// Subject certificate to ask about (PEM or DER). Supplies the serial
+        /// number, and cross-checks its issuer against --issuer.
         #[arg(long)]
-        serial: String,
-        /// Base64-encoded DER issuer name
+        cert: Option<PathBuf>,
+        /// Issuing CA certificate (PEM or DER). Supplies both issuer hashes.
+        #[arg(long, conflicts_with_all = ["issuer_name_b64", "issuer_key_b64"])]
+        issuer: Option<PathBuf>,
+        /// Hex-encoded serial number (not needed with --cert)
         #[arg(long)]
-        issuer_name_b64: String,
-        /// Base64-encoded issuer public key bytes
-        #[arg(long)]
-        issuer_key_b64: String,
+        serial: Option<String>,
+        /// Base64-encoded DER issuer name (pre-extracted; prefer --issuer)
+        #[arg(long, requires = "issuer_key_b64")]
+        issuer_name_b64: Option<String>,
+        /// Base64-encoded issuer public key bytes (pre-extracted; prefer --issuer)
+        #[arg(long, requires = "issuer_name_b64")]
+        issuer_key_b64: Option<String>,
         /// Preferred signature algorithms (comma-separated, e.g. "ml-dsa-87,ecdsa-p256")
         #[arg(long)]
         prefer: Option<String>,
@@ -182,12 +189,22 @@ fn main() {
         }
         Commands::Query {
             url,
+            cert,
+            issuer,
             serial,
             issuer_name_b64,
             issuer_key_b64,
             prefer,
         } => {
-            run_query(url, serial, issuer_name_b64, issuer_key_b64, prefer);
+            run_query(
+                url,
+                cert,
+                issuer,
+                serial,
+                issuer_name_b64,
+                issuer_key_b64,
+                prefer,
+            );
         }
         Commands::Import { bundle, ca, config } => {
             run_import(bundle, ca, config);
@@ -902,33 +919,163 @@ fn load_live_signer(
     hoike_server::LiveSignerState::from_config(ca)
 }
 
+/// The three values a CertID is built from, however the operator supplied them.
+#[derive(Debug)]
+struct CertIdInputs {
+    serial: Vec<u8>,
+    issuer_name_der: Vec<u8>,
+    issuer_key_bytes: Vec<u8>,
+}
+
+/// Resolve CertID inputs from certificate files, pre-extracted base64, or a mix.
+///
+/// Takes file *contents* rather than paths so the resolution rules are testable
+/// without a filesystem. The hashed values must match what the signer hashes
+/// (`orchestrate::decode_issuer_name` / `decode_issuer_key`): the issuing
+/// certificate's **subject** DER and the raw bits of its SPKI public key. A
+/// subject certificate contributes only its serial number — the issuer hashes
+/// cannot be derived from it — so `--cert` still needs an issuer, and when both
+/// are present the leaf's issuer field is checked against the issuer's subject.
+fn resolve_certid_inputs(
+    serial_hex: Option<&str>,
+    cert_bytes: Option<&[u8]>,
+    issuer_bytes: Option<&[u8]>,
+    issuer_name_b64: Option<&str>,
+    issuer_key_b64: Option<&str>,
+) -> std::result::Result<CertIdInputs, String> {
+    use base64::Engine;
+    use der::Encode;
+
+    let subject = cert_bytes
+        .map(|bytes| {
+            hoike_sign::rotation::parse_certificate(bytes)
+                .map_err(|e| format!("parsing --cert: {e}"))
+        })
+        .transpose()?;
+    let issuer = issuer_bytes
+        .map(|bytes| {
+            hoike_sign::rotation::parse_certificate(bytes)
+                .map_err(|e| format!("parsing --issuer: {e}"))
+        })
+        .transpose()?;
+
+    let serial = match (serial_hex, &subject) {
+        (Some(hex_str), _) => {
+            let from_flag = hex::decode(hex_str.trim_start_matches("0x"))
+                .map_err(|e| format!("invalid --serial hex: {e}"))?;
+            // Both given and disagreeing is an operator error worth stopping
+            // on: one of the two is about a different certificate.
+            if let Some(cert) = &subject {
+                let from_cert = cert.tbs_certificate.serial_number.as_bytes();
+                if from_cert != from_flag.as_slice() {
+                    return Err(format!(
+                        "--serial {} does not match the serial number in --cert ({})",
+                        hex::encode_upper(&from_flag),
+                        hex::encode_upper(from_cert)
+                    ));
+                }
+            }
+            from_flag
+        }
+        (None, Some(cert)) => cert.tbs_certificate.serial_number.as_bytes().to_vec(),
+        (None, None) => {
+            return Err("no serial number: pass --cert FILE or --serial HEX".into());
+        }
+    };
+
+    let (issuer_name_der, issuer_key_bytes) = match (&issuer, issuer_name_b64, issuer_key_b64) {
+        (Some(ca), _, _) => {
+            let name = ca
+                .tbs_certificate
+                .subject
+                .to_der()
+                .map_err(|e| format!("encoding --issuer subject: {e}"))?;
+            let key = ca
+                .tbs_certificate
+                .subject_public_key_info
+                .subject_public_key
+                .as_bytes()
+                .ok_or("the --issuer public key has unused bits")?
+                .to_vec();
+            if let Some(cert) = &subject {
+                let leaf_issuer = cert
+                    .tbs_certificate
+                    .issuer
+                    .to_der()
+                    .map_err(|e| format!("encoding --cert issuer: {e}"))?;
+                if leaf_issuer != name {
+                    return Err(format!(
+                        "--issuer did not issue --cert: the certificate names issuer '{}' \
+                         but --issuer has subject '{}'. The responder would answer \
+                         'unauthorized' for this pair.",
+                        cert.tbs_certificate.issuer, ca.tbs_certificate.subject
+                    ));
+                }
+            }
+            (name, key)
+        }
+        (None, Some(name_b64), Some(key_b64)) => (
+            base64::engine::general_purpose::STANDARD
+                .decode(name_b64)
+                .map_err(|e| format!("invalid --issuer-name-b64: {e}"))?,
+            base64::engine::general_purpose::STANDARD
+                .decode(key_b64)
+                .map_err(|e| format!("invalid --issuer-key-b64: {e}"))?,
+        ),
+        _ => {
+            return Err(
+                "no issuer: pass --issuer FILE, or both --issuer-name-b64 and --issuer-key-b64"
+                    .into(),
+            );
+        }
+    };
+
+    Ok(CertIdInputs {
+        serial,
+        issuer_name_der,
+        issuer_key_bytes,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_query(
     url: String,
-    serial_hex: String,
-    issuer_name_b64: String,
-    issuer_key_b64: String,
+    cert: Option<PathBuf>,
+    issuer: Option<PathBuf>,
+    serial_hex: Option<String>,
+    issuer_name_b64: Option<String>,
+    issuer_key_b64: Option<String>,
     prefer: Option<String>,
 ) {
-    use base64::Engine;
     use der::{Decode, Encode, asn1::OctetString};
     use sha2::{Digest, Sha256};
 
-    let issuer_name_der = base64::engine::general_purpose::STANDARD
-        .decode(&issuer_name_b64)
-        .unwrap_or_else(|e| {
-            eprintln!("Invalid issuer_name_b64: {e}");
+    let read = |path: &PathBuf, flag: &str| {
+        std::fs::read(path).unwrap_or_else(|e| {
+            eprintln!("Cannot read {flag} {}: {e}", path.display());
             std::process::exit(1);
-        });
-    let issuer_key_bytes = base64::engine::general_purpose::STANDARD
-        .decode(&issuer_key_b64)
-        .unwrap_or_else(|e| {
-            eprintln!("Invalid issuer_key_b64: {e}");
-            std::process::exit(1);
-        });
-    let serial_bytes = hex::decode(&serial_hex).unwrap_or_else(|e| {
-        eprintln!("Invalid serial hex: {e}");
+        })
+    };
+    let cert_bytes = cert.as_ref().map(|p| read(p, "--cert"));
+    let issuer_bytes = issuer.as_ref().map(|p| read(p, "--issuer"));
+
+    let inputs = resolve_certid_inputs(
+        serial_hex.as_deref(),
+        cert_bytes.as_deref(),
+        issuer_bytes.as_deref(),
+        issuer_name_b64.as_deref(),
+        issuer_key_b64.as_deref(),
+    )
+    .unwrap_or_else(|e| {
+        eprintln!("{e}");
         std::process::exit(1);
     });
+    let CertIdInputs {
+        serial: serial_bytes,
+        issuer_name_der,
+        issuer_key_bytes,
+    } = inputs;
+    let serial_hex = hex::encode_upper(&serial_bytes);
 
     let sha256_oid = const_oid::ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.2.1");
     let name_hash = Sha256::digest(&issuer_name_der);
@@ -988,6 +1135,11 @@ fn run_query(
 
     println!("Sending OCSP request to {url}");
     println!("  Serial:    {serial_hex}");
+    // The two hashes are what routing keys on, so printing them lets an
+    // operator compare a failing query against `ahu inspect`'s CA scopes
+    // directly instead of guessing which side is wrong.
+    println!("  Issuer name hash (SHA-256): {}", hex::encode(name_hash));
+    println!("  Issuer key hash  (SHA-256): {}", hex::encode(key_hash));
     println!("  Request:   {} bytes", request_der.len());
     if let Some(p) = &prefer {
         println!("  Prefer:    {p}");
@@ -2022,5 +2174,84 @@ rotation_command = "cp '{0}/valid.der' '{0}/active.der'"
         )
         .unwrap();
         assert!(prepare_signer_material(&config.ca[0]).await.is_err());
+    }
+}
+
+#[cfg(test)]
+mod query_input_tests {
+    use super::*;
+
+    /// The demo fixtures are a real CA and real leaves, so they exercise the
+    /// same DER paths an operator's certificates take.
+    fn fixture(name: &str) -> Vec<u8> {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../demo/fixtures")
+            .join(name);
+        std::fs::read(&path).unwrap_or_else(|e| panic!("reading {}: {e}", path.display()))
+    }
+
+    #[test]
+    fn certificate_files_supply_serial_and_both_issuer_hashes() {
+        let leaf = fixture("cert-0A.pem");
+        let ca = fixture("ca-cert.pem");
+
+        let from_files =
+            resolve_certid_inputs(None, Some(&leaf), Some(&ca), None, None).expect("cert + issuer");
+        assert_eq!(
+            hex::encode_upper(&from_files.serial),
+            "0A",
+            "the serial comes from the certificate"
+        );
+
+        // The same CertID must come out of the pre-extracted form, or the new
+        // inputs would silently address a different scope than the old ones.
+        use base64::Engine as _;
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let from_b64 = resolve_certid_inputs(
+            Some("0A"),
+            None,
+            None,
+            Some(&b64.encode(&from_files.issuer_name_der)),
+            Some(&b64.encode(&from_files.issuer_key_bytes)),
+        )
+        .expect("pre-extracted form still works");
+        assert_eq!(from_b64.serial, from_files.serial);
+        assert_eq!(from_b64.issuer_name_der, from_files.issuer_name_der);
+        assert_eq!(from_b64.issuer_key_bytes, from_files.issuer_key_bytes);
+    }
+
+    #[test]
+    fn an_issuer_that_did_not_issue_the_certificate_is_refused() {
+        // A self-signed certificate used as the issuer of a demo leaf: the
+        // names do not match, so the query would come back `unauthorized` with
+        // no explanation. Say so before sending it.
+        let leaf = fixture("cert-01.pem");
+        // `generate_seal_cert` returns DER already; `--issuer` accepts DER.
+        let unrelated = hoike_sign::generate_seal_cert(&hoike_sign::demo_ecdsa_p256_key()).unwrap();
+        let err = resolve_certid_inputs(None, Some(&leaf), Some(&unrelated), None, None)
+            .expect_err("mismatched issuer must not be sent");
+        assert!(err.contains("did not issue"), "{err}");
+    }
+
+    #[test]
+    fn a_serial_that_contradicts_the_certificate_is_refused() {
+        let leaf = fixture("cert-0A.pem");
+        let ca = fixture("ca-cert.pem");
+        let err = resolve_certid_inputs(Some("01"), Some(&leaf), Some(&ca), None, None)
+            .expect_err("contradictory serial");
+        assert!(err.contains("does not match"), "{err}");
+    }
+
+    #[test]
+    fn missing_inputs_name_what_is_missing() {
+        let ca = fixture("ca-cert.pem");
+        let leaf = fixture("cert-01.pem");
+        let no_serial = resolve_certid_inputs(None, None, Some(&ca), None, None).unwrap_err();
+        assert!(
+            no_serial.contains("--cert FILE or --serial HEX"),
+            "{no_serial}"
+        );
+        let no_issuer = resolve_certid_inputs(None, Some(&leaf), None, None, None).unwrap_err();
+        assert!(no_issuer.contains("--issuer FILE"), "{no_issuer}");
     }
 }

@@ -14,7 +14,7 @@ for what is built versus what is qualified.
 Release-readiness and operability work (phases 1 and 2 of the delivery gap
 analysis). The OCSP data plane's decisions are unchanged: request parsing,
 routing, bundle admission and status selection answer exactly as before. Both
-test suites pass — 338 on default features and 387 with
+test suites pass — 342 on default features and 391 with
 `tls,metrics,pkcs11,dogtag-sync`, up from 333 and 382 by the regression tests
 added below — alongside a clean `cargo clippy --all-features -D warnings`,
 `cargo audit` and `cargo deny`.
@@ -75,6 +75,19 @@ added below — alongside a clean `cargo clippy --all-features -D warnings`,
   the delta-chain head digest (UUIDv8, the application-defined version), so the
   pure function stays pure — replaying a chain reproduces the same identity —
   while two distinct artifacts never share one id.
+- **`hoike query` takes certificate files.** `--cert FILE` supplies the serial
+  number and `--issuer FILE` both issuer hashes (PEM or DER), derived with the
+  rules the signer uses: the issuing certificate's subject DER and the raw bits
+  of its SPKI key. Given both, the query is refused when the issuer did not
+  issue the certificate — previously the responder answered `unauthorized` with
+  nothing to say why. The derived SHA-256 issuer name and key hashes are printed,
+  so a failing query can be compared against `ahu inspect`'s CA scopes.
+  `--issuer-name-b64` / `--issuer-key-b64` still work for cases with no issuer
+  certificate at hand, and produce a byte-identical CertID (pinned by a test).
+  `demo/scripts/extract-certid-params.py` is removed: the native demo and the
+  Compose client (which reproduced the preimages with an `openssl asn1parse`
+  offset walk) now both pass certificate files, so the derivation has one
+  implementation instead of three that could drift.
 - **Routing-collision metric.** `hoike_routing_collisions_total{ca}` and
   `hoike_routing_collision_scopes{ca}` record the case design §3.2 names: two
   configured scopes answering for one serial under the same issuer hashes. The

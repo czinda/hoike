@@ -166,11 +166,12 @@ hoike serve --config hoike.toml
 # Validate configuration before deploying
 hoike check --config hoike.toml
 
-# Query a running responder
-hoike query --url http://localhost:2560 --serial 0A1B2C --issuer-name-b64 ... --issuer-key-b64 ...
+# Query a running responder (the certificate supplies the serial, the issuer
+# certificate both issuer hashes)
+hoike query --url http://localhost:2560 --cert leaf.pem --issuer ca.pem
 
 # Query with post-quantum algorithm preference
-hoike query --url http://localhost:2560 --serial 0A1B2C --issuer-name-b64 ... --issuer-key-b64 ... --prefer ml-dsa-87
+hoike query --url http://localhost:2560 --cert leaf.pem --issuer ca.pem --prefer ml-dsa-87
 ```
 
 ## CLI reference
@@ -184,7 +185,7 @@ hoike query --url http://localhost:2560 --serial 0A1B2C --issuer-name-b64 ... --
 | `hoike check --config PATH` | Read-only config and bundle trust checks; report cert expiry |
 | `hoike sign --ca LABEL --crl FILE [OPTIONS]` | Produce a signed ahu bundle from a CRL |
 | `hoike import --bundle PATH --ca LABEL --config PATH` | Offline authenticated installation into the selected CA destination (fails while a server holds the writer lock) |
-| `hoike query --url URL --serial HEX [OPTIONS]` | Query a running OCSP responder |
+| `hoike query --url URL [--cert FILE] --issuer FILE` | Query a running OCSP responder |
 
 **`hoike sign` options:**
 - `--signing-key PATH`: PKCS#8 PEM or DER signing key file (mutually exclusive with `--demo-key`)
@@ -200,6 +201,22 @@ hoike query --url http://localhost:2560 --serial 0A1B2C --issuer-name-b64 ... --
 - `--seal-cert PATH`: PEM or DER seal certificate matching the seal key
 - `--dual-alg ALG`: produce a dual-algorithm bundle (e.g. `ml-dsa-87`) alongside the classical `--sig-alg`
 - `--pq-signing-key PATH`: PKCS#8 PEM or DER PQ signing key file (for `--dual-alg`)
+
+**`hoike query` options:**
+- `--cert PATH`: subject certificate (PEM or DER) — supplies the serial number
+- `--issuer PATH`: issuing CA certificate (PEM or DER) — supplies both issuer
+  hashes, derived exactly as the signer derives them (subject DER, raw SPKI bits)
+- `--serial HEX`: serial number, if no `--cert` is given (or as a cross-check
+  against one: a disagreement is an error)
+- `--issuer-name-b64` / `--issuer-key-b64`: pre-extracted CertID parameters, for
+  cases where no issuer certificate is at hand; mutually exclusive with
+  `--issuer`
+- `--prefer`: comma-separated signature-algorithm preference (RFC 6960 §4.4.7.1)
+
+Given both `--cert` and `--issuer`, the query is refused if the issuer did not
+issue the certificate — the responder would answer `unauthorized` for that pair
+with nothing to say why. The derived issuer name and key hashes are printed, so
+a failing query can be compared against `ahu inspect`'s CA scopes directly.
 
 File-key signing requires a complete persistent seal pair: provide both
 `--seal-key` and `--seal-cert` or neither. A half-configured pair is always an
@@ -662,9 +679,6 @@ changes, regression evidence, migration requirements, and remaining release gate
 - **Revocation source adapters** — CRL file and 389 DS (syncrepl/changelog/
   timestamp/fullpoll) only. The Dogtag/RHCS REST, akamu and generic SQL
   adapters named in the design are not implemented.
-- **`hoike query` needs pre-extracted CertID parameters** — it takes
-  `--issuer-name-b64` and `--issuer-key-b64`, not certificate files. See
-  `demo/scripts/extract-certid-params.py` for the extraction.
 - **Serving profile** — only full, uncompressed bundles are admitted. Deltas,
   tombstones, Zstd compression, and nonempty delta-chain metadata are ahu
   *format* features the serving path rejects at admission; runtime delta

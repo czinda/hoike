@@ -104,17 +104,10 @@ generate_fixtures() {
     pass "CA cert: $(openssl x509 -in "$FIXTURES_DIR/ca-cert.pem" -noout -subject)"
     pass "CRL: $(openssl crl -in "$FIXTURES_DIR/crl.pem" -noout -lastupdate | cut -d= -f2)"
 
-    # Extract issuer name and key for query commands using the same extraction
-    # logic that hoike sign uses internally (subject DER + public key raw bytes)
-    section "Extracting CertID parameters"
-    eval "$("$SCRIPT_DIR/scripts/extract-certid-params.py" "$FIXTURES_DIR/issuer.der")"
-
-    # Store for later use
-    echo "$ISSUER_NAME_B64" > "$DEMO_DIR/.issuer-name-b64"
-    echo "$ISSUER_KEY_B64" > "$DEMO_DIR/.issuer-key-b64"
-
-    pass "Issuer name (base64) cached"
-    pass "Issuer key (base64) cached"
+    # No CertID extraction step: `hoike query --issuer FILE` derives both
+    # issuer hashes from the CA certificate itself, with the same rules the
+    # signer uses (subject DER + raw SPKI bits).
+    pass "Issuer certificate: $FIXTURES_DIR/issuer.der"
 }
 
 # ── Sign bundles ──
@@ -352,17 +345,13 @@ stop_edge() {
 run_queries() {
     banner "STAGE 4: Client Queries"
 
-    ISSUER_NAME_B64=$(cat "$DEMO_DIR/.issuer-name-b64")
-    ISSUER_KEY_B64=$(cat "$DEMO_DIR/.issuer-key-b64")
-
     section "Query 1: GOOD certificate (serial 01)"
     echo -e "${CYAN}Expected: Successful / GOOD${NC}"
     echo ""
     "$HOIKE_BIN" query \
         --url http://127.0.0.1:2560 \
-        --serial 01 \
-        --issuer-name-b64 "$ISSUER_NAME_B64" \
-        --issuer-key-b64 "$ISSUER_KEY_B64" 2>&1 | tee /tmp/hoike-query-good.log || true
+        --cert "$FIXTURES_DIR/cert-01.pem" \
+        --issuer "$FIXTURES_DIR/issuer.der" 2>&1 | tee /tmp/hoike-query-good.log || true
     echo ""
 
     if grep -q "OCSP status: Successful" /tmp/hoike-query-good.log && \
@@ -377,9 +366,8 @@ run_queries() {
     echo ""
     "$HOIKE_BIN" query \
         --url http://127.0.0.1:2560 \
-        --serial 0A \
-        --issuer-name-b64 "$ISSUER_NAME_B64" \
-        --issuer-key-b64 "$ISSUER_KEY_B64" 2>&1 | tee /tmp/hoike-query-revoked.log || true
+        --cert "$FIXTURES_DIR/cert-0A.pem" \
+        --issuer "$FIXTURES_DIR/issuer.der" 2>&1 | tee /tmp/hoike-query-revoked.log || true
     echo ""
 
     if grep -q "OCSP status: Successful" /tmp/hoike-query-revoked.log && \
@@ -395,8 +383,7 @@ run_queries() {
     "$HOIKE_BIN" query \
         --url http://127.0.0.1:2560 \
         --serial FF \
-        --issuer-name-b64 "$ISSUER_NAME_B64" \
-        --issuer-key-b64 "$ISSUER_KEY_B64" 2>&1 | tee /tmp/hoike-query-unknown.log || true
+        --issuer "$FIXTURES_DIR/issuer.der" 2>&1 | tee /tmp/hoike-query-unknown.log || true
     echo ""
 
     if grep -q "OCSP status: Unauthorized" /tmp/hoike-query-unknown.log; then
@@ -452,13 +439,10 @@ demo_antirollback() {
     # The rejected import changed nothing: the identical committed generation
     # reloads idempotently over the preserved marks (restart continuity).
     start_edge_process
-    ISSUER_NAME_B64=$(cat "$DEMO_DIR/.issuer-name-b64")
-    ISSUER_KEY_B64=$(cat "$DEMO_DIR/.issuer-key-b64")
     "$HOIKE_BIN" query \
         --url http://127.0.0.1:2560 \
-        --serial 01 \
-        --issuer-name-b64 "$ISSUER_NAME_B64" \
-        --issuer-key-b64 "$ISSUER_KEY_B64" 2>&1 | tee /tmp/hoike-query-restart.log || true
+        --cert "$FIXTURES_DIR/cert-01.pem" \
+        --issuer "$FIXTURES_DIR/issuer.der" 2>&1 | tee /tmp/hoike-query-restart.log || true
     if grep -q "OCSP status: Successful" /tmp/hoike-query-restart.log && \
        grep -q "Status:.*GOOD" /tmp/hoike-query-restart.log; then
         pass "Restart served the same committed generation (GOOD after restart)"
@@ -494,14 +478,10 @@ demo_pq_edge() {
     done
 
     section "Querying with ML-DSA preference"
-    ISSUER_NAME_B64=$(cat "$DEMO_DIR/.issuer-name-b64")
-    ISSUER_KEY_B64=$(cat "$DEMO_DIR/.issuer-key-b64")
-
     "$HOIKE_BIN" query \
         --url http://127.0.0.1:2561 \
-        --serial 01 \
-        --issuer-name-b64 "$ISSUER_NAME_B64" \
-        --issuer-key-b64 "$ISSUER_KEY_B64" \
+        --cert "$FIXTURES_DIR/cert-01.pem" \
+        --issuer "$FIXTURES_DIR/issuer.der" \
         --prefer ml-dsa-65,ecdsa-p256 || true
 
     pass "ML-DSA response received (~3.3 KB signature)"
