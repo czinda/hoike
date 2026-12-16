@@ -1,0 +1,47 @@
+# Signer tier for the compose reference. Holds the OCSP signing key and the
+# seal key; reads a CRL from a file; writes generations into the shared
+# bundles volume. It does not answer OCSP requests for anyone — `listen` is
+# bound only so the process has a socket to report on.
+#
+# Production differs in three ways, all deliberate here for a self-contained
+# example: the signing key would be PKCS#11-held, the CRL would be refreshed
+# by something outside hoike (hoike reads a local file, it does not fetch a
+# URL), and the seal certificate would come from a managed issuance process.
+
+[server]
+mode = "signer"
+listen = "127.0.0.1:2560"
+
+[storage]
+bundle_dir = "/var/lib/hoike/bundles"
+state_db = "/var/lib/hoike/state"
+# The signer authenticates what it loads against its own seal certificate:
+# the producer and the admitter are the same party on this node.
+seal_signer_pins = ["/etc/hoike/material/seal-cert.pem"]
+
+[[ca]]
+label = "demo-ca"
+nonce_policy = "ignore"
+completeness = "partial"
+# Every 5 minutes, so the example shows an epoch advancing while you watch.
+# A real deployment matches this to the CRL's own refresh period: producing
+# faster than the source changes only burns epochs.
+batch_interval = 300
+validity_secs = 86400
+seal_key = "/etc/hoike/material/seal-key.p8"
+seal_cert = "/etc/hoike/material/seal-cert.pem"
+
+[ca.signing_key]
+# A file key, for an example that runs anywhere. Production uses
+# `type = "pkcs11"` with the PIN in `pin_env`, so the key never leaves the
+# token; see README.md and docs/operations.md.
+type = "file"
+path = "/etc/hoike/material/ocsp-key.p8"
+
+[ca.source]
+type = "crl"
+path = "/etc/hoike/material/crl.pem"
+# A CRL source must be able to verify the CRL's signature, so the issuer
+# certificate is provisioned independently of the CRL itself — otherwise a
+# forged CRL would carry its own authority.
+issuer_cert = "/etc/hoike/material/ca-cert.pem"

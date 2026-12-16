@@ -197,6 +197,30 @@ enclave-deployment:
     - if: $CI_COMMIT_BRANCH
     - if: $CI_COMMIT_TAG
 
+# Alerting policy is a shipped artifact, so it is gated like code: the rules
+# must parse, and each alert must fire on the series it claims to watch. The
+# GitHub pipeline additionally runs systemd-analyze over deploy/systemd/, which
+# this image has no systemd to do.
+deploy-assets:
+  stage: test
+  image: rust:1.97-slim
+  variables:
+    PROMETHEUS_VERSION: "3.6.0"
+    PROMETHEUS_SHA256: "2002ef4a55a64161affccd2786c7081d4e3b3a8d08786a98b3bb110971414916"
+  script:
+    - apt-get update -qq
+    - apt-get install -y --no-install-recommends curl ca-certificates python3
+    - curl -sSLo prometheus.tar.gz "https://github.com/prometheus/prometheus/releases/download/v${PROMETHEUS_VERSION}/prometheus-${PROMETHEUS_VERSION}.linux-amd64.tar.gz"
+    # An alerting policy validated by an unverified download is not validated.
+    - echo "${PROMETHEUS_SHA256}  prometheus.tar.gz" | sha256sum -c -
+    - tar xzf prometheus.tar.gz --strip-components=1 "prometheus-${PROMETHEUS_VERSION}.linux-amd64/promtool"
+    - ./promtool check rules deploy/prometheus/hoike.rules.yml
+    - ./promtool test rules deploy/prometheus/tests/hoike.rules.test.yml
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH
+    - if: $CI_COMMIT_TAG
+
 # ── Stage 3: build ───────────────────────────────────────────────────
 
 build-linux-x86_64:

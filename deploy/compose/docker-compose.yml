@@ -1,0 +1,96 @@
+# A two-tier hoike deployment: one signer that holds the keys, two keyless
+# edges that do not. It is a reference for the shape, not a production
+# deployment — the signer here uses a file-based demo key and a locally
+# generated seal pair, where production would use PKCS#11 and a seal key
+# whose certificate is pinned by the edges.
+#
+#   podman-compose -f deploy/compose/docker-compose.yml up --build
+#   docker compose -f deploy/compose/docker-compose.yml up --build
+#
+# The image is built from the repository Containerfile with the shipped
+# feature set (tls, metrics, pkcs11, dogtag-sync, embed-webui).
+#
+# What this demonstrates:
+#   - the signer writes generations into a volume the edges mount read-only
+#   - the edges admit them only against a pinned seal certificate
+#   - no signing key material is mounted into an edge
+#   - each node keeps its own state directory: one writer per directory
+#
+# What it does not demonstrate: a real revocation source (the signer reads a
+# CRL from a file), HSM-held keys, or TLS on the management plane.
+
+services:
+  signer:
+    build:
+      context: ../..
+      dockerfile: Containerfile
+    command: ["serve", "--config", "/etc/hoike/signer.toml"]
+    volumes:
+      - ./signer.toml:/etc/hoike/signer.toml:ro
+      - ./material:/etc/hoike/material:ro
+      - bundles:/var/lib/hoike/bundles
+      - signer-state:/var/lib/hoike/state
+    networks: [hoike]
+    restart: on-failure
+    healthcheck:
+      # `hoike check` is read-only: it reports configuration and bundle trust
+      # without touching the writer lock or advancing any mark. It fails until
+      # a generation exists, which is what gates the edges below — the signer
+      # produces its first bundle within a second of startup, so the gap is
+      # short, but on a cold volume it is real: an edge started before any
+      # bundle exists has nothing to load and exits.
+      test: ["CMD", "/usr/local/bin/hoike", "check", "--config", "/etc/hoike/signer.toml"]
+      interval: 10s
+      timeout: 10s
+      retries: 6
+      start_period: 30s
+
+  edge-a:
+    build:
+      context: ../..
+      dockerfile: Containerfile
+    command: ["serve", "--config", "/etc/hoike/edge.toml"]
+    depends_on:
+      signer:
+        condition: service_healthy
+    volumes:
+      - ./edge.toml:/etc/hoike/edge.toml:ro
+      # Read-only: the serving tier never writes a bundle.
+      - bundles:/var/lib/hoike/bundles:ro
+      # The seal certificate the edge pins. A certificate, not a key.
+      - ./material/seal-cert.pem:/etc/hoike/seal-cert.pem:ro
+      - edge-a-state:/var/lib/hoike/state
+    ports:
+      - "2560:2560"
+    networks: [hoike]
+    restart: on-failure
+
+  edge-b:
+    build:
+      context: ../..
+      dockerfile: Containerfile
+    command: ["serve", "--config", "/etc/hoike/edge.toml"]
+    depends_on:
+      signer:
+        condition: service_healthy
+    volumes:
+      - ./edge.toml:/etc/hoike/edge.toml:ro
+      - bundles:/var/lib/hoike/bundles:ro
+      - ./material/seal-cert.pem:/etc/hoike/seal-cert.pem:ro
+      # A second edge needs its own state directory: the writer lock is per
+      # directory, and two responders sharing one would fight over it.
+      - edge-b-state:/var/lib/hoike/state
+    ports:
+      - "2570:2560"
+    networks: [hoike]
+    restart: on-failure
+
+networks:
+  hoike:
+    driver: bridge
+
+volumes:
+  bundles:
+  signer-state:
+  edge-a-state:
+  edge-b-state:

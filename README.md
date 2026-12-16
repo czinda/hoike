@@ -185,6 +185,19 @@ hoike query --url http://localhost:2560 --cert leaf.pem --issuer ca.pem
 hoike query --url http://localhost:2560 --cert leaf.pem --issuer ca.pem --prefer ml-dsa-87
 ```
 
+## Deployment
+
+Reference packaging lives in [`deploy/`](deploy/): hardened systemd units for
+the edge, signer and combined profiles (exposure 1.1 / 1.5 under
+`systemd-analyze security`, gated in CI), an RPM spec, a two-tier compose
+example, Prometheus alerting rules with promtool unit tests, and a Grafana
+dashboard. [`deploy/README.md`](deploy/README.md) explains what each file is
+and what has not been qualified.
+
+Operational procedure — first start, publishing a generation, key rotation,
+backup and restore, and what to do when an alert fires — is
+[`docs/operations.md`](docs/operations.md).
+
 ## CLI reference
 
 ### hoike

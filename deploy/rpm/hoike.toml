@@ -1,0 +1,86 @@
+# hoike reference configuration — installed at /etc/hoike/hoike.toml.
+#
+# This template does NOT start: it declares no CA scope, so `hoike check`
+# refuses it. That is deliberate. A default configuration that happens to
+# serve something is worse than one that will not start, because an OCSP
+# responder answering for the wrong scope tells clients nothing while looking
+# healthy.
+#
+# Before first start:
+#   1. Fill in a [[ca]] block (label, and either bundle_file or a bundle at
+#      <bundle_dir>/<label>.ahu).
+#   2. Pin the seal signer: `seal_signer_pins` or `seal_trust_anchors`. With
+#      neither, no authenticated admission is possible.
+#   3. hoike init-state --config /etc/hoike/hoike.toml
+#   4. hoike check --config /etc/hoike/hoike.toml
+#   5. systemctl enable --now hoike-edge
+#
+# Full reference: README.md "Configuration", and docs/operations.md.
+
+[server]
+# edge      — keyless: serves pre-signed bundles only (the default posture)
+# signer    — produces generations; does not have to answer requests
+# combined  — both in one process; convenient, and a compromise of the
+#             responder is a compromise of the signing key
+mode = "edge"
+
+# The OCSP data plane. Plaintext by design: responses carry their own
+# signature and the bundle its CMS seal, so the transport adds no authority.
+listen = "127.0.0.1:2560"
+max_request = 8192
+
+# The management plane. Both are off by default; both need a binary built
+# with the matching feature, and `hoike check` refuses a listener the build
+# cannot serve rather than binding a port that answers 503.
+#
+# admin_listen = "127.0.0.1:2562"
+# [server.admin_tls]
+# cert = "/etc/hoike/admin-cert.pem"
+# key  = "/etc/hoike/admin-key.pem"
+#
+# metrics_listen = "127.0.0.1:2561"
+
+[storage]
+# Bundles the responder serves. The signer writes here; the edge only reads.
+bundle_dir = "/var/lib/hoike/bundles"
+
+# state.json, the exclusive writer lock, committed bundle snapshots and
+# rollback marks. One writer per directory, ever. Snapshots and marks must be
+# backed up and restored together: state without snapshots fails closed, and
+# snapshots without state replay a rolled-back generation.
+state_db = "/var/lib/hoike"
+
+# Authenticated admission. Exactly one of these is the production answer:
+#   seal_signer_pins   — exact signer certificates (strictest)
+#   seal_trust_anchors — a bounded direct-issued CA profile
+# With neither, bundles can only be admitted unauthenticated, which is a
+# laboratory posture and is reported as such on every load.
+#
+# seal_signer_pins = ["/etc/hoike/seal-signer.pem"]
+#
+# Restrict which producer may seal for which CA:
+# [[storage.seal_authorizations]]
+# signer_sha256 = "…"
+# ca_labels = ["prod-ca"]
+
+# ── CA scopes ───────────────────────────────────────────────────────
+# At least one is required. Example (commented out so this template cannot
+# accidentally serve):
+#
+# [[ca]]
+# label = "prod-ca"
+# # Omitted bundle_file means <bundle_dir>/<label>.ahu.
+# # bundle_file = "/var/lib/hoike/bundles/prod-ca.ahu"
+#
+# # ignore  — serve the pre-signed response, discarding the client's nonce
+# #           (RFC 9919 §3.2.1 blesses this)
+# # live    — sign a fresh response with the nonce (signer/combined only)
+# # forward — pass nonce-bearing requests to a signer over HTTPS
+# nonce_policy = "ignore"
+#
+# # partial                  — the bundle may not hold every serial; an
+# #                            unheld serial answers `unauthorized`
+# # authoritative-complete   — the source proved it sees the whole
+# #                            population; an unheld serial can answer a
+# #                            signed `unknown`
+# completeness = "partial"

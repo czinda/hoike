@@ -75,6 +75,33 @@ added below — alongside a clean `cargo clippy --all-features -D warnings`,
   the delta-chain head digest (UUIDv8, the application-defined version), so the
   pure function stays pure — replaying a chain reproduces the same identity —
   while two distinct artifacts never share one id.
+- **`deploy/`: reference packaging.** Hardened systemd units for the edge,
+  signer and combined profiles — empty capability bounding set, the `Protect*`
+  / `Restrict*` set, a `@system-service` syscall filter, `PrivateUsers` on the
+  edge — scoring 1.1 (edge) and 1.5 (signer, combined) under
+  `systemd-analyze security`, with sysusers and tmpfiles fragments. An RPM spec
+  that builds with the shipped feature set and splits `ahu` into its own
+  Apache-2.0 OR MIT subpackage. A two-tier compose example (one signer, two
+  keyless edges, bundles mounted read-only, separate state directories) with a
+  material generator. A configuration template that deliberately will not
+  start: it declares no CA scope, because a default that happens to serve
+  something is worse than one that refuses. Closes D2, except that the RPM has
+  not been built or installed on RHEL 9 — there is no RPM toolchain in CI, and
+  `deploy/README.md` says so rather than implying otherwise.
+- **`deploy/prometheus/hoike.rules.yml` and a Grafana dashboard.** Seventeen
+  alerts: the two design §9 calls out as needing a human immediately (a
+  rejected rollback, a detected fork), bundle expiry and staleness, a flat
+  epoch, ordinary load failures, routing collisions, completeness downgrades,
+  process-down, internal errors, an `unauthorized` surge, p99 latency, SHA-1
+  CertIDs still arriving, slow signer passes and fleet membership. Each one
+  has a promtool unit test that drives the series and asserts it fires, which
+  is better evidence than watching a demo go stale. The 15-panel dashboard
+  uses only metrics `obs.rs` actually emits. Closes D3.
+- **`deploy-assets` CI job** (both pipelines): `promtool check rules`,
+  `promtool test rules`, the dashboard's PromQL parsed as rules, and — on
+  GitHub — `systemd-analyze verify` plus a sandbox-exposure threshold, so
+  loosening a `Protect*` directive has to be argued for in review. promtool is
+  pinned by digest.
 - **Enclave (air-gapped) CI job.** `scripts/enclave-smoke.sh` runs the whole
   offline path from an empty directory: it generates a CA, two end-entity
   certificates, a CRL and a seal pair; signs a sealed bundle; carries one file
