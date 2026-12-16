@@ -56,15 +56,18 @@ each ST restates the boundary briefly and refers here for detail.
 | Field | Value |
 |-------|-------|
 | TOE name | **hoike** |
-| TOE version | **0.2.0** (per-crate; see FPT_IDV_EXT.1 note below) |
+| TOE version | **0.3.0** (per-crate; reported by `hoike --version` and `ahu --version`) |
 | TOE type | OCSP responder (RFC 6960 / 9654 / 9919) with a pre-signed-bundle serving model |
 | Developer | hoike project |
 | Form factor | Rust workspace, 6 crates, two binaries (`hoike`, `ahu`); scale and test coverage change per release — see the CI suites rather than fixed counts |
-| Platforms | Linux (x86_64/aarch64, gnu + musl), macOS (aarch64); distroless container (`gcr.io/distroless/cc-debian12:nonroot`) |
+| Platforms | Linux (x86_64/aarch64, gnu + musl), macOS (aarch64); distroless container (`gcr.io/distroless/cc-debian13:nonroot`, `linux/amd64`) |
 
-> **FPT_IDV_EXT.1 caveat.** The crate manifests declare version `0.2.0`, but the clap
-> CLI does **not** wire a `version` attribute, so `hoike --version` / `ahu --version`
-> do **not** print a version at runtime. This is a **Gap** carried in the App PP ST.
+> **FPT_IDV_EXT.1.** Closed in 0.3.0. Both binaries wire clap's `version`
+> attribute from `CARGO_PKG_VERSION`, so `hoike --version` and `ahu --version`
+> report `hoike 0.3.0` / `ahu 0.3.0`. Pinned by
+> `crates/hoike-cli/tests/version.rs`, which also fails a partial release bump,
+> and asserted against the published container image by
+> `scripts/container-smoke.sh`.
 
 ### TOE architecture and tiers
 

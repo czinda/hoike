@@ -24,7 +24,7 @@ Application Software, Version 1.4* (App PP v1.4). The TOE is a software applicat
 | Field | Value |
 |-------|-------|
 | ST title | Security Target — hoike vs. App PP v1.4 |
-| TOE | hoike 0.2.0 (OCSP responder) |
+| TOE | hoike 0.3.0 (OCSP responder) |
 | PP | App PP v1.4 (exact conformance) |
 | Evaluation status | Not evaluated (architecture-level ST) |
 
@@ -33,7 +33,7 @@ Application Software, Version 1.4* (App PP v1.4). The TOE is a software applicat
 hoike is a Rust OCSP responder that serves pre-signed OCSP responses from `ahu`
 bundles. Evaluated under the App PP, hoike is a **software application**: it runs as an
 unprivileged process on a Linux/macOS host or in a distroless container
-(`gcr.io/distroless/cc-debian12:nonroot`, `USER nonroot`, `Containerfile:26`),
+(`gcr.io/distroless/cc-debian13:nonroot`, `USER nonroot:nonroot`, `Containerfile:51,60`),
 consumes only network and filesystem resources of its platform, and uses the
 platform's OS services for process isolation, ASLR, and (where configured) disk
 encryption. See the [shared TOE definition](README.md#shared-toe-definition-normative-for-all-three-sts).
@@ -150,7 +150,7 @@ Status legend as in the [package README](README.md#cross-pp-sfr-index).
 |-----|-------------|--------|----------|
 | **FPT_AEX_EXT.1** | Anti-exploitation | **Partial** | Primary control is **Rust memory safety** (edition 2024, toolchain 1.97 `rust-toolchain.toml:2`); exactly **one** audited `unsafe` block — the mmap syscall with a documented SAFETY invariant (`mmap_bundle.rs:56-62`). **But** there is **no `[profile.release]`** and **no `.cargo/config.toml`/RUSTFLAGS** — no explicit LTO, `panic=abort`, `overflow-checks`, RELRO, PIE, or stack-protector. ASLR/DEP/NX rely on rustc + platform defaults. Container `strip`s binaries (`Containerfile:17`). |
 | **FPT_API_EXT.1** | Use of supported platform APIs | **Met** | Uses documented Rust std + platform syscalls via vetted crates (tokio, axum, rustls); no undocumented/private APIs. |
-| **FPT_IDV_EXT.1** | Software identification (versioning) | **Gap** | Crates declare `0.2.0` (`*/Cargo.toml:3`) but the clap CLI wires **no `version`** attribute (`main.rs:6-10`, `ahu_main.rs:7`) — `hoike --version`/`ahu --version` do not print a version. Closing work: add `#[command(version)]` from `CARGO_PKG_VERSION`. |
+| **FPT_IDV_EXT.1** | Software identification (versioning) | **Met** | Crates declare `0.3.0` (`*/Cargo.toml:3`) and both binaries wire clap's `version` from `CARGO_PKG_VERSION` (`main.rs`, `ahu_main.rs`), so `hoike --version` reports `hoike 0.3.0` and `ahu --version` reports `ahu 0.3.0`. Regression-pinned by `crates/hoike-cli/tests/version.rs` (which also fails a partial workspace bump) and checked against the published image by `scripts/container-smoke.sh`. |
 | **FPT_LIB_EXT.1** | Use of third-party libraries | **Met** | `Cargo.lock` pins 402 packages; security-relevant set inventoried (rustls 0.23.43, aws-lc-rs 1.18.1, ml-dsa 0.1.1, x509-ocsp 0.2.1, cms 0.3.0-pre.2, cryptoki 0.12, ldap3 0.12.1, ed25519-dalek 2.2.0, bcrypt 0.17.1). Monthly `cargo audit` in CI (`ci.yml:9,233-246`). Intentional major-version duplicates (der 0.7/0.8, p256 0.13/0.14) documented in crate manifests. |
 | **FPT_TUD_EXT.1/.2** | Trusted update | **Gap** | Releases ship cross-built tarballs + container images with **unsigned SHA-256 checksums only** (`ci.yml:137-141`, `.gitlab-ci.yml:122`). **No signature verification** — no cosign/sigstore/GPG/minisign anywhere. **No in-product update** mechanism (operator-driven binary/image replacement). Closing work: sign artifacts + images; document verification. Compensated by OE.TRUSTED_UPDATE. |
 

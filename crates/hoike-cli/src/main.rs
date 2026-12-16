@@ -7,6 +7,10 @@ use tracing::{error, info, warn};
 #[derive(Parser)]
 #[command(
     name = "hoike",
+    // From CARGO_PKG_VERSION. A released binary that cannot say what it is
+    // leaves an operator with only the image tag to go on, and the security
+    // target records software identification (FPT_IDV_EXT.1) as a requirement.
+    version,
     about = "hoike — OCSP responder for pre-signed ahu bundles"
 )]
 struct Cli {

@@ -4,7 +4,12 @@ use std::path::PathBuf;
 mod ahu_commands;
 
 #[derive(Parser)]
-#[command(name = "ahu", about = "ahu bundle tools — inspect, verify, extract")]
+#[command(
+    name = "ahu",
+    // From CARGO_PKG_VERSION; see the note in main.rs.
+    version,
+    about = "ahu bundle tools — inspect, verify, extract"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Commands,

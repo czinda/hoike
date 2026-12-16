@@ -201,6 +201,11 @@ added below — alongside a clean `cargo clippy --all-features -D warnings`,
   now says which it is, naming the OCSP data plane as the only channel and why
   it is plaintext by design. The enclave CI job asserts that line.
 
+- **The security target declared the wrong TOE version and a stale runtime
+  base.** The 0.3.0 bump left `docs/security-target/` naming hoike 0.2.0 and
+  `cc-debian12`; both PP targets and the README now say 0.3.0 and
+  `cc-debian13`, and the FPT_IDV_EXT.1 row moves from Gap to Met.
+
 - **The container image could not start, and never could.** The build stage
   (`rust:1.97-slim`, which floats to the current Debian — trixie, glibc 2.41)
   and the runtime stage (`gcr.io/distroless/cc-debian12`, which provides
@@ -277,6 +282,15 @@ added below — alongside a clean `cargo clippy --all-features -D warnings`,
 - README: the M2 and M5 milestone rows are qualified rather than bare "Done".
 - `docs/delivery-gap-analysis-2026-12-15.md`: the gap register and the phased
   plan this work implements.
+- **`hoike --version` and `ahu --version`.** Both binaries wire clap's
+  `version` attribute from `CARGO_PKG_VERSION`; previously each answered
+  `error: unexpected argument '--version' found`, so a released binary or image
+  could not say what it was and an operator had only the tag to go on. Closes
+  the FPT_IDV_EXT.1 gap the App PP security target carried as open.
+  `crates/hoike-cli/tests/version.rs` pins the exact output of both binaries
+  and of `-V`, and fails a partial workspace version bump;
+  `scripts/container-smoke.sh` asserts the published image reports a version
+  too.
 - `scripts/container-smoke.sh`: runs a built container image end to end before
   it is published.
 - `deploy/README.md`: a container-image section covering the published tags,
