@@ -27,7 +27,7 @@ scope)** with rationale. This ST supersedes the tabular
 | Field | Value |
 |-------|-------|
 | ST title | Security Target — hoike vs. PPCA v2.1 (PP 420) |
-| TOE | hoike 0.2.0 (OCSP responder) |
+| TOE | hoike 0.3.0 (OCSP responder) |
 | PP | PPCA v2.1 (PP 420) + dependent Functional Package for TLS v1.1 |
 | Evaluation status | Not evaluated (architecture-level ST) |
 

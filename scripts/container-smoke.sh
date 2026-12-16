@@ -57,6 +57,19 @@ docker run --rm --entrypoint /usr/local/bin/ahu "$IMAGE" --help >/dev/null 2>&1 
     || fail "the image cannot execute ahu"
 pass "ahu runs in the image"
 
+# The image must be able to say what it is: with only a tag to go on, an
+# operator cannot tell one build from another (FPT_IDV_EXT.1).
+hv="$(docker run --rm "$IMAGE" --version 2>&1)" \
+    || fail "the image cannot report a version:
+$hv"
+grep -qE '^hoike [0-9]+\.[0-9]+\.[0-9]+' <<<"$hv" \
+    || fail "unexpected --version output: $hv"
+av="$(docker run --rm --entrypoint /usr/local/bin/ahu "$IMAGE" --version 2>&1)" \
+    || fail "ahu cannot report a version: $av"
+grep -qE '^ahu [0-9]+\.[0-9]+\.[0-9]+' <<<"$av" \
+    || fail "unexpected ahu --version output: $av"
+pass "image reports $hv / $av"
+
 # ──────────────────────────────────────────────────────────────────
 # 2. An edge configuration with a metrics listener. Whether the shipped
 #    feature set is really compiled in is decided further down, when this
