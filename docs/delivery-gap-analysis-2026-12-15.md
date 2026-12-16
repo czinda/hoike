@@ -364,10 +364,12 @@ AlmaLinux 10, Ubuntu 24.04 and Debian 13, and fails with ``version `GLIBC_2.38'
 not found`` on AlmaLinux 9 (2.34), Debian 12 (2.36) and Ubuntu 22.04 (2.35).
 Nobody chose that floor; it followed the runner image. *Partly addressed:*
 `scripts/check-glibc-floor.sh` now gates the GitHub release build at 2.38, and
-README "Which release artifact" documents it. *Open:* lowering it to cover RHEL 9
-means building the `-gnu` targets against older headers (an EL9 build container,
-or `cargo zigbuild` with a `.2.34` target suffix). That is a choice of supported
-platforms, not a bug fix, and has not been made.
+README "Which release artifact" documents it. *Decided 2026-12-16: the floor
+stays at 2.38.* The `-gnu` archives target RHEL 10, Debian 13, Ubuntu 24.04 and
+newer; on RHEL 9, Debian 12 and Ubuntu 22.04 the supported routes are the
+container image or a source build. Lowering it later would mean building the
+`-gnu` targets against older headers (an EL9 build container, or
+`cargo zigbuild` with a `.2.34` target suffix) and editing the gate.
 
 **C15 — The musl archive cannot sign through PKCS#11.** 🟡 *(found 2026-12-16)*
 It is built with the full feature set, but a static musl binary cannot

@@ -217,14 +217,14 @@ so:
 | `aarch64-apple-darwin` | macOS on Apple silicon. | Built and feature-checked in CI; not exercised against an HSM. |
 | Container image | Any `linux/amd64` container host (glibc 2.41 inside the image). | The vendor module must be present inside the container; not exercised in CI. |
 
-For an HSM-backed signer on RHEL 9, Debian 12 or Ubuntu 22.04, build from
-source on that host — [`deploy/rpm/hoike.spec`](deploy/rpm/hoike.spec) does
-this, but has not yet been built on RHEL 9 (see
-[`deploy/README.md`](deploy/README.md)). The glibc floor is set by the build
-host's headers, not the code: AWS-LC's C sources bind `sscanf`/`strtol` to
-glibc 2.38's C23 variants. CI holds it at 2.38 with
-`scripts/check-glibc-floor.sh`, so it cannot move again without someone
-choosing to.
+The 2.38 floor is deliberate: the `-gnu` archives target current
+distributions. For an HSM-backed signer on RHEL 9, Debian 12 or Ubuntu 22.04,
+use the container image with the vendor module mounted in, or build from source
+on that host — [`deploy/rpm/hoike.spec`](deploy/rpm/hoike.spec) does this, but
+has not yet been built on RHEL 9 (see [`deploy/README.md`](deploy/README.md)).
+The floor is set by the build host's headers, not the code: AWS-LC's C sources
+bind `sscanf`/`strtol` to glibc 2.38's C23 variants. CI holds it at 2.38 with
+`scripts/check-glibc-floor.sh`, so it cannot move without someone choosing to.
 
 Operational procedure — first start, publishing a generation, key rotation,
 backup and restore, and what to do when an alert fires — is

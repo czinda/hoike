@@ -40,8 +40,8 @@ for what is built versus what is qualified.
 
 Found by running the published artifacts after release. The tag is immutable;
 what has changed since is under [Unreleased] — the licence gap is fixed, the
-glibc floor is gated and documented but not lowered, and the musl limitation
-is documented.
+glibc floor stays at 2.38 by decision and is now gated and documented, and the
+musl limitation is documented.
 
 - **The `-gnu` archives need glibc 2.38 or later.** They do not start on
   RHEL 9, Debian 12 or Ubuntu 22.04 (`version 'GLIBC_2.38' not found`). AWS-LC's
