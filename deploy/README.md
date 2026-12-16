@@ -26,9 +26,11 @@ and restore, incident response — lives in
 | `hoike-signer` | yes | optionally | The tier that reads the revocation source and produces generations. Keep it off the public path. |
 | `hoike-combined` | yes | yes | A single-site PKI, a lab, a pilot. Convenient and weaker: a compromise of the responder is a compromise of the signing key. |
 
-Enable exactly one per host. All three use `/var/lib/hoike` as the state
-directory, and `hoike serve` holds an exclusive lock on it for its whole life —
-two units on one host would fight over it.
+Enable exactly one per host. All three use `/var/lib/hoike/state` as the state
+directory — its own subdirectory, because `hoike init-state` refuses a state
+directory that already contains anything, and `/var/lib/hoike` also holds
+`bundles/`. `hoike serve` holds an exclusive lock on the state directory for
+its whole life, so two units on one host would fight over it.
 
 ## systemd
 

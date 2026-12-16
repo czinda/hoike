@@ -48,7 +48,11 @@ bundle_dir = "/var/lib/hoike/bundles"
 # rollback marks. One writer per directory, ever. Snapshots and marks must be
 # backed up and restored together: state without snapshots fails closed, and
 # snapshots without state replay a rolled-back generation.
-state_db = "/var/lib/hoike"
+#
+# This is a directory of its own, not /var/lib/hoike itself: `hoike init-state`
+# refuses a state directory that already contains anything (every entry is
+# potential recovery material), and /var/lib/hoike already holds bundles/.
+state_db = "/var/lib/hoike/state"
 
 # Authenticated admission. Exactly one of these is the production answer:
 #   seal_signer_pins   — exact signer certificates (strictest)

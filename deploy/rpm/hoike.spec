@@ -81,6 +81,7 @@ install -Dpm 0644 deploy/systemd/hoike.tmpfiles.conf    %{buildroot}%{_tmpfilesd
 install -Dpm 0640 deploy/rpm/hoike.toml %{buildroot}%{_sysconfdir}/hoike/hoike.toml
 
 install -d -m 0700 %{buildroot}%{_sharedstatedir}/hoike
+install -d -m 0700 %{buildroot}%{_sharedstatedir}/hoike/state
 install -d -m 0750 %{buildroot}%{_sharedstatedir}/hoike/bundles
 
 install -Dpm 0644 deploy/prometheus/hoike.rules.yml \
@@ -116,6 +117,7 @@ install -Dpm 0644 deploy/grafana/hoike-dashboard.json \
 %dir %attr(0750,root,hoike) %{_sysconfdir}/hoike
 %config(noreplace) %attr(0640,root,hoike) %{_sysconfdir}/hoike/hoike.toml
 %dir %attr(0700,hoike,hoike) %{_sharedstatedir}/hoike
+%dir %attr(0700,hoike,hoike) %{_sharedstatedir}/hoike/state
 %dir %attr(0750,hoike,hoike) %{_sharedstatedir}/hoike/bundles
 %{_datadir}/%{name}/prometheus/hoike.rules.yml
 %{_datadir}/%{name}/grafana/hoike-dashboard.json

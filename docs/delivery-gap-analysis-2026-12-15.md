@@ -8,11 +8,31 @@
 > A6, B1, B2, B3, B5, F1, F2, D6**, and **F3** by the documentation exit.
 > Partially closed: **B4** (`cms` moved pre.2 → rc.2; PatternFly is still
 > prerelease), **G1** (the M2 and M5 rows are qualified; the full
-> implemented × qualified matrix is phase 3). Still open and unchanged:
-> **A1** (no tag), all of **C**, **D1–D5**, **E**, **G2**, **G3**.
-> `cargo audit` now reports zero vulnerabilities and zero yanked crates.
-> See `CHANGELOG.md` for the per-change record. The findings below are kept
-> as written, as the evidence they were raised on.
+> implemented × qualified matrix is phase 3). `cargo audit` now reports zero
+> vulnerabilities and zero yanked crates.
+>
+> **Phase 2 status (2026-12-16):** the operability phase in §4 is implemented
+> in full. Closed: **C7** (UUIDv7 bundle identity, with a derived identity for
+> `ahu apply` and the id surfaced in `inspect`, the audit log, the admin
+> status route and the UI), **C8** (`hoike query --cert/--issuer`; the Python
+> helper is deleted), **C9** (`hoike_routing_collisions_total` and
+> `hoike_routing_collision_scopes`), **D1** (`docs/operations.md`), **D2**
+> (`deploy/`: three hardened systemd units, sysusers/tmpfiles, an RPM spec, a
+> two-tier compose example), **D3** (17 Prometheus alerts with promtool unit
+> tests, plus a reference Grafana dashboard), **D4**
+> (`scripts/enclave-smoke.sh` and an `enclave` job on both pipelines), and
+> **D6** fully (the path is named *and* the empty NIAP heading is populated).
+> Writing the runbook surfaced three defects that are also fixed or recorded:
+> the shipped RPM config template could never be initialised (`state_db`
+> nested the bundle directory), `key_rotation.check_interval_hours` is parsed
+> but never consumed, and a serial in both the CRL and `--good-serials`
+> produces a duplicate entry key that only fails at load.
+>
+> Still open and unchanged: **A1** (no tag), **C1–C6**, **C10**, **D5**,
+> **E**, **G2**, **G3**. Two findings are newly raised and open: **C11**
+> (`check_interval_hours` dead knob) and **C12** (duplicate entry key from
+> overlapping CRL and good-serial inputs). See `CHANGELOG.md` for the per-change record. The
+> findings below are kept as written, as the evidence they were raised on.
 - **Question asked:** what stands between the current tree and something that can
   actually be *delivered* to an operator?
 - **Scope:** the whole workspace (41,185 lines of Rust across six crates), the
@@ -284,6 +304,27 @@ re-keyed or cross-signed CA misconfiguration is a log line.
 signal to the client. Defensible under RFC 9919's single-Request profile, and
 documented.
 
+**C11 — `key_rotation.check_interval_hours` is parsed and never used.** 🟢
+*(found 2026-12-16 while writing the runbook)* `KeyRotationConfigToml` accepts
+the key with a 1-hour default, and nothing in the workspace reads it — `grep -r
+check_interval_hours crates/ --include=*.rs` returns only the declaration and
+its default. The responder certificate is in fact checked once before startup
+and again before every generation pass, so the effective cadence is
+`batch_interval`. An operator who sets `check_interval_hours = 1` against a
+`batch_interval` of 86400 gets a daily check and no warning that their setting
+did nothing. Documented as a known wart in `docs/operations.md` §11; the fix is
+either to consume it or to reject it.
+
+**C12 — A serial in both the CRL and `--good-serials` fails only at load.** 🟡
+*(found 2026-12-16)* The two inputs are merged without a conflict check, so a
+serial present in both produces two entries with the same CertID. `hoike sign`
+writes the bundle and exits 0; the server rejects it at admission with
+`bundle error: duplicate entry key at index N: <hex>`. Reproduced on a 50,000-
+serial list where serial 10 was also revoked. The failure is safe — the bundle
+never serves — but it is detected on the wrong side of the transfer, which for
+an enclave means the error surfaces after the air gap. `generate.rs` should
+refuse the conflict, or decide revocation wins, at production time.
+
 ### D. Operability — high
 
 **D1 — There is no operations documentation.** `docs/` contains five audit and
@@ -420,18 +461,18 @@ needs a scope decision first.
 | 1.8 | Decide `tls = "none"`: either make it an explicit opt-in mirroring `forward_insecure`, or document the asymmetry in the TLS follow-up | F3 | One of the two, written down |
 | 1.9 | Write `CHANGELOG.md`, tag `v0.2.0`, confirm the release and container jobs run | A1 | Signed tag; artifacts and image published; checksums verified — **changelog written, tag not cut: publishing a release is the owner's call** |
 
-### Phase 2 — Make it operable *(≈1–2 weeks, parallel)*
+### Phase 2 — Make it operable *(≈1–2 weeks, parallel)* — implemented 2026-12-16
 
 | # | Work | Gaps | Exit criterion |
 |---|---|---|---|
-| 2.1 | `docs/operations.md`: deployment topologies, the outage-budget formula, backup/restore of paired state and snapshots, upgrade and rollback, the bundle naming convention, failure triage keyed to `bundle_load_failures_total` reasons | D1 | An operator can deploy, back up and recover without reading Rust |
-| 2.2 | Ship `deploy/`: systemd units for signer/edge/combined (hardened — `ProtectSystem`, `NoNewPrivileges`, `DynamicUser` where possible), an RPM spec, and a container-compose example | D2 | `rpm -i` yields a running edge on RHEL 9 |
-| 2.3 | Ship `deploy/prometheus/hoike.rules.yml` with the design §9 alerts plus staleness and load-failure rules, and a reference Grafana dashboard | D3 | Alerts fire against the demo deployment |
-| 2.4 | Add an enclave-mode CI job: build, import over a simulated air gap, serve, verify, with gossip disabled | D4 | Green job on both pipelines |
-| 2.5 | Fix diagnostics: name the path in bundle-load errors; suppress or populate the empty NIAP heading | D6 | Error names the file it looked for |
-| 2.6 | Populate `bundle_id` with UUIDv7 at generation; surface it in `inspect`, the audit log and the admin status route | C7 | Two generations differ by `bundle_id`; the `v7` feature is used |
-| 2.7 | Add the routing-collision metric | C9 | Counter increments under a two-scope collision test |
-| 2.8 | Give `hoike query` `--cert`/`--issuer` file inputs; retire the Python helper | C8 | `hoike query --url … --cert cert.pem --issuer ca.pem` works; demo drops the `cryptography` dependency |
+| 2.1 | `docs/operations.md`: deployment topologies, the outage-budget formula, backup/restore of paired state and snapshots, upgrade and rollback, the bundle naming convention, failure triage keyed to `bundle_load_failures_total` reasons | D1 | An operator can deploy, back up and recover without reading Rust — **done**: 15 sections, every command exercised against the binaries in this tree |
+| 2.2 | Ship `deploy/`: systemd units for signer/edge/combined (hardened — `ProtectSystem`, `NoNewPrivileges`, `DynamicUser` where possible), an RPM spec, and a container-compose example | D2 | `rpm -i` yields a running edge on RHEL 9 — **partially met**: units verify clean at exposure 1.1/1.5 and are CI-gated, the compose example was run, and the RPM's installed layout was exercised by hand (init-state → sign → check → serve → query), but the spec itself has not been built or installed on a RHEL 9 host |
+| 2.3 | Ship `deploy/prometheus/hoike.rules.yml` with the design §9 alerts plus staleness and load-failure rules, and a reference Grafana dashboard | D3 | Alerts fire against the demo deployment — **done by unit test rather than by deployment**: 17 rules, promtool `test rules` drives a series per alert (including a healthy-responder case) and is CI-gated; no Prometheus was pointed at the demo |
+| 2.4 | Add an enclave-mode CI job: build, import over a simulated air gap, serve, verify, with gossip disabled | D4 | Green job on both pipelines — **done**: `scripts/enclave-smoke.sh`, wired into GitHub (`enclave`) and GitLab (`enclave-deployment`); asserts authenticated installation, a rejected replay, GOOD/REVOKED/unauthorized answers, and that no private key crossed the gap |
+| 2.5 | Fix diagnostics: name the path in bundle-load errors; suppress or populate the empty NIAP heading | D6 | Error names the file it looked for — **done**: the path landed in phase 1, the NIAP heading in phase 2, asserted by the enclave job |
+| 2.6 | Populate `bundle_id` with UUIDv7 at generation; surface it in `inspect`, the audit log and the admin status route | C7 | Two generations differ by `bundle_id`; the `v7` feature is used — **done**, and `ahu apply` derives a UUIDv8 from the chain digest instead of inheriting the base's identity |
+| 2.7 | Add the routing-collision metric | C9 | Counter increments under a two-scope collision test — **done**: `hoike_routing_collisions_total` plus a `hoike_routing_collision_scopes` gauge, with a two-bundle integration test and a `routing_collision` audit event naming the label answered from |
+| 2.8 | Give `hoike query` `--cert`/`--issuer` file inputs; retire the Python helper | C8 | `hoike query --url … --cert cert.pem --issuer ca.pem` works; demo drops the `cryptography` dependency — **done**: verified to produce issuer hashes byte-identical to the pre-extracted base64 form, and to refuse an `--issuer` that did not issue the `--cert`; `demo/scripts/extract-certid-params.py` deleted |
 
 ### Phase 3 — Earn the claims *(≈3–4 weeks)*
 

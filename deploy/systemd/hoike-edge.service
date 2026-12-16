@@ -31,7 +31,7 @@ Restart=on-failure
 RestartSec=5s
 
 # ── State ───────────────────────────────────────────────────────────
-# /var/lib/hoike holds state.json, the writer lock, committed bundle
+# /var/lib/hoike/state holds state.json, the writer lock, committed bundle
 # snapshots and rollback marks. Snapshots and marks must be backed up and
 # restored *together*: a restored state.json with missing snapshots fails
 # closed, and the reverse replays a rolled-back generation.

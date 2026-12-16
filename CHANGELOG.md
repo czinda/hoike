@@ -191,6 +191,16 @@ added below — alongside a clean `cargo clippy --all-features -D warnings`,
   now says which it is, naming the OCSP data plane as the only channel and why
   it is plaintext by design. The enclave CI job asserts that line.
 
+- **The shipped RPM configuration template could not be initialised.**
+  `deploy/rpm/hoike.toml` set `state_db = "/var/lib/hoike"` while the package
+  also creates `/var/lib/hoike/bundles` inside it, so `hoike init-state`
+  refused the directory with *"directory already contains 'bundles' — restore
+  state and recovery material together instead of re-initializing"* — a first
+  start that could never succeed. The template now uses
+  `/var/lib/hoike/state`, which is also the built-in default, and the RPM,
+  tmpfiles and unit comments create and name that directory. Found by running
+  the template, not by reading it.
+
 - **Duplicate CI runs.** Listing every branch under `push` while also running
   on `pull_request` ran the whole pipeline twice per commit: the two events
   produce different `github.ref` values (`refs/heads/…` vs `refs/pull/N/merge`),
@@ -221,6 +231,20 @@ added below — alongside a clean `cargo clippy --all-features -D warnings`,
 - README: the M2 and M5 milestone rows are qualified rather than bare "Done".
 - `docs/delivery-gap-analysis-2026-12-15.md`: the gap register and the phased
   plan this work implements.
+- **`docs/operations.md`: the runbook.** Deployment topologies, the signer
+  outage budget (`validity_secs − batch_interval`, 23 hours at the defaults)
+  that design §6.1 asks be stated for operators, the state-directory layout,
+  bringing a CA online, steady-state behaviour of the signer loop and the
+  15-second edge reload poll, an alert-by-alert response table keyed to the
+  shipped rules, triage for each `hoike_bundle_load_failures_total` reason,
+  paired backup and restore of state and snapshots, upgrade and rollback
+  (including that there is no rollback override — roll forward), key and seal
+  rotation ordering, measured capacity anchors, air-gapped operation, and the
+  operational sharp edges that cost time to discover. Also records two honest
+  findings from writing it: `key_rotation.check_interval_hours` is parsed but
+  never consumed (the effective cadence is `batch_interval`), and a serial
+  appearing in both the CRL and `--good-serials` yields a duplicate entry key
+  that `hoike sign` writes without complaint and only fails at load.
 
 ### Known gaps carried forward
 
