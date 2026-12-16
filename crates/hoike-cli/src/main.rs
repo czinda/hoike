@@ -723,6 +723,7 @@ async fn run_signer_loop(
                         ca = %s.label,
                         trigger = "scheduled",
                         epoch = s.epoch,
+                        bundle_id = %s.bundle_id,
                         entry_count = s.entry_count,
                         "produced bundle on schedule"
                     );
@@ -832,6 +833,7 @@ async fn urgent_revocation_pass(
                     ca = %signed.label,
                     trigger = "urgent",
                     epoch = signed.epoch,
+                    bundle_id = %signed.bundle_id,
                     entry_count = signed.entry_count,
                     new_revocations = new_count,
                     "produced off-cycle bundle on new revocation"

@@ -67,6 +67,14 @@ library-level `MmapBundle` reader for it; the current serving path loads
 bundles into memory and binary-searches the index there — `mmap` is not yet
 deployed in the serving hot path.
 
+Each generation carries a `bundle_id`: a UUIDv7 assigned by the signer, so
+identities sort by production time. It appears in `ahu inspect`, in the
+`signer_generation` and `bundle_install` audit events, in
+`GET /api/admin/bundles` and in the web UI's bundle table — enough to tie a
+served response back to the production run that made it. A bundle materialized
+by `ahu apply` gets its own identity derived from the delta chain it replayed,
+so it is never confused with its base.
+
 See [`ahu-format-spec.md`](ahu-format-spec.md) for the full specification.
 
 ## Building from source
@@ -654,9 +662,6 @@ changes, regression evidence, migration requirements, and remaining release gate
 - **Revocation source adapters** — CRL file and 389 DS (syncrepl/changelog/
   timestamp/fullpoll) only. The Dogtag/RHCS REST, akamu and generic SQL
   adapters named in the design are not implemented.
-- **`bundle_id` is always the nil UUID** — the manifest field exists and the
-  format spec recommends UUIDv7, but the signer never populates it. Identify a
-  generation by its manifest digest and epoch instead.
 - **`hoike query` needs pre-extracted CertID parameters** — it takes
   `--issuer-name-b64` and `--issuer-key-b64`, not certificate files. See
   `demo/scripts/extract-certid-params.py` for the extraction.

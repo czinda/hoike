@@ -158,7 +158,11 @@ where
 
     let manifest = Manifest {
         format_version: 1,
-        bundle_id: uuid::Uuid::nil(),
+        // UUIDv7: time-ordered, so a directory of bundles sorts by production
+        // time on identity alone, and an operator correlating a served
+        // response with a producer's logs has something to correlate on. A nil
+        // id made every bundle ever produced indistinguishable.
+        bundle_id: uuid::Uuid::now_v7(),
         producer_id: config.producer_id.clone(),
         created_at: crate::source::unix_now()?,
         bundle_type: BundleType::Full,
@@ -340,7 +344,11 @@ where
 
     let manifest = Manifest {
         format_version: 1,
-        bundle_id: uuid::Uuid::nil(),
+        // UUIDv7: time-ordered, so a directory of bundles sorts by production
+        // time on identity alone, and an operator correlating a served
+        // response with a producer's logs has something to correlate on. A nil
+        // id made every bundle ever produced indistinguishable.
+        bundle_id: uuid::Uuid::now_v7(),
         producer_id: config.producer_id.clone(),
         created_at: crate::source::unix_now()?,
         bundle_type: BundleType::Full,
@@ -760,6 +768,40 @@ mod tests {
             issuer_name_der: b"CN=Test CA,O=Hoike Test".to_vec(),
             issuer_key_bytes: b"test-ca-public-key-bytes".to_vec(),
         }
+    }
+
+    /// Every produced bundle must carry a distinct, time-ordered identity: a
+    /// nil `bundle_id` makes two artifacts indistinguishable in an audit trail,
+    /// and that is what shipped before.
+    #[test]
+    fn produced_bundles_carry_distinct_time_ordered_ids() {
+        let ca = test_ca();
+        let snapshot = test_snapshot();
+        let config = GenerationConfig::default();
+
+        let produce = || {
+            let mut key = crate::EcdsaP256Signer::new(test_signing_key());
+            let bytes = produce_bundle::<_, crate::EcdsaSignatureBytes>(
+                &ca,
+                &snapshot,
+                &config,
+                &mut key,
+                |m| Ok(Sha256::digest(m).to_vec()),
+                None,
+            )
+            .unwrap();
+            ahu::Bundle::from_bytes(&bytes).unwrap().manifest.bundle_id
+        };
+
+        let first = produce();
+        let second = produce();
+
+        assert!(!first.is_nil(), "a produced bundle must be identifiable");
+        assert_ne!(first, second, "each production run is its own artifact");
+        assert_eq!(first.get_version_num(), 7, "UUIDv7, so ids sort by time");
+        // v7's leading 48 bits are a millisecond timestamp, so the later run's
+        // id must not sort before the earlier one.
+        assert!(first.as_bytes()[..6] <= second.as_bytes()[..6]);
     }
 
     #[test]

@@ -11,12 +11,13 @@ for what is built versus what is qualified.
 
 ## [Unreleased]
 
-Release-readiness work (phase 1 of the delivery gap analysis). No behavioural
-change to the OCSP data plane: request parsing, routing, bundle admission and
-response serving are untouched. Both test suites pass — 335 on default
-features and 384 with `tls,metrics,pkcs11,dogtag-sync`, up from 333 and 382 by
-the two regression tests added below — alongside a clean
-`cargo clippy --all-features -D warnings`, `cargo audit` and `cargo deny`.
+Release-readiness and operability work (phases 1 and 2 of the delivery gap
+analysis). The OCSP data plane's decisions are unchanged: request parsing,
+routing, bundle admission and status selection answer exactly as before. Both
+test suites pass — 338 on default features and 387 with
+`tls,metrics,pkcs11,dogtag-sync`, up from 333 and 382 by the regression tests
+added below — alongside a clean `cargo clippy --all-features -D warnings`,
+`cargo audit` and `cargo deny`.
 
 ### Security
 
@@ -64,6 +65,25 @@ the two regression tests added below — alongside a clean
 - `[profile.release]`: thin LTO, one codegen unit, symbol stripping, and
   `panic = "abort"` so a panicking signer crashes cleanly rather than
   unwinding while holding the writer lock.
+- **Bundle identity.** The signer assigns each generation a UUIDv7 `bundle_id`
+  (the format spec's recommendation; previously every bundle shipped with the
+  nil UUID, indistinguishable from every other). It is surfaced in
+  `ahu inspect`, in the `signer_generation` and `bundle_install*` audit events,
+  in `POST /api/admin/sign*` responses, in `GET /api/admin/bundles`, and as a
+  Bundle ID column in the web UI's bundle table. A bundle materialized by
+  `ahu apply` no longer inherits its base's identity: it gets one derived from
+  the delta-chain head digest (UUIDv8, the application-defined version), so the
+  pure function stays pure — replaying a chain reproduces the same identity —
+  while two distinct artifacts never share one id.
+- **Routing-collision metric.** `hoike_routing_collisions_total{ca}` and
+  `hoike_routing_collision_scopes{ca}` record the case design §3.2 names: two
+  configured scopes answering for one serial under the same issuer hashes. The
+  responder already logged it and answered from the first scope by
+  configuration order; it now also emits the audit event
+  `routing_collision` and the metric, so a misconfigured fleet is visible on a
+  dashboard rather than only in a log a level filter may drop. The count rides
+  out of `hoike-core` on `LookupResult.scopes_matched` (that crate has no
+  metrics dependency) and the server records it.
 
 ### Changed
 
@@ -126,8 +146,10 @@ the two regression tests added below — alongside a clean
   the 2026-12-09 review as documented-not-fixed.
 - README: new limitations for gaps that were real but undisclosed — no delta
   production, no signer election, CRL sources read a local file rather than a
-  URL, only two revocation adapters exist, `bundle_id` is always the nil UUID,
-  and `hoike query` needs pre-extracted CertID parameters.
+  URL, only two revocation adapters exist, and `hoike query` needs
+  pre-extracted CertID parameters. (The `bundle_id` limitation listed here in
+  phase 1 is now fixed, and the bullet is replaced by a description of what
+  bundle identity is.)
 - README: the M2 and M5 milestone rows are qualified rather than bare "Done".
 - `docs/delivery-gap-analysis-2026-12-15.md`: the gap register and the phased
   plan this work implements.

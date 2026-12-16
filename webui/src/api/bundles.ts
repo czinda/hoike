@@ -22,6 +22,7 @@ export interface WindowInfo {
 export interface BundleInfo {
   ca_label: string;
   producer_id: string;
+  bundle_id: string;
   epoch: number;
   completeness: string;
   entry_count: number;

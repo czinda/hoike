@@ -104,6 +104,7 @@ pub fn install_bundle(
         event = "bundle_install",
         ca = label,
         producer = %bundle.manifest.producer_id,
+        bundle_id = %bundle.manifest.bundle_id,
         epoch = bundle.manifest.ca_scopes.first().map(|s| s.epoch).unwrap_or(0),
         signer = %verification.signer_sha256,
         destination = %destination.display(),
@@ -147,6 +148,7 @@ pub fn install_bundle(
         event = "bundle_install_committed",
         ca = label,
         epoch = bundle.manifest.ca_scopes.first().map(|s| s.epoch).unwrap_or(0),
+        bundle_id = %bundle.manifest.bundle_id,
         "authenticated bundle installation committed"
     );
 

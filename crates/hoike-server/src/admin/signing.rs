@@ -71,6 +71,7 @@ pub async fn sign_ca(
         ca = %signed.label,
         trigger = "on_demand",
         epoch = signed.epoch,
+        bundle_id = %signed.bundle_id,
         entry_count = signed.entry_count,
         "produced bundle on demand"
     );
@@ -100,6 +101,7 @@ pub async fn sign_ca(
         "status": "ok",
         "ca_label": signed.label,
         "epoch": signed.epoch,
+        "bundle_id": signed.bundle_id.to_string(),
         "entry_count": signed.entry_count,
         "completeness_downgrade": signed.completeness_downgrade,
         "bundle_count": state.responder.bundle_count(),
@@ -162,6 +164,7 @@ pub async fn sign_all(State(state): State<AppState>, auth: Authenticated) -> imp
             ca = %s.label,
             trigger = "on_demand_all",
             epoch = s.epoch,
+            bundle_id = %s.bundle_id,
             entry_count = s.entry_count,
             "produced bundle on demand (all scopes)"
         );
@@ -193,6 +196,7 @@ pub async fn sign_all(State(state): State<AppState>, auth: Authenticated) -> imp
             serde_json::json!({
                 "ca_label": s.label,
                 "epoch": s.epoch,
+                "bundle_id": s.bundle_id.to_string(),
                 "entry_count": s.entry_count,
                 "completeness_downgrade": s.completeness_downgrade,
             })

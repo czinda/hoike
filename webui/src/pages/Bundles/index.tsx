@@ -82,6 +82,7 @@ export default function Bundles() {
             <Tr>
               <Th>CA Label</Th>
               <Th>Epoch</Th>
+              <Th>Bundle ID</Th>
               <Th>Entry Count</Th>
               <Th>Completeness</Th>
               <Th>Produced At</Th>
@@ -93,6 +94,7 @@ export default function Bundles() {
               <Tr key={b.ca_label}>
                 <Td><Link to={`/bundles/${encodeURIComponent(b.ca_label)}`}>{b.ca_label}</Link></Td>
                 <Td>{b.epoch}</Td>
+                <Td><code>{b.bundle_id}</code></Td>
                 <Td>{b.entry_count}</Td>
                 <Td>{b.completeness}</Td>
                 <Td>{b.window ? fmtTs(b.window.produced_at) : '—'}</Td>

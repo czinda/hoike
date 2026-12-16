@@ -12,6 +12,7 @@ use crate::bundle::{Bundle, BundleBuilder};
 use crate::error::{AhuError, Result};
 use crate::index::{self, IndexFlags};
 use crate::manifest::BundleType;
+use uuid::Uuid;
 
 /// A single entry identified by its key plus algorithm discriminator. Dual-algorithm
 /// bundles hold the same `entry_key` under different discriminators, so both fields
@@ -251,6 +252,16 @@ where
     manifest.continuity.chain_length = 0;
     manifest.continuity.prev_manifest_digest = Some(prev_manifest_digest);
     manifest.continuity.base_manifest_digest = None;
+    // The materialized bundle is a different bundle from its base, so it must
+    // not carry the base's identity — two distinct artifacts answering to one
+    // `bundle_id` is exactly what makes an incident harder to reconstruct. It
+    // is derived, not random: `apply` is a pure function, so the id comes from
+    // the chain head digest (UUIDv8, the version reserved for
+    // application-defined layouts) and every replay of the same chain produces
+    // the same identity.
+    let mut derived = [0u8; 16];
+    derived.copy_from_slice(&prev_manifest_digest[..16]);
+    manifest.bundle_id = Uuid::new_v8(derived);
 
     let final_epoch = max_epoch
         .checked_add(1)
@@ -459,6 +470,40 @@ mod tests {
             index::binary_search_with_discriminator(&materialized.index, &key(1), 0).unwrap();
         assert_eq!(materialized.entry_at(idx1), Some(&b"ONE"[..]));
         assert!(index::binary_search_with_discriminator(&materialized.index, &key(2), 0).is_none());
+    }
+
+    /// The materialized bundle is a distinct artifact, so it must not answer to
+    /// the base bundle's identity — and because `apply` is pure, replaying the
+    /// same chain must reproduce the same identity.
+    #[test]
+    fn applied_bundle_gets_its_own_derived_identity() {
+        let base = full_bundle(5, &[(1, b"one")]);
+        let delta = delta_from(&base, &base, 6, 1, &[(2, b"two")], &[]);
+
+        let first = Bundle::from_bytes(&apply(&base, std::slice::from_ref(&delta)).unwrap().bytes)
+            .unwrap()
+            .manifest
+            .bundle_id;
+        let again = Bundle::from_bytes(&apply(&base, &[delta]).unwrap().bytes)
+            .unwrap()
+            .manifest
+            .bundle_id;
+
+        assert!(!first.is_nil());
+        assert_ne!(
+            first, base.manifest.bundle_id,
+            "the result must not inherit the base's identity"
+        );
+        assert_eq!(first, again, "apply is pure: same chain, same identity");
+        assert_eq!(first.get_version_num(), 8, "application-defined layout");
+
+        // A different chain over the same base yields a different identity.
+        let other = delta_from(&base, &base, 6, 1, &[(3, b"three")], &[]);
+        let other_id = Bundle::from_bytes(&apply(&base, &[other]).unwrap().bytes)
+            .unwrap()
+            .manifest
+            .bundle_id;
+        assert_ne!(first, other_id);
     }
 
     #[test]

@@ -71,7 +71,7 @@ toml = "0.8"
 
 # General
 thiserror = "2"
-uuid = { version = "1", features = ["v7", "serde"] }
+uuid = { version = "1", features = ["v7", "v8", "serde"] }
 memmap2 = "0.9"
 hex = "0.4"
 byteorder = "1"
