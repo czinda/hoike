@@ -9,12 +9,60 @@ qualification or any certification. See
 [`docs/delivery-gap-analysis-2026-12-15.md`](docs/delivery-gap-analysis-2026-12-15.md)
 for what is built versus what is qualified.
 
-## [Unreleased] — 0.3.0
+## [Unreleased]
+
+### Fixed
+
+- **Release archives and the container image carry the licence texts.** The
+  0.3.0 archives held `hoike` and `ahu` and nothing else, and the image held
+  no licence text at all — though GPL-3.0 §4 and §6 convey the licence with
+  the object code, and `ahu`'s Apache-2.0 OR MIT grant travels with it too.
+  Archives now add `LICENSE`, `LICENSE-APACHE`, `LICENSE-MIT`, `README.md` and
+  `CHANGELOG.md`, and the packaging step fails if any is missing. The image
+  carries the three licence files in `/usr/share/doc/hoike/`, which
+  `scripts/container-smoke.sh` now checks. GitLab's archive carries the same
+  files.
+
+### Added
+
+- **A glibc floor for the `-gnu` archives, gated in CI.**
+  `scripts/check-glibc-floor.sh` fails a release build whose `hoike` or `ahu`
+  needs a newer glibc than 2.38, counting only strong references (weak ones,
+  such as std's `pidfd_spawnp`, are probed at run time). The floor had been
+  whatever the runner's headers made it. GitHub only: GitLab builds on Debian 13
+  (glibc 2.41), whose floor has not been measured.
+- README **Which release artifact**: which archive runs on which distribution,
+  and that the musl build cannot sign through PKCS#11.
+
+## [0.3.0] — 2026-12-16
+
+### Known issues in the 0.3.0 artifacts
+
+Found by running the published artifacts after release. The tag is immutable;
+what has changed since is under [Unreleased] — the licence gap is fixed, the
+glibc floor is gated and documented but not lowered, and the musl limitation
+is documented.
+
+- **The `-gnu` archives need glibc 2.38 or later.** They do not start on
+  RHEL 9, Debian 12 or Ubuntu 22.04 (`version 'GLIBC_2.38' not found`). AWS-LC's
+  C sources, compiled against the runner's glibc 2.39 headers, bind `sscanf`
+  and `strtol` to their C23 `__isoc23_*` variants. They run on RHEL 10,
+  Debian 13 and Ubuntu 24.04.
+- **The musl archive cannot sign through PKCS#11.** It runs anywhere, but a
+  static binary cannot load the vendor module, so a PKCS#11 signer stops at
+  its first pass with `Dynamic loading not supported`. It is fine for edge
+  nodes and file-key signers. There is therefore no 0.3.0 archive that can sign
+  through an HSM on RHEL 9; build from source there.
+- **No licence texts in the archives or the image.** See [Unreleased].
+- The container image is unaffected by the first two: it carries glibc 2.41,
+  and `ghcr.io/czinda/hoike:0.3.0` (also `:0.3` and `:latest`,
+  `sha256:62cd6f4f…`) passed the smoke test and a clean OS vulnerability scan
+  before it was pushed.
 
 Release-readiness and operability work (phases 1 and 2 of the delivery gap
 analysis). The OCSP data plane's decisions are unchanged: request parsing,
 routing, bundle admission and status selection answer exactly as before. Both
-test suites pass — 342 on default features and 391 with
+test suites pass — 345 on default features and 394 with
 `tls,metrics,pkcs11,dogtag-sync`, up from 333 and 382 by the regression tests
 added below — alongside a clean `cargo clippy --all-features -D warnings`,
 `cargo audit` and `cargo deny`.

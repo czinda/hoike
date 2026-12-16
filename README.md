@@ -202,6 +202,30 @@ be owned by that uid. `scripts/container-smoke.sh` runs the built image — sign
 a bundle with it, serves it, reads back REVOKED and GOOD, scrapes `/metrics` —
 between build and push, so an image that cannot start is caught on the build.
 
+### Which release artifact
+
+Each release attaches four archives with a `.sha256` beside each. After 0.3.0
+every archive also carries the licence texts, this README and the changelog;
+0.3.0's held the two binaries only. The table records
+what was run against the v0.3.0 artifacts; where a cell was not run, it says
+so:
+
+| Artifact | Runs on | PKCS#11 (HSM) signing |
+|---|---|---|
+| `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` | glibc **2.38 or later**: RHEL 10, Debian 13, Ubuntu 24.04 and newer. **Not** RHEL 9 (2.34), Debian 12 (2.36) or Ubuntu 22.04 (2.35), where it exits with `GLIBC_2.38' not found`. Run on x86_64; the aarch64 floor is read from the binary. | Yes: x86_64 signed through SoftHSM. aarch64 is the same build, not run. |
+| `x86_64-unknown-linux-musl` | Any x86_64 Linux; statically linked. | **No.** A static musl binary cannot load a shared library, so a PKCS#11 signer stops at its first pass with `Dynamic loading not supported`. Use it for edge nodes, which hold no key, or for file-key signers. |
+| `aarch64-apple-darwin` | macOS on Apple silicon. | Built and feature-checked in CI; not exercised against an HSM. |
+| Container image | Any `linux/amd64` container host (glibc 2.41 inside the image). | The vendor module must be present inside the container; not exercised in CI. |
+
+For an HSM-backed signer on RHEL 9, Debian 12 or Ubuntu 22.04, build from
+source on that host — [`deploy/rpm/hoike.spec`](deploy/rpm/hoike.spec) does
+this, but has not yet been built on RHEL 9 (see
+[`deploy/README.md`](deploy/README.md)). The glibc floor is set by the build
+host's headers, not the code: AWS-LC's C sources bind `sscanf`/`strtol` to
+glibc 2.38's C23 variants. CI holds it at 2.38 with
+`scripts/check-glibc-floor.sh`, so it cannot move again without someone
+choosing to.
+
 Operational procedure — first start, publishing a generation, key rotation,
 backup and restore, and what to do when an alert fires — is
 [`docs/operations.md`](docs/operations.md).

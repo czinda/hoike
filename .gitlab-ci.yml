@@ -249,9 +249,15 @@ build-linux-x86_64:
     - |
       echo "Binary sizes:"
       ls -lh artifacts/hoike artifacts/ahu
+    # Same archive contents as the GitHub release build; see ci.yml. The
+    # glibc floor check is not wired here: this job builds on rust:1.97-slim
+    # (Debian 13, glibc 2.41), whose floor has not been measured. Run
+    # scripts/check-glibc-floor.sh on its output before gating it.
+    - cp LICENSE LICENSE-APACHE LICENSE-MIT README.md CHANGELOG.md artifacts/
     - |
       cd artifacts
-      tar czf hoike-${CI_COMMIT_TAG:-dev}-x86_64-unknown-linux-gnu.tar.gz hoike ahu
+      tar czf hoike-${CI_COMMIT_TAG:-dev}-x86_64-unknown-linux-gnu.tar.gz \
+        hoike ahu LICENSE LICENSE-APACHE LICENSE-MIT README.md CHANGELOG.md
       sha256sum hoike-${CI_COMMIT_TAG:-dev}-x86_64-unknown-linux-gnu.tar.gz > checksums.sha256
   artifacts:
     paths:

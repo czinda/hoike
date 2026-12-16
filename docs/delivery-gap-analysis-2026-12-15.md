@@ -28,7 +28,12 @@
 > but never consumed, and a serial in both the CRL and `--good-serials`
 > produces a duplicate entry key that only fails at load.
 >
-> Still open and unchanged: **A1** (no tag for this work), **C1–C6**, **C10**,
+> **A1 is closed:** `v0.3.0` was tagged on `97d6b50` on 2026-12-16 and its
+> pipeline published the release, the four archives and
+> `ghcr.io/czinda/hoike:0.3.0` / `:latest`. Running those artifacts afterwards
+> raised **C14–C16** below.
+>
+> Still open and unchanged: **C1–C6**, **C10**,
 > **D5**, **E**, **G2**, **G3**. Three findings are newly raised: **C11**
 > (`check_interval_hours` dead knob, open), **C12** (duplicate entry key from
 > overlapping CRL and good-serial inputs, open) and **C13** (the published
@@ -349,6 +354,39 @@ TLS, no directory source, no HSM, no web UI — which is A3/A4 shipped to a
 registry. Fixed by pinning both bases to the same Debian release
 (`rust:1.97-slim-trixie` + `distroless/cc-debian13`, glibc 2.41 on both) and by
 `scripts/container-smoke.sh`, which the job now runs between build and push.
+
+**C14 — The `-gnu` release archives need glibc 2.38.** 🟡 *(found 2026-12-16 by
+running the v0.3.0 archives)* `hoike` holds strong references to
+`__isoc23_sscanf` and `__isoc23_strtol` (`GLIBC_2.38`), from AWS-LC's C sources
+compiled against the runner's glibc 2.39 headers (`nm` on
+`libaws_lc_*_crypto.a`). Measured in containers: the x86_64 archive starts on
+AlmaLinux 10, Ubuntu 24.04 and Debian 13, and fails with ``version `GLIBC_2.38'
+not found`` on AlmaLinux 9 (2.34), Debian 12 (2.36) and Ubuntu 22.04 (2.35).
+Nobody chose that floor; it followed the runner image. *Partly addressed:*
+`scripts/check-glibc-floor.sh` now gates the GitHub release build at 2.38, and
+README "Which release artifact" documents it. *Open:* lowering it to cover RHEL 9
+means building the `-gnu` targets against older headers (an EL9 build container,
+or `cargo zigbuild` with a `.2.34` target suffix). That is a choice of supported
+platforms, not a bug fix, and has not been made.
+
+**C15 — The musl archive cannot sign through PKCS#11.** 🟡 *(found 2026-12-16)*
+It is built with the full feature set, but a static musl binary cannot
+`dlopen`. Measured against SoftHSM2 with the same signer config: the glibc
+archive initialised the token and wrote a bundle; the musl archive stopped at
+its first pass with `load module '…/libsofthsm2.so': libloading error (Dynamic
+loading not supported)`. Together with C14, **no v0.3.0 archive can sign
+through an HSM on RHEL 9**; the container image can (glibc 2.41 inside), and so
+can a source build. Documented in the README; not otherwise changed.
+
+**C16 — Release artifacts carried no licence text.** 🟡 *(found 2026-12-16,
+fixed the same day)* The v0.3.0 archives held `hoike` and `ahu` only, and the
+image no licence file at all, though GPL-3.0 §4/§6 convey the licence with the
+object code. Archives now carry `LICENSE`, `LICENSE-APACHE`, `LICENSE-MIT`,
+`README.md` and `CHANGELOG.md` (the packaging step fails without them), and the
+image carries the licence files in `/usr/share/doc/hoike/` (checked by
+`scripts/container-smoke.sh`). Third-party licence notices for statically linked
+dependencies are not yet collected (e.g. with `cargo about`); that is the
+remaining part of this finding.
 
 ### D. Operability — high
 
