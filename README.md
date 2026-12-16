@@ -135,6 +135,17 @@ cargo audit --deny unsound --deny yanked
 cargo deny check licenses bans sources
 ```
 
+The air-gapped deployment path has its own end-to-end test, run by both
+pipelines and by hand. It generates a CA, signs a sealed bundle, carries one
+file across a simulated gap, installs it with `hoike import`, serves from it
+and queries it — with no admin plane, no metrics listener, no revocation
+source and no gossip:
+
+```bash
+cargo build --release --bin hoike --bin ahu
+./scripts/enclave-smoke.sh
+```
+
 The October 2026 audit remediation is closed out in
 [`docs/audit-remediation-2026-10-23.md`](docs/audit-remediation-2026-10-23.md),
 which records each finding, its fix and regression tests, the migration

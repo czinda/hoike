@@ -168,6 +168,35 @@ supply-chain-audit:
     - if: $CI_COMMIT_BRANCH
     - if: $CI_COMMIT_TAG
 
+# Enclave (air-gapped) deployment, design §6.3: sign on one side, carry one
+# sealed file across a simulated gap, install it offline with `hoike import`,
+# and serve from it with no admin plane, no metrics listener, no revocation
+# source, no forwarding and no gossip. Built at default features on purpose —
+# an enclave edge is the build with no management plane at all.
+enclave-deployment:
+  stage: test
+  image: rust:1.97-slim
+  extends: .rust-cache
+  cache:
+    key:
+      files:
+        - Cargo.lock
+      prefix: enclave
+    paths:
+      - .cargo/registry/cache
+      - .cargo/registry/index
+      - .cargo/git/db
+      - target/
+  script:
+    - apt-get update -qq
+    - apt-get install -y --no-install-recommends cmake build-essential pkg-config openssl
+    - cargo build --release --locked --bin hoike --bin ahu
+    - ./scripts/enclave-smoke.sh
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH
+    - if: $CI_COMMIT_TAG
+
 # ── Stage 3: build ───────────────────────────────────────────────────
 
 build-linux-x86_64:

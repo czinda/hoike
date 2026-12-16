@@ -1531,6 +1531,29 @@ fn check_trusted_channels(config: &hoike_core::Config) {
         .admin
         .as_ref()
         .is_some_and(|a| !a.operators.is_empty());
+
+    // A plain edge configures none of these channels, and an empty heading
+    // reads as "the check did not run" rather than "there is nothing to check".
+    // Say which it is.
+    let any_channel = has_operators
+        || config.server.admin_listen.is_some()
+        || config.server.metrics_listen.is_some()
+        || config.ca.iter().any(|ca| ca.forward_to.is_some())
+        || config.ca.iter().any(|ca| ca.archive_cutoff_secs > 0)
+        || config.ca.iter().any(|ca| {
+            matches!(
+                &ca.source,
+                Some(hoike_core::config::SourceConfig::DogtagSync { .. })
+            )
+        })
+        || config.gossip.as_ref().is_some_and(|g| g.enabled);
+    if !any_channel {
+        println!(
+            "    None configured — the OCSP data plane on server.listen is the only \
+             channel, and it is plaintext by design (responses carry their own \
+             signatures and CMS seal)."
+        );
+    }
     match (&config.server.admin_listen, &config.server.admin_tls) {
         (None, _) if has_operators => {
             eprintln!(

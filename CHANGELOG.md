@@ -75,6 +75,19 @@ added below — alongside a clean `cargo clippy --all-features -D warnings`,
   the delta-chain head digest (UUIDv8, the application-defined version), so the
   pure function stays pure — replaying a chain reproduces the same identity —
   while two distinct artifacts never share one id.
+- **Enclave (air-gapped) CI job.** `scripts/enclave-smoke.sh` runs the whole
+  offline path from an empty directory: it generates a CA, two end-entity
+  certificates, a CRL and a seal pair; signs a sealed bundle; carries one file
+  across a simulated gap; installs it with `hoike import`; and serves from it
+  with no admin plane, no metrics listener, no revocation source, no forwarding
+  and no gossip. It asserts the authenticated installation, the
+  `None configured` trusted-channel posture, an anti-rollback rejection of a
+  replayed older generation (the sneakernet failure mode), GOOD / REVOKED /
+  Unauthorized answers, `ahu verify` against the pin, and that no private key
+  material reached the enclave side. Wired into both pipelines (`Enclave
+  deployment` / `enclave-deployment`) at default features — an enclave edge is
+  the build with no management plane at all — and the GitHub release job now
+  depends on it. Design §6.3 asked for exactly this. Closes D4.
 - **`hoike query` takes certificate files.** `--cert FILE` supplies the serial
   number and `--issuer FILE` both issuer hashes (PEM or DER), derived with the
   rules the signer uses: the issuing certificate's subject DER and the raw bits
@@ -143,6 +156,21 @@ added below — alongside a clean `cargo clippy --all-features -D warnings`,
 - **Bundle errors in `hoike check` name the file.** A missing bundle produced
   a bare `I/O error: No such file or directory (os error 2)` with no path,
   leaving no way to see which `bundle_dir/<label>.ahu` was expected.
+
+- **The empty NIAP heading in `hoike check`.** An edge with no management or
+  inter-component channels printed
+  `── Transport / Trusted Channels (NIAP PPCA) ──` with nothing under it, which
+  reads as "the check did not run" rather than "there is nothing to check". It
+  now says which it is, naming the OCSP data plane as the only channel and why
+  it is plaintext by design. The enclave CI job asserts that line.
+
+- **Duplicate CI runs.** Listing every branch under `push` while also running
+  on `pull_request` ran the whole pipeline twice per commit: the two events
+  produce different `github.ref` values (`refs/heads/…` vs `refs/pull/N/merge`),
+  so the concurrency group added in phase 1 could not collapse them. `push` is
+  now scoped to `main` and `v*` tags — the refs with no pull request of their
+  own — and branch work is gated through its pull request, supply-chain audit
+  included.
 
 ### Documentation
 
