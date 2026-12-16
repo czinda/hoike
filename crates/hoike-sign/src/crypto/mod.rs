@@ -31,6 +31,8 @@ pub use error::CryptoError;
 pub use key::{KeyHandle, PublicKey};
 pub use policy::CryptoPolicy;
 pub use provider::{CryptoProvider, FipsStatus, ProviderCapabilities};
+#[cfg(feature = "pkcs11")]
+pub use providers::pkcs11::Pkcs11Provider;
 pub use providers::software::SoftwareProvider;
 pub use registry::{SIGNING_ALGORITHMS, SigningAlgorithm, signing_algorithm};
 pub use signer::{ProviderSignature, ProviderSigner};
@@ -121,4 +123,42 @@ pub fn policy_from_config(
         policy.name = format!("{} (customized)", policy.name);
     }
     Ok(policy)
+}
+
+/// Open the PKCS#11 token described by `config`, load its signing key and
+/// bind it to the configured `sig_alg`. Fails closed when the token offers
+/// no mechanism for the algorithm, the key is of the wrong type, its public
+/// key cannot be established, or policy forbids the combination.
+#[cfg(feature = "pkcs11")]
+pub fn pkcs11_signer(
+    config: &crate::pkcs11::Pkcs11Config,
+    sig_alg: &str,
+    policy: &CryptoPolicy,
+    public_key_candidates: &[PublicKey],
+) -> Result<ProviderSigner, CryptoError> {
+    use providers::pkcs11::Pkcs11Provider;
+    let algorithm = signing_algorithm(sig_alg)?;
+    // Policy that needs no key is checked before the token is touched.
+    policy.check_signing_kind(algorithm.signature, algorithm.key)?;
+    let provider = Pkcs11Provider::open(config)?;
+    let key = provider.load_key(
+        config.key_label.as_deref(),
+        config.key_id.as_deref(),
+        algorithm.signature,
+        public_key_candidates,
+    )?;
+    if key.algorithm() != algorithm.key {
+        return Err(CryptoError::KeyMismatch(format!(
+            "key is {} but sig_alg is {} (which needs a {} key)",
+            key.algorithm(),
+            algorithm.name,
+            algorithm.key
+        )));
+    }
+    ProviderSigner::new(
+        std::sync::Arc::new(provider),
+        key,
+        algorithm.signature,
+        policy,
+    )
 }

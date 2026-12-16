@@ -24,6 +24,16 @@ pub struct ProviderSigner {
     identifier: AlgorithmIdentifierOwned,
 }
 
+impl std::fmt::Debug for ProviderSigner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProviderSigner")
+            .field("provider", &self.provider.name())
+            .field("key", &self.key.algorithm())
+            .field("algorithm", &self.algorithm)
+            .finish()
+    }
+}
+
 impl ProviderSigner {
     /// Bind `key` to `algorithm`, failing closed unless the provider can
     /// perform the operation *and* `policy` allows it. Nothing is signed.

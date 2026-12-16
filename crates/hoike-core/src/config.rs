@@ -447,6 +447,9 @@ pub enum SigningKeyConfig {
         key_label: Option<String>,
         /// Find key by CKA_ID (hex-encoded).
         key_id: Option<String>,
+        /// Maximum concurrent PKCS#11 sessions kept open on the token for
+        /// this key (default 4). Signing blocks when all are in use.
+        session_pool_size: Option<usize>,
     },
 
     /// Ephemeral demo key for testing only. Produces a warning on every use.
@@ -742,14 +745,23 @@ impl Config {
         }
         let valid_sig_algs = SIGNATURE_ALGORITHMS;
         for ca in &self.ca {
-            let software_key = matches!(&ca.signing_key, Some(SigningKeyConfig::File { .. }));
+            if let Some(SigningKeyConfig::Pkcs11 {
+                session_pool_size: Some(0),
+                ..
+            }) = &ca.signing_key
+            {
+                return Err(crate::error::CoreError::Config(format!(
+                    "CA '{}': session_pool_size must be at least 1",
+                    ca.label
+                )));
+            }
             if !ca.is_legacy_sig_alg() && valid_sig_algs.contains(&ca.sig_alg.as_str()) {
-                // RSA and the larger curves are implemented by the software
-                // provider only. Refuse, rather than substitute, anything else.
-                if ca.signing_key.is_some() && !software_key {
+                // Demo keys exist only for ECDSA P-256 and ML-DSA. Refuse,
+                // rather than substitute, anything else.
+                if matches!(&ca.signing_key, Some(SigningKeyConfig::Demo)) {
                     return Err(crate::error::CoreError::Config(format!(
-                        "CA '{}': sig_alg '{}' currently requires a file-based signing key \
-                         (PKCS#11 and demo keys support ecdsa-p256 and ML-DSA only)",
+                        "CA '{}': sig_alg '{}' requires a file-based or PKCS#11 signing key \
+                         (demo keys support ecdsa-p256 and ML-DSA only)",
                         ca.label, ca.sig_alg
                     )));
                 }

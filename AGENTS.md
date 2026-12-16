@@ -106,7 +106,12 @@ cargo run --bin hoike -- query --url http://localhost:2560 --serial 0A --issuer-
   all classical verification, `ml-dsa`). File-key OCSP signing for every algorithm
   (`ecdsa-p256|p384|p521`, `rsa-pkcs1-sha*`, `rsa-pss-sha*`, `ml-dsa-*`), OCSP
   response verification and CRL authentication go through it. `[crypto] policy` is
-  enforced in `sign_ca_scope` for every key backend. New signature algorithms get a
+  enforced in `sign_ca_scope` for every key backend. PKCS#11 batch signing for
+  every algorithm goes through `crypto/providers/pkcs11.rs` (`Pkcs11Provider`:
+  mechanism discovery, combined-then-raw mechanism choice, session pool with
+  one-shot recovery, public key bound by an on-token self-test signature, no
+  software fallback); `tests/pkcs11_softhsm.rs` runs it against SoftHSM2 and
+  skips when SoftHSM2 is absent unless `HOIKE_REQUIRE_SOFTHSM` is set (CI). New signature algorithms get a
   registry row and provider support — do not add per-algorithm wrapper types or
   OID string matches elsewhere.
 - **MmapBundle**: Zero-copy `MAP_PRIVATE` bundle reader in `ahu/src/mmap_bundle.rs`
@@ -211,10 +216,11 @@ cargo run --bin hoike -- query --url http://localhost:2560 --serial 0A --issuer-
   the timestamp feed only. The changelog and syncrepl feeds accept the setting but have
   no periodic full-poll backstop — their reconciliation triggers are gap detection,
   feed failure, and migration.
-- **Crypto agility remainder**: PKCS#11 and demo keys, live nonce signing and the
-  dual-algorithm CLI path are still P-256/ML-DSA only via the original bridges
-  (`ecdsa_bridge.rs`, `ml_dsa_bridge.rs`, `pkcs11.rs`); config validation refuses
-  other algorithms there. CMS seals are P-256 or ML-DSA (the `ahu` verifier knows
+- **Crypto agility remainder**: demo keys, live nonce signing (software and
+  PKCS#11) and the dual-algorithm CLI path are still P-256/ML-DSA only via the
+  original bridges (`ecdsa_bridge.rs`, `ml_dsa_bridge.rs`, `pkcs11.rs`); config
+  validation refuses other algorithms there. Hardware ML-DSA and vendor HSMs are
+  not exercised by tests (SoftHSM2 has no ML-DSA). CMS seals are P-256 or ML-DSA (the `ahu` verifier knows
   only those). No OpenSSL provider, no FIPS mode (`FipsStatus` is always
   `NotValidated`), no Ed25519/Ed448/SLH-DSA. See `docs/crypto-inventory-2026-12-16.md`.
 - **General PKIX path building**: Seal admission supports exact certificate pins or

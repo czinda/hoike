@@ -148,8 +148,14 @@ jobs:
         run: |
           cargo test --workspace --locked 2>&1 | tee test-output.txt
           exit ${PIPESTATUS[0]}
+      - name: Install SoftHSM2 for the PKCS#11 provider test (stable)
+        if: matrix.toolchain == 'stable'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends softhsm2 opensc
       - name: Security feature regressions (stable)
         if: matrix.toolchain == 'stable'
+        env:
+          # The SoftHSM-backed PKCS#11 test must run here, not skip.
+          HOIKE_REQUIRE_SOFTHSM: "1"
         run: cargo test --workspace --locked --features tls,metrics,pkcs11,dogtag-sync
       - name: Runtime-independent ahu profile (stable)
         if: matrix.toolchain == 'stable'

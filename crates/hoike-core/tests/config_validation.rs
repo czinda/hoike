@@ -783,42 +783,56 @@ fn sig_alg_accepts_every_registered_algorithm() {
     }
 }
 
-/// RSA and the larger curves exist only in the software provider: a demo or
-/// PKCS#11 key is refused at validation rather than silently substituted,
-/// and live nonce signing is refused too.
+/// The new classical algorithms sign pre-computed responses with a file key
+/// or a PKCS#11 key. Demo keys and live nonce signing are refused rather than
+/// substituted.
 #[test]
-fn new_algorithms_require_a_file_key_and_presigned_responses() {
-    let pkcs11 =
-        "type = \"pkcs11\"\nmodule = \"/usr/lib/softhsm/libsofthsm2.so\"\nkey_label = \"k\"";
+fn new_algorithms_accept_file_and_pkcs11_keys_only() {
+    let pkcs11 = "type = \"pkcs11\"\nmodule = \"/usr/lib/softhsm/libsofthsm2.so\"\nkey_label = \"k\"\nsession_pool_size = 2";
     for alg in [
         "ecdsa-p384",
         "ecdsa-p521",
         "rsa-pss-sha384",
         "rsa-pkcs1-sha256",
     ] {
-        for signing in ["type = \"demo\"", pkcs11] {
-            let err = crypto_agility_config("", &format!("sig_alg = \"{alg}\""), signing)
-                .validate_for_mode()
-                .unwrap_err()
-                .to_string();
+        crypto_agility_config("", &format!("sig_alg = \"{alg}\""), pkcs11)
+            .validate_for_mode()
+            .unwrap_or_else(|e| panic!("{alg} with a PKCS#11 key: {e}"));
+        let err = crypto_agility_config("", &format!("sig_alg = \"{alg}\""), "type = \"demo\"")
+            .validate_for_mode()
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("requires a file-based or PKCS#11 signing key"),
+            "{alg}: {err}"
+        );
+        for signing in [FILE_KEY, pkcs11] {
+            let err = crypto_agility_config(
+                "",
+                &format!("sig_alg = \"{alg}\"\nnonce_policy = \"live\""),
+                signing,
+            )
+            .validate_for_mode()
+            .unwrap_err()
+            .to_string();
             assert!(
-                err.contains("requires a file-based signing key"),
+                err.contains("nonce_policy=live is not yet supported"),
                 "{alg}: {err}"
             );
         }
-        let err = crypto_agility_config(
-            "",
-            &format!("sig_alg = \"{alg}\"\nnonce_policy = \"live\""),
-            FILE_KEY,
-        )
-        .validate_for_mode()
-        .unwrap_err()
-        .to_string();
-        assert!(
-            err.contains("nonce_policy=live is not yet supported"),
-            "{alg}: {err}"
-        );
     }
+    let err = crypto_agility_config(
+        "",
+        "",
+        "type = \"pkcs11\"\nmodule = \"/m.so\"\nkey_label = \"k\"\nsession_pool_size = 0",
+    )
+    .validate_for_mode()
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err.contains("session_pool_size must be at least 1"),
+        "{err}"
+    );
 }
 
 /// `[crypto]` is optional and defaults to the compatibility profile; unknown

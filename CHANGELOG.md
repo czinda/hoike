@@ -14,7 +14,7 @@ for what is built versus what is qualified.
 Release-readiness and operability work (phases 1 and 2 of the delivery gap
 analysis). The OCSP data plane's decisions are unchanged: request parsing,
 routing, bundle admission and status selection answer exactly as before. Both
-test suites pass — 373 on default features and 422 with
+test suites pass — 373 on default features and 427 with
 `tls,metrics,pkcs11,dogtag-sync`, up from 333 and 382 by the regression tests
 added below — alongside a clean `cargo clippy --all-features -D warnings`,
 `cargo audit` and `cargo deny`.
@@ -26,8 +26,19 @@ added below — alongside a clean `cargo clippy --all-features -D warnings`,
   `rsa-pkcs1-sha256|384|512` and `rsa-pss-sha256|384|512` for file-based
   signing keys, alongside `ecdsa-p256` and ML-DSA. RSA keys from 2048 to 8192
   bits are accepted. RSASSA-PSS identifiers carry full RFC 4055 parameters.
-  PKCS#11 and demo keys remain P-256/ML-DSA only and are refused, not
-  substituted, for the new algorithms; live nonce signing remains P-256 only.
+  Demo keys remain P-256/ML-DSA only and are refused, not substituted, for
+  the new algorithms; live nonce signing remains P-256 only.
+- **PKCS#11 signing for every algorithm.** HSM keys now sign `ecdsa-p384`,
+  `ecdsa-p521`, RSA PKCS#1 v1.5 and RSASSA-PSS as well as `ecdsa-p256` and
+  ML-DSA, through a `pkcs11` crypto provider: signing mechanisms are
+  discovered from the token (combined mechanisms preferred, raw mechanisms
+  with in-process hashing otherwise, an error if neither exists — never a
+  software fallback), keys are found by `key_label` and/or `key_id` with
+  ambiguity rejected, sessions are pooled (`session_pool_size`, default 4)
+  and recovered once after a lost session or stale key handle, and provider
+  open, key load and session recovery are audit-logged. A SoftHSM2-backed
+  test covers ECDSA on three curves and both RSA paddings end to end and
+  runs in CI.
 - **Cryptographic provider layer** (`hoike_sign::crypto`): a central
   algorithm/OID registry, a `CryptoProvider` trait with opaque key handles
   and capability reporting, and a software provider. File-key signing for
@@ -45,6 +56,11 @@ added below — alongside a clean `cargo clippy --all-features -D warnings`,
 
 ### Changed
 
+- **PKCS#11 batch signing now establishes the key's public half at load.**
+  The token signs a self-test message and Hoike binds the public key that
+  verifies it (token public-key object, `responder_cert`, or the CA key).
+  A token that exposes no public key for a delegated responder key now needs
+  `responder_cert` configured; previously such a key was used unverified.
 - A file-based signing key whose type does not match `sig_alg`, or a
   configured `responder_cert` that does not certify the file-based signing
   key, now fails the signing pass. Previously a mismatched responder

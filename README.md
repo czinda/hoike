@@ -487,14 +487,34 @@ a configured `responder_cert` must certify the loaded key.
 | `sig_alg` | Key | File key | PKCS#11 | Demo |
 |---|---|---|---|---|
 | `ecdsa-p256` (default) | EC P-256 | yes | yes | yes |
-| `ecdsa-p384` | EC P-384 | yes | no | no |
-| `ecdsa-p521` | EC P-521 | yes | no | no |
-| `rsa-pkcs1-sha256`, `-sha384`, `-sha512` | RSA 2048–8192 | yes | no | no |
-| `rsa-pss-sha256`, `-sha384`, `-sha512` | RSA 2048–8192 | yes | no | no |
+| `ecdsa-p384` | EC P-384 | yes | yes | no |
+| `ecdsa-p521` | EC P-521 | yes | yes | no |
+| `rsa-pkcs1-sha256`, `-sha384`, `-sha512` | RSA 2048–8192 | yes | yes | no |
+| `rsa-pss-sha256`, `-sha384`, `-sha512` | RSA 2048–8192 | yes | yes | no |
 | `ml-dsa-44`, `ml-dsa-65`, `ml-dsa-87` | ML-DSA | yes | yes | yes |
 
 A "no" is refused at configuration validation; Hoike never substitutes a
-different algorithm or a software key for a hardware one. RSASSA-PSS uses MGF1
+different algorithm or a software key for a hardware one.
+
+**PKCS#11 keys.** "yes" in the PKCS#11 column means Hoike can drive the
+mechanism; whether a given token offers it is discovered when the key is
+opened. For each algorithm Hoike prefers the token's combined mechanism
+(`CKM_ECDSA_SHA*`, `CKM_SHA*_RSA_PKCS`, `CKM_SHA*_RSA_PKCS_PSS`, `CKM_ML_DSA`)
+and otherwise uses the raw one (`CKM_ECDSA`, `CKM_RSA_PKCS`,
+`CKM_RSA_PKCS_PSS`), hashing the public message in-process and, for RSA
+PKCS#1, building the DigestInfo. A token with neither fails the signing pass —
+the private-key operation never moves to software. The key is located by
+`key_label`, `key_id` (hex `CKA_ID`) or both; zero or several matches is an
+error. At load Hoike signs a fixed self-test message on the token and binds
+the first public key that verifies it, taken from the token's public-key
+object, the RSA private object's public attributes, `responder_cert`, or the
+CA key for CA-direct signing. If none verifies, signing is refused: store the
+public key on the token or configure `responder_cert`. Sessions are pooled
+(`session_pool_size`, default 4); a lost session or stale key handle is
+reopened and retried once, and the event is written to the audit log
+(`pkcs11_session_recovered`, alongside `pkcs11_provider_opened` and
+`pkcs11_key_loaded`). The CI suite runs this against SoftHSM2 for ECDSA and
+RSA; hardware ML-DSA and vendor HSMs are not qualified by that test. RSASSA-PSS uses MGF1
 over the same digest with a salt as long as the digest. Verification — of OCSP
 responses (`ahu verify`) and of CRL sources — accepts ECDSA on all three
 curves with SHA-256/384/512, RSA PKCS#1 v1.5 and RSASSA-PSS, and ML-DSA.

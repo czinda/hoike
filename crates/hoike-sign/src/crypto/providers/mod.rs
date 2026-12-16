@@ -1,7 +1,10 @@
 //! Provider implementations.
 //!
-//! Only the software provider exists today. The PKCS#11 signers in
-//! `crate::pkcs11` predate this layer and are not yet expressed as a
-//! `CryptoProvider`; an OpenSSL provider is planned.
+//! * [`software`] — in-process keys (RustCrypto and AWS-LC).
+//! * [`pkcs11`] — hardware tokens, behind the `pkcs11` feature.
+//!
+//! An OpenSSL provider is planned and not yet implemented.
 
+#[cfg(feature = "pkcs11")]
+pub mod pkcs11;
 pub mod software;

@@ -41,7 +41,7 @@ use crate::error::{Result, SignError};
 /// (the context is an `Arc` internally; a `Session` keeps its own clone alive).
 /// The cached context is intentionally held for the life of the process — this
 /// matches cryptoki's existing no-finalize-on-drop behavior.
-fn shared_context(module_path: &str) -> Result<Pkcs11> {
+pub(crate) fn shared_context(module_path: &str) -> Result<Pkcs11> {
     static REGISTRY: OnceLock<Mutex<HashMap<String, Pkcs11>>> = OnceLock::new();
     let registry = REGISTRY.get_or_init(|| Mutex::new(HashMap::new()));
     let mut map = registry
@@ -77,6 +77,8 @@ pub struct Pkcs11Config {
     pub pin: String,
     pub key_label: Option<String>,
     pub key_id: Option<Vec<u8>>,
+    /// Maximum concurrent sessions the provider layer keeps open on the token.
+    pub session_pool_size: usize,
 }
 
 impl std::fmt::Debug for Pkcs11Config {
@@ -88,6 +90,7 @@ impl std::fmt::Debug for Pkcs11Config {
             .field("pin", &"[REDACTED]")
             .field("key_label", &self.key_label)
             .field("key_id", &self.key_id)
+            .field("session_pool_size", &self.session_pool_size)
             .finish()
     }
 }
@@ -159,7 +162,7 @@ impl Pkcs11Signer {
     }
 }
 
-fn find_slot(ctx: &Pkcs11, config: &Pkcs11Config) -> Result<cryptoki::slot::Slot> {
+pub(crate) fn find_slot(ctx: &Pkcs11, config: &Pkcs11Config) -> Result<cryptoki::slot::Slot> {
     if let Some(id) = config.slot_id {
         let slots = ctx
             .get_all_slots()

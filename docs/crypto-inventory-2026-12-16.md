@@ -89,7 +89,8 @@ Deviations from the proposed layout, and why:
 - `SignatureAlgorithm::Ecdsa` carries a digest, not a curve. An ECDSA
   `signatureAlgorithm` names only the digest; the curve belongs to the key.
   The `sig_alg` names (`ecdsa-p384`) bind both through the registry.
-- There is no `providers/openssl.rs` or `providers/pkcs11.rs` yet (below).
+- `providers/pkcs11.rs` implements the trait for hardware tokens (section on
+  CRYPTO-009 below). There is no `providers/openssl.rs` yet.
 
 Algorithm support through the provider layer:
 
@@ -128,8 +129,8 @@ OpenSSL-signed certificates and CRLs), `crates/hoike-core/tests/config_validatio
 
 | Item | State | Where the work is |
 |---|---|---|
-| CRYPTO-009 PKCS#11 for RSA, P-384, P-521 | Not started. HSM keys still sign P-256 (`CKM_ECDSA` over a software SHA-256 digest) and ML-DSA only; config validation refuses other algorithms with a PKCS#11 key. No mechanism discovery, session pool or session recovery. | `pkcs11.rs` → a `providers/pkcs11.rs` implementing `CryptoProvider`; `encoding::ecdsa_raw_to_der` already handles all curves |
-| CRYPTO-004 remainder | Demo keys, PKCS#11 keys and the dual-algorithm CLI path still use the original bridges. | `orchestrate.rs`, `hoike-cli/src/main.rs` |
+| CRYPTO-009 PKCS#11 for RSA, P-384, P-521 | Done for batch signing: `Pkcs11Provider` discovers signing mechanisms, prefers combined mechanisms and falls back to raw ones (in-process hash, DigestInfo, raw `r‖s` → DER), pools and recovers sessions, binds the public key by an on-token self-test, and audit-logs open/load/recovery. Verified against SoftHSM2 (ECDSA P-256/384/521, RSA PKCS#1 and PSS; Hoike and OpenSSL verify). Open: live nonce signing on PKCS#11 is still P-256 via the old bridge; hardware ML-DSA and vendor HSMs (Luna, nShield, Kryoptic) are untested; `hoike check` does not yet probe token mechanisms. | `crypto/providers/pkcs11.rs`, `tests/pkcs11_softhsm.rs`; `live.rs` for the remainder |
+| CRYPTO-004 remainder | Demo keys, PKCS#11 live nonce signing and the dual-algorithm CLI path still use the original bridges. | `orchestrate.rs`, `hoike-cli/src/main.rs` |
 | Live nonce signing | P-256 only. Refused at validation for other algorithms. | `live.rs::LiveSignerKey` |
 | CRYPTO-010 seal algorithms | Seals remain P-256 or ML-DSA with SHA-256. OCSP and seal keys were already separate; the seal *algorithm* is not yet configurable, and `ahu/src/seal.rs` verifies only those two families. Widening it adds dependencies to the permissively licensed `ahu` crate — a decision to take deliberately. | `seal.rs`, `ahu/src/seal.rs` |
 | CRYPTO-013 OpenSSL provider | Not started. | new `providers/openssl.rs` |
