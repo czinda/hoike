@@ -191,6 +191,15 @@ added below — alongside a clean `cargo clippy --all-features -D warnings`,
   now says which it is, naming the OCSP data plane as the only channel and why
   it is plaintext by design. The enclave CI job asserts that line.
 
+- **`hoike-edge.service` referenced a man page that does not exist.**
+  `Documentation=man:hoike(8)` named a page the project does not ship (and
+  that the signer and combined units did not claim), so
+  `systemd-analyze verify` failed the unit with
+  `Command 'man hoike(8)' failed with code 16`. The line is removed, and the
+  CI job now also asserts directly that no unit declares a `man:` URI — the
+  check is otherwise invisible on a minimized image whose `man` exits 0 for
+  any argument.
+
 - **The shipped RPM configuration template could not be initialised.**
   `deploy/rpm/hoike.toml` set `state_db = "/var/lib/hoike"` while the package
   also creates `/var/lib/hoike/bundles` inside it, so `hoike init-state`

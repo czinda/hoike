@@ -371,6 +371,16 @@ jobs:
           done
           systemd-analyze verify /tmp/units/*.service
 
+          # `systemd-analyze verify` resolves every Documentation= URI, so a
+          # man: reference to a page the project does not ship fails the run.
+          # It is also invisible on a minimized image whose `man` exits 0 for
+          # any argument, so assert the absence directly rather than relying on
+          # the runner having a real one.
+          if grep -n 'Documentation=man:' deploy/systemd/*.service; then
+            echo "::error::a unit references a man page; this project ships none" >&2
+            exit 1
+          fi
+
       - name: Hold the sandbox exposure
         run: |
           set -euo pipefail

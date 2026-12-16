@@ -4,7 +4,6 @@
 # gossip fleet) by hand — this unit only serves them.
 Description=hoike OCSP edge (keyless)
 Documentation=https://github.com/czinda/hoike
-Documentation=man:hoike(8)
 After=network-online.target
 Wants=network-online.target
 
