@@ -37,7 +37,7 @@
 > **On A1:** a `v0.2.0` tag already exists, on a commit from 2026-08-27 that is
 > now 72 commits behind `main`, and it published a GitHub release and a
 > container image. Releasing this work therefore needs a *new* version — the
-> crates are all still at `0.2.0` — not a re-cut of `v0.2.0`. See `CHANGELOG.md` for the per-change record. The
+> release candidate now uses `0.3.0`. See `CHANGELOG.md` for the changes. The
 > findings below are kept as written, as the evidence they were raised on.
 - **Question asked:** what stands between the current tree and something that can
   actually be *delivered* to an operator?
@@ -70,7 +70,7 @@ What is missing clusters almost entirely outside the protocol:
 | Class | Severity | One-line statement |
 |---|---|---|
 | **A. Release engineering** | 🔴 Blocking | No tag has ever been cut; the release and container jobs are unreachable by their own triggers; the artifacts those jobs would build are default-feature binaries with no TLS, no metrics, no directory source and no web UI. |
-| **B. Supply chain** | 🔴 Blocking | 7 open RUSTSEC advisories and 5 yanked crates in `Cargo.lock`, two of them reachable from untrusted network input. The CI audit gate has never run. |
+| **B. Supply chain** | 🔴 Blocking | 7 open RUSTSEC advisories and 5 yanked crates in `Cargo.lock`, with network reachability unconfirmed. The CI audit gate has never run. |
 | **C. Design promises not built** | 🟠 High | Delta generation, Dogtag REST, CRL-over-HTTP, signer election, and gossip pull-on-announce are absent; four are disclosed, two are not. |
 | **D. Operability** | 🟠 High | No runbook, no packaging, no alert rules, no changelog — for a product whose target market is RHEL-based enterprise and federal PKI. |
 | **E. Hot path** | 🟡 Medium | The serving path copies each response twice, re-hashes it, and (with metrics on) re-parses it — against a design that says "never allocate per request". |
@@ -194,14 +194,13 @@ README: "`hoike` ~8 MB, `ahu` ~1 MB". Measured after `strip`: **14.5 MB** and
 | `rustls-pemfile` | — | RUSTSEC-2025-0134 | unmaintained, no fix available |
 | `rustix` | 1.1.4 | RUSTSEC-2026-0486 | unsound `xattr` |
 
-**B2 — Two of these are reachable from untrusted network input.**
-`hoike-gossip` deserialises peer broadcasts with `serde_json::from_slice` at
-`broadcast.rs:192` and `crypto.rs:193`, which is exactly the surface
-RUSTSEC-2026-0650 describes; and the Ed25519 verification that authenticates
-those broadcasts rides `curve25519-dalek` 4.1.3. This does not defeat the
-signature check, but it makes the gossip port a cheap DoS target and puts the
-authentication primitive on a version with a known arithmetic defect. The
-`url` overflow sits on the nonce-forwarding path.
+**B2 — Network exposure depends on the decoding path and build.**
+The gossip handler decodes a typed `GossipMessage`. Its use of
+`serde_json::from_slice` alone does not demonstrate the `Value` path in
+RUSTSEC-2026-0650. The affected curve25519-dalek 4.1.3 backend requires
+nightly and AVX-512 hardware. No direct use of the affected `Url::origin`
+method was found in the forwarding code. The release candidate updates all
+three dependencies.
 
 **B3 — The fix is mostly one command.** Verified by `cargo update --dry-run`:
 
@@ -490,7 +489,7 @@ needs a scope decision first.
 | 1.6 | `signature = { version = "2", features = ["std"] }`; add `cargo check -p hoike-sign --features pkcs11` (single-crate) to CI | F1 | The single-crate check passes in CI |
 | 1.7 | Cap serials query parameter lengths (`ca` ≤ 256 B, serial/cursor ≤ 1 KiB) and truncate the audited `ca` value | F2 | Over-length parameters return 400; test-pinned |
 | 1.8 | Decide `tls = "none"`: either make it an explicit opt-in mirroring `forward_insecure`, or document the asymmetry in the TLS follow-up | F3 | One of the two, written down |
-| 1.9 | Write `CHANGELOG.md`, tag `v0.2.0`, confirm the release and container jobs run | A1 | Signed tag; artifacts and image published; checksums verified — **changelog written, tag not cut: publishing a release is the owner's call** |
+| 1.9 | Write `CHANGELOG.md`, tag `v0.3.0`, confirm the release and container jobs run | A1 | Signed tag; artifacts and image published; checksums verified — **changelog written, tag not cut: publishing a release is the owner's call** |
 
 ### Phase 2 — Make it operable *(≈1–2 weeks, parallel)* — implemented 2026-12-16
 
@@ -549,7 +548,7 @@ distribution, and retire 4.4 in favour of the LDAP path that already works.
    v0.3? (Blocks 4.3 and the §6.2 wording.)
 4. **Dogtag REST** — still the intended primary adapter, or has 389 DS syncrepl
    replaced it? (Blocks 4.4 and the §3.3 table.)
-5. **CMS pre-release** — accept `cms 0.3.0-pre.2` on the seal path for v0.3, or
+5. **CMS pre-release** — accept `cms 0.3.0-rc.2` on the seal path for v0.3, or
    gate the release on an upstream stable? (Affects B4 and the format's
    implementability story.)
 

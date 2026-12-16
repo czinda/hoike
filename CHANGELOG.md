@@ -9,7 +9,7 @@ qualification or any certification. See
 [`docs/delivery-gap-analysis-2026-12-15.md`](docs/delivery-gap-analysis-2026-12-15.md)
 for what is built versus what is qualified.
 
-## [Unreleased]
+## [Unreleased] — 0.3.0
 
 Release-readiness and operability work (phases 1 and 2 of the delivery gap
 analysis). The OCSP data plane's decisions are unchanged: request parsing,
@@ -36,9 +36,19 @@ added below — alongside a clean `cargo clippy --all-features -D warnings`,
   carries `libsqlite3-sys` to 0.41, closing RUSTSEC-2026-0459
   (CVE-2026-119375) in the issuance mirror. Neither required a source change.
 
-  The two reachable from untrusted input were the `serde_json` overflow — the
-  gossip handler deserializes peer payloads with `serde_json::from_slice` —
-  and the curve25519 defect beneath the signature check that gates them.
+  The gossip decoder reads a typed `GossipMessage`. The JSON stack overflow
+  concerns deserialization into `Value`, and its reachability through gossip
+  has not been established. The affected curve25519-dalek 4.1.3 backend
+  requires a nightly compiler and specific AVX-512 hardware.
+
+- **Web UI dependencies.** Update React Router to 7.18.7, Vite to 6.4.6,
+  cross-spawn to 7.1.2 and typescript-eslint to 8.76.0. CI and the image
+  builder use Node 24 LTS. High and critical npm findings block publication.
+
+- **Release checks.** Pull requests run the container smoke test and scan
+  runtime OS packages for high and critical vulnerabilities. Publication
+  waits for the audit, platform tests, all archive builds, deployment checks
+  and container checks. The release verifies all four archive checksums.
 
 - **Serials query parameters are bounded.** `?ca=` is capped at 256 bytes and
   `?cursor=`, `?since=` and the `/{serial}` path segment at 1 KiB, checked
@@ -294,12 +304,8 @@ without pulling, deltas have no producer, there is no signer election, and no
 live 389 DS, SQL, HSM, interop or load qualification exists. See the gap
 analysis §4 phase 4 for the open scope decisions.
 
-## [0.2.0] — unreleased
+## [0.2.0] — 2026-08-29
 
-No tag has been cut. The version string in the six `Cargo.toml` files has read
-`0.2.0` through the M0–M5 work, the post-milestone features (CMS seal,
-PKCS#11, delegated certificates, live nonce signing, key rotation, 389 DS
-syncrepl, on-demand signing, Prometheus metrics and audit log, the gossip
-fleet view, ahu admin tooling) and the SQL issuance mirror with its change
-feeds and serials query API. Treat the history before this changelog as
-pre-release; the remediation ledgers in `docs/` are its record.
+[GitHub release v0.2.0](https://github.com/czinda/hoike/releases/tag/v0.2.0)
+published four platform archives with checksums. Subsequent development
+continued under the same crate version until the 0.3.0 preparation.

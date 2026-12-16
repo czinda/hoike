@@ -80,7 +80,8 @@ See [`ahu-format-spec.md`](ahu-format-spec.md) for the full specification.
 ## Building from source
 
 Install a C compiler, CMake and pkg-config as well as the repository Rust
-toolchain. The signing crate uses AWS-LC for RSA CRL verification, including
+toolchain. To build the embedded web UI, use Node.js 24 LTS (24.12 or later)
+and npm. The signing crate uses AWS-LC for RSA CRL verification, including
 builds without TLS. On Debian-based builders these packages are
 `build-essential cmake pkg-config`.
 

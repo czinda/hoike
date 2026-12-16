@@ -24,7 +24,7 @@
 # Built first: the `embed-webui` feature compiles webui/dist into the binary
 # via include_dir, so the directory must exist and be populated before cargo
 # runs. A stale or empty dist silently ships an empty UI.
-FROM docker.io/library/node:20-bookworm-slim AS webui
+FROM docker.io/library/node:24-trixie-slim AS webui
 WORKDIR /webui
 COPY webui/package.json webui/package-lock.json ./
 RUN npm ci --no-audit --no-fund
@@ -39,7 +39,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /build
-COPY . .
+COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
+COPY crates/ ./crates/
 COPY --from=webui /webui/dist ./webui/dist
 
 ARG RELEASE_FEATURES=tls,metrics,pkcs11,dogtag-sync,embed-webui

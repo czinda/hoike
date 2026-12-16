@@ -121,7 +121,7 @@ private_key = $WORK/ca-key.pem
 [ crl_ext ]
 authorityKeyIdentifier=keyid:always
 CNF
-    openssl ca -config crl.cnf -revoke cert-0A.pem -crl_reason keyCompromise 2>/dev/null || true
+    openssl ca -config crl.cnf -revoke cert-0A.pem -crl_reason keyCompromise
     openssl ca -config crl.cnf -gencrl -out crl.pem -crlexts crl_ext 2>/dev/null
     # Serial 0A is on the CRL, so it must not also be claimed good: overlapping
     # inputs produce two entries with one CertID and the bundle fails at load.
@@ -143,7 +143,7 @@ docker run --rm -v "$WORK:/w" "$IMAGE" sign \
 pass "bundle produced: $(wc -c < "$WORK/bundles/smoke.ahu") bytes"
 
 step "Inspecting it with the image's ahu"
-docker run --rm -v "$WORK:/w" --entrypoint /usr/local/bin/ahu "$IMAGE" \
+docker run --rm -v "$WORK:/w:ro" --entrypoint /usr/local/bin/ahu "$IMAGE" \
     inspect /w/bundles/smoke.ahu > "$WORK/inspect.txt" 2>&1 \
     || fail "ahu inspect failed"
 grep -q 'Bundle ID:' "$WORK/inspect.txt" || fail "no bundle id in inspect output"
@@ -152,7 +152,7 @@ grep -qE 'Bundle ID:\s+00000000-0000-0000-0000-000000000000' "$WORK/inspect.txt"
 pass "bundle carries a non-nil identity"
 
 step "Serving and answering"
-docker run --rm -v "$WORK:/w" \
+docker run --rm \
     -v "$WORK/hoike.toml:/etc/hoike/hoike.toml:ro" \
     -v "$WORK/bundles:/var/lib/hoike/bundles:ro" \
     -v "$WORK/state:/var/lib/hoike/state" \
@@ -160,7 +160,7 @@ docker run --rm -v "$WORK:/w" \
     || fail "init-state failed in the image"
 
 docker run -d --name "$NAME" \
-    -p "$PORT:2560" -p "$MPORT:2561" \
+    -p "127.0.0.1:$PORT:2560" -p "127.0.0.1:$MPORT:2561" \
     -v "$WORK/hoike.toml:/etc/hoike/hoike.toml:ro" \
     -v "$WORK/bundles:/var/lib/hoike/bundles:ro" \
     -v "$WORK/state:/var/lib/hoike/state" \
@@ -177,7 +177,7 @@ $(docker logs "$NAME" 2>&1 | tail -20)"
 pass "the responder is running"
 
 # The revoked serial must come back REVOKED, through the image's own client.
-answer="$(docker run --rm --network host -v "$WORK:/w" "$IMAGE" query \
+answer="$(docker run --rm --network host -v "$WORK:/w:ro" "$IMAGE" query \
     --url "http://127.0.0.1:$PORT" \
     --cert /w/cert-0A.pem \
     --issuer /w/ca-cert.pem 2>&1)" || fail "query failed:
@@ -188,7 +188,7 @@ grep -q 'KeyCompromise' <<<"$answer" || fail "expected KeyCompromise, got:
 $answer"
 pass "revoked certificate answered REVOKED / KeyCompromise"
 
-good="$(docker run --rm --network host -v "$WORK:/w" "$IMAGE" query \
+good="$(docker run --rm --network host -v "$WORK:/w:ro" "$IMAGE" query \
     --url "http://127.0.0.1:$PORT" \
     --cert /w/cert-01.pem \
     --issuer /w/ca-cert.pem 2>&1)" || fail "query failed:
@@ -199,11 +199,12 @@ pass "good certificate answered GOOD"
 
 # /metrics answering with hoike_* series proves the `metrics` feature is in
 # the binary: a cargo-default build refuses metrics_listen at startup.
-series="$(curl -fsS "http://127.0.0.1:$MPORT/metrics" | grep -c '^hoike_' || true)"
+curl -fsS "http://127.0.0.1:$MPORT/metrics" > "$WORK/metrics"
+series="$(grep -c '^hoike_' "$WORK/metrics" || true)"
 [[ "$series" -gt 0 ]] || fail "/metrics returned no hoike_* series"
 pass "/metrics serving $series hoike_* series"
 
-curl -fsS "http://127.0.0.1:$MPORT/metrics" | grep -q '^hoike_requests_total' \
+grep -q '^hoike_requests_total' "$WORK/metrics" \
     || fail "no hoike_requests_total in /metrics"
 pass "request counters present"
 

@@ -1,4 +1,4 @@
-%global crate_version 0.2.0
+%global crate_version 0.3.0
 
 # hoike builds with the shipped feature set, not cargo's defaults: a plain
 # `cargo build --release` produces a responder with no management plane at all
@@ -20,8 +20,8 @@ License:        GPL-3.0-or-later
 URL:            https://github.com/czinda/hoike
 Source0:        %{url}/archive/v%{version}/%{name}-%{version}.tar.gz
 
-BuildRequires:  cargo >= 1.88
-BuildRequires:  rust >= 1.88
+BuildRequires:  cargo >= 1.89
+BuildRequires:  rust >= 1.89
 BuildRequires:  gcc
 BuildRequires:  cmake
 BuildRequires:  pkgconfig
@@ -128,7 +128,7 @@ install -Dpm 0644 deploy/grafana/hoike-dashboard.json \
 %{_bindir}/ahu
 
 %changelog
-* Tue Dec 16 2026 hoike maintainers <noreply@example.invalid> - 0.2.0-1
+* Wed Dec 16 2026 hoike maintainers <noreply@example.invalid> - 0.3.0-1
 - Initial reference spec. Builds with the shipped feature set
   (tls,metrics,pkcs11,dogtag-sync); embed-webui is omitted because it needs a
   Node toolchain in the build root.

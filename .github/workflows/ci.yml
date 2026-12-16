@@ -51,15 +51,22 @@ jobs:
       # Build the web UI first so the `embed-webui` feature (include_dir over
       # webui/dist) compiles against a real UI build, never a stale or empty
       # directory. The all-features clippy gate below depends on this output.
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 20
+          node-version: 24
           cache: npm
           cache-dependency-path: webui/package-lock.json
+      - name: Match release tag to workspace versions
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        run: |
+          set -euo pipefail
+          cargo metadata --locked --no-deps --format-version 1 |
+            jq -e --arg tag "$GITHUB_REF_NAME" 'all(.packages[]; ("v" + .version) == $tag)'
       - name: Build web UI
         working-directory: webui
         run: |
           npm ci --no-audit --no-fund
+          npm audit --audit-level=high
           npm exec tsc -- --noEmit
           npm run build
       - name: cargo check
@@ -203,9 +210,9 @@ jobs:
 
       # The embed-webui feature compiles webui/dist in via include_dir, so the
       # UI must be built before the binary, on every target.
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 20
+          node-version: 24
           cache: npm
           cache-dependency-path: webui/package-lock.json
       - name: Build web UI
@@ -398,8 +405,8 @@ jobs:
   release:
     name: Release
     runs-on: ubuntu-latest
-    needs: [check, test, build, enclave, deploy-assets]
-    if: startsWith(github.ref, 'refs/tags/v')
+    needs: publish-image
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     permissions:
       contents: write
     steps:
@@ -409,6 +416,7 @@ jobs:
 
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
+          pattern: hoike-*
           path: artifacts
 
       - name: Collect assets
@@ -416,7 +424,10 @@ jobs:
           mkdir -p release-assets
           find artifacts -name '*.tar.gz' -exec mv {} release-assets/ \;
           find artifacts -name '*.sha256' -exec mv {} release-assets/ \;
-          ls -lh release-assets/
+          cd release-assets
+          for target in x86_64-unknown-linux-gnu x86_64-unknown-linux-musl aarch64-unknown-linux-gnu aarch64-apple-darwin; do
+            sha256sum --check "hoike-${GITHUB_REF_NAME}-$target.tar.gz.sha256"
+          done
 
       - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
@@ -424,23 +435,69 @@ jobs:
           generate_release_notes: true
 
   # ──────────────────────────────────────────────
-  # 5. Container image (main + tags)
-  # ──────────────────────────────────────────────
+  # Build and execute the image without registry credentials, including on PRs.
   container:
-    name: Container Image
+    name: Container smoke and vulnerability scan
     runs-on: ubuntu-latest
-    needs: [check, test]
-    # Reachable since `push` covers main as well as tags; before that trigger
-    # fix this condition could only ever be true on a tag.
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - name: Build
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: Containerfile
+          push: false
+          load: true
+          tags: hoike:ci
+          labels: org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          platforms: linux/amd64
+
+      - name: Exercise the shipped image
+        run: ./scripts/container-smoke.sh hoike:ci
+      - name: Scan runtime OS packages
+        env:
+          TRIVY_VERSION: 0.77.0
+          TRIVY_SHA256: c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl --fail --silent --show-error --location --retry 3 -o trivy.tar.gz \
+            "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          echo "$TRIVY_SHA256  trivy.tar.gz" | sha256sum --check
+          tar -xzf trivy.tar.gz trivy
+          ./trivy image --image-src docker --scanners vuln --pkg-types os \
+            --severity HIGH,CRITICAL --exit-code 1 hoike:ci
+      - name: Save the tested image
+        if: github.event_name == 'push'
+        run: docker save -o "$RUNNER_TEMP/image.tar" hoike:ci
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: github.event_name == 'push'
+        with:
+          name: tested-image
+          path: ${{ runner.temp }}/image.tar
+          if-no-files-found: error
+          retention-days: 1
+
+  publish-image:
+    name: Publish tested image
+    runs-on: ubuntu-latest
+    needs: [check, test, build, enclave, deploy-assets, platform, audit, container]
     if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
     permissions:
       contents: read
       packages: write
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-
-      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
-
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: tested-image
+      - run: docker load -i image.tar
       - name: Log in to GHCR
         uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
@@ -459,42 +516,16 @@ jobs:
             type=semver,pattern={{major}}.{{minor}}
             type=sha
 
-      # Build into the local daemon first. Pushing straight from the builder
-      # publishes an image nobody has executed: the build stage's glibc and the
-      # distroless runtime's must agree, and when they drifted apart the image
-      # could not start at all while this job still reported success. Loading,
-      # smoke-testing and only then pushing is what makes that visible.
-      - name: Build
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
-        with:
-          context: .
-          file: Containerfile
-          push: false
-          load: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-          platforms: linux/amd64
-
-      - name: Smoke-test the image
-        run: |
-          set -euo pipefail
-          IMAGE=$(printf '%s\n' '${{ steps.meta.outputs.tags }}' | head -n1)
-          ./scripts/container-smoke.sh "$IMAGE"
-
-      # Pushes the exact image that was just smoke-tested, rather than letting
-      # the action re-export from cache: for a release gate, "these bytes
-      # answered a query" is worth more than the provenance attestation that
-      # build-push-action would add on its own push. Revisit if attestations
-      # become a requirement.
       - name: Push
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
         run: |
           set -euo pipefail
-          printf '%s\n' '${{ steps.meta.outputs.tags }}' | while read -r tag; do
+          while IFS= read -r tag; do
             [ -n "$tag" ] || continue
+            docker tag hoike:ci "$tag"
             docker push "$tag"
-          done
+          done <<< "$TAGS"
 
   # ──────────────────────────────────────────────
   # 6. Security audit (every event) + licence/bans policy
@@ -515,9 +546,7 @@ jobs:
       - name: Install cargo-audit and cargo-deny
         run: cargo install cargo-audit cargo-deny --locked
       # Vulnerabilities and yanked crates fail the build. Unmaintained-crate
-      # warnings do not: the one we carry (rustls-pemfile) reaches us only
-      # through axum-server and has no fixed upgrade, so `--deny warnings`
-      # here would be a permanently red gate rather than a signal.
+      # warnings remain visible until we migrate off axum-server 0.7.
       - name: Run audit
         run: cargo audit --deny unsound --deny yanked
       # Licence and duplicate-version policy — the workspace deliberately

@@ -1,0 +1,13 @@
+# Keep the build context limited to inputs used by Containerfile.
+**
+!Cargo.toml
+!Cargo.lock
+!rust-toolchain.toml
+!crates/
+!crates/**
+!webui/
+!webui/**
+webui/node_modules/
+webui/dist/
+**/.env*
+**/.git
