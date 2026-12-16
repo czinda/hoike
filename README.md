@@ -67,30 +67,84 @@ library-level `MmapBundle` reader for it; the current serving path loads
 bundles into memory and binary-searches the index there — `mmap` is not yet
 deployed in the serving hot path.
 
+Each generation carries a `bundle_id`: a UUIDv7 assigned by the signer, so
+identities sort by production time. It appears in `ahu inspect`, in the
+`signer_generation` and `bundle_install` audit events, in
+`GET /api/admin/bundles` and in the web UI's bundle table — enough to tie a
+served response back to the production run that made it. A bundle materialized
+by `ahu apply` gets its own identity derived from the delta chain it replayed,
+so it is never confused with its base.
+
 See [`ahu-format-spec.md`](ahu-format-spec.md) for the full specification.
 
 ## Building from source
 
 Install a C compiler, CMake and pkg-config as well as the repository Rust
-toolchain. The signing crate uses AWS-LC for RSA CRL verification, including
+toolchain. To build the embedded web UI, use Node.js 24 LTS (24.12 or later)
+and npm. The signing crate uses AWS-LC for RSA CRL verification, including
 builds without TLS. On Debian-based builders these packages are
 `build-essential cmake pkg-config`.
 
-```bash
-cargo build --release
+**Every crate defaults to `features = []`.** A plain `cargo build --release`
+produces a responder with no management plane at all: no admin or metrics TLS,
+no `/metrics`, no directory source, no HSM support and no web UI. That is the
+right default for a library build and the wrong one for a deployment, so build
+with the feature set you intend to run.
 
-# With PKCS#11 HSM support (requires PKCS#11 C library at link time)
-cargo build --release --features pkcs11
+```bash
+# Build the web UI first — the embed-webui feature compiles webui/dist into
+# the binary, and a missing or stale dist silently ships an empty UI.
+(cd webui && npm ci --no-audit --no-fund && npm run build)
+
+# The shipped feature set (matches RELEASE_FEATURES in CI and the container
+# image). PKCS#11 links against the host's PKCS#11 library at load time, not
+# build time, so this builds without an HSM present.
+cargo build --release --features tls,metrics,pkcs11,dogtag-sync,embed-webui
+
+# Minimal responder: serves pre-signed bundles over plain OCSP and nothing
+# else. `hoike check` refuses a config whose features this build lacks.
+cargo build --release
 ```
 
-Binaries:
-- `target/release/hoike` — the OCSP responder (~8 MB)
-- `target/release/ahu` — bundle inspection and management tool (~1 MB)
+| Feature | Without it |
+|---------|------------|
+| `tls` | `admin_tls` / `metrics_tls` are refused at startup — management traffic has no trusted path (FTP_TRP.1) |
+| `metrics` | `metrics_listen` is refused at startup; no `/metrics` endpoint |
+| `dogtag-sync` | No 389 DS source, no issuance mirror, no `authoritative-complete` scopes |
+| `pkcs11` | No HSM key custody; file or demo keys only |
+| `embed-webui` | No built-in admin UI (`server.webui.static_dir` can still serve one) |
+
+Binaries (release profile, stripped, x86-64 Linux):
+
+| | Default features | Shipped feature set |
+|---|---|---|
+| `target/release/hoike` | ~12 MB | ~16 MB |
+| `target/release/ahu` | ~3 MB | ~3 MB |
 
 Running tests:
 
 ```bash
 cargo test --workspace
+cargo test --workspace --features tls,metrics,pkcs11,dogtag-sync
+```
+
+These are overlapping configurations, not two independent suites. Supply-chain
+checks run the same way CI runs them:
+
+```bash
+cargo audit --deny unsound --deny yanked
+cargo deny check licenses bans sources
+```
+
+The air-gapped deployment path has its own end-to-end test, run by both
+pipelines and by hand. It generates a CA, signs a sealed bundle, carries one
+file across a simulated gap, installs it with `hoike import`, serves from it
+and queries it — with no admin plane, no metrics listener, no revocation
+source and no gossip:
+
+```bash
+cargo build --release --bin hoike --bin ahu
+./scripts/enclave-smoke.sh
 ```
 
 The October 2026 audit remediation is closed out in
@@ -124,12 +178,33 @@ hoike serve --config hoike.toml
 # Validate configuration before deploying
 hoike check --config hoike.toml
 
-# Query a running responder
-hoike query --url http://localhost:2560 --serial 0A1B2C --issuer-name-b64 ... --issuer-key-b64 ...
+# Query a running responder (the certificate supplies the serial, the issuer
+# certificate both issuer hashes)
+hoike query --url http://localhost:2560 --cert leaf.pem --issuer ca.pem
 
 # Query with post-quantum algorithm preference
-hoike query --url http://localhost:2560 --serial 0A1B2C --issuer-name-b64 ... --issuer-key-b64 ... --prefer ml-dsa-87
+hoike query --url http://localhost:2560 --cert leaf.pem --issuer ca.pem --prefer ml-dsa-87
 ```
+
+## Deployment
+
+Reference packaging lives in [`deploy/`](deploy/): hardened systemd units for
+the edge, signer and combined profiles (exposure 1.1 / 1.5 under
+`systemd-analyze security`, gated in CI), an RPM spec, a two-tier compose
+example, Prometheus alerting rules with promtool unit tests, and a Grafana
+dashboard. [`deploy/README.md`](deploy/README.md) explains what each file is
+and what has not been qualified.
+
+A container image is published to `ghcr.io/czinda/hoike` on a push to `main` or
+a `v*` tag, built from `Containerfile` with the shipped feature set,
+`linux/amd64` only. It runs as `nonroot` (uid 65532), so volumes it writes must
+be owned by that uid. `scripts/container-smoke.sh` runs the built image — signs
+a bundle with it, serves it, reads back REVOKED and GOOD, scrapes `/metrics` —
+between build and push, so an image that cannot start is caught on the build.
+
+Operational procedure — first start, publishing a generation, key rotation,
+backup and restore, and what to do when an alert fires — is
+[`docs/operations.md`](docs/operations.md).
 
 ## CLI reference
 
@@ -142,7 +217,7 @@ hoike query --url http://localhost:2560 --serial 0A1B2C --issuer-name-b64 ... --
 | `hoike check --config PATH` | Read-only config and bundle trust checks; report cert expiry |
 | `hoike sign --ca LABEL --crl FILE [OPTIONS]` | Produce a signed ahu bundle from a CRL |
 | `hoike import --bundle PATH --ca LABEL --config PATH` | Offline authenticated installation into the selected CA destination (fails while a server holds the writer lock) |
-| `hoike query --url URL --serial HEX [OPTIONS]` | Query a running OCSP responder |
+| `hoike query --url URL [--cert FILE] --issuer FILE` | Query a running OCSP responder |
 
 **`hoike sign` options:**
 - `--signing-key PATH`: PKCS#8 PEM or DER signing key file (mutually exclusive with `--demo-key`)
@@ -158,6 +233,22 @@ hoike query --url http://localhost:2560 --serial 0A1B2C --issuer-name-b64 ... --
 - `--seal-cert PATH`: PEM or DER seal certificate matching the seal key
 - `--dual-alg ALG`: produce a dual-algorithm bundle (e.g. `ml-dsa-87`) alongside the classical `--sig-alg`
 - `--pq-signing-key PATH`: PKCS#8 PEM or DER PQ signing key file (for `--dual-alg`)
+
+**`hoike query` options:**
+- `--cert PATH`: subject certificate (PEM or DER) — supplies the serial number
+- `--issuer PATH`: issuing CA certificate (PEM or DER) — supplies both issuer
+  hashes, derived exactly as the signer derives them (subject DER, raw SPKI bits)
+- `--serial HEX`: serial number, if no `--cert` is given (or as a cross-check
+  against one: a disagreement is an error)
+- `--issuer-name-b64` / `--issuer-key-b64`: pre-extracted CertID parameters, for
+  cases where no issuer certificate is at hand; mutually exclusive with
+  `--issuer`
+- `--prefer`: comma-separated signature-algorithm preference (RFC 6960 §4.4.7.1)
+
+Given both `--cert` and `--issuer`, the query is refused if the issuer did not
+issue the certificate — the responder would answer `unauthorized` for that pair
+with nothing to say why. The derived issuer name and key hashes are printed, so
+a failing query can be compared against `ahu inspect`'s CA scopes directly.
 
 File-key signing requires a complete persistent seal pair: provide both
 `--seal-key` and `--seal-cert` or neither. A half-configured pair is always an
@@ -406,6 +497,9 @@ base_dn = "ou=certificateRepository,ou=ca,o=example-ca"
 bind_dn = "cn=hoike-sync,ou=services,dc=example,dc=com"
 bind_password_env = "HOIKE_LDAP_PASSWORD"
 tls = "ldaps"                 # "ldaps" | "starttls" | "none" (default)
+                              # Set it explicitly — see the note below; the
+                              # permissive default is a compatibility wart,
+                              # not a recommendation.
 
 feed = "changelog"            # changelog (default) | timestamp | syncrepl | fullpoll
 reconcile_secs = 86400        # timestamp feed: delete-visibility bound, required
@@ -415,6 +509,19 @@ mirror_backend = "sqlite"     # sqlite (default) | postgres | mariadb
 # mirror_dsn_env = "HOIKE_MIRROR_DSN"   # postgres/mariadb only: NAME of the env
                                         # var holding the DSN — never the DSN itself
 ```
+
+> **`tls` defaults to `"none"`, and that default is inconsistent with the rest
+> of the tree.** With `tls` unset, the directory bind password crosses the
+> network in cleartext. Every other transport added since requires an explicit
+> decision — cleartext forwarding needs `forward_insecure`, and the SQL mirror
+> backends need `sslmode=disable` / `ssl-mode=DISABLED` spelled out and warn
+> loudly at open. The LDAP path kept a permissive default for backward
+> compatibility with configurations written before those gates existed.
+> Set `tls = "ldaps"` or `tls = "starttls"` on anything but a loopback
+> directory; with `starttls` the upgrade completes *before* the bind, so the
+> password is never sent in the clear. Making `"none"` an explicit opt-in is a
+> breaking configuration change and is tracked as a decision for the next
+> release, not applied silently here.
 
 Feed semantics and delete visibility:
 
@@ -542,10 +649,10 @@ changes, regression evidence, migration requirements, and remaining release gate
 |--|-------|--------|
 | **M0** | `ahu` crate: read, write, verify, CLI | Done |
 | **M1** | Single-CA edge server: GET/POST, RFC 9919 headers | Done |
-| **M2** | Signer tier: CRL adapter, ECDSA/ML-DSA signing, batch production | Done |
+| **M2** | Signer tier: CRL adapter, ECDSA/ML-DSA signing, batch production | Done — full generations only; delta production is not implemented |
 | **M3** | Multi-CA routing, nonce policies (ignore/forward/live), combined mode | Done |
 | **M4** | Gossip (SWIM/foca), enclave import, anti-rollback persistence | Done |
-| **M5** | ML-DSA-44/65/87, batching benchmarks, RFC 9919/9654 conformance suite | Done |
+| **M5** | ML-DSA-44/65/87, batching benchmarks, RFC 9919/9654 conformance suite | Done — the batching benchmark exists as an example; no bucket-size config and no published curve |
 | **Post** | CMS seal, PKCS#11 HSM, delegated cert, key rotation, 389 DS syncrepl | Done |
 | **Ops** | On-demand signing API, Prometheus `/metrics` + audit log, gossip fleet view (members + generation propagation), ahu diff/extract/apply over admin API + web UI | Done |
 | **Mirror** | SQL issuance mirror (SQLite default; PostgreSQL/MariaDB feature-gated), dogtag change feeds (changelog/timestamp/syncrepl/fullpoll), serials query API | Done |
@@ -588,6 +695,22 @@ changes, regression evidence, migration requirements, and remaining release gate
   contiguity, `modifyTimestamp` formats) and the SQL backends' behavior against live
   databases are not established by the feature-enabled test suite. Lab-qualify the
   chosen feed and backend before relying on them.
+- **Delta bundles are read-only — nothing here produces one** — the `ahu`
+  format defines deltas and `ahu apply` materializes them, but no hoike code
+  path emits a delta bundle: `hoike sign` has no `--delta`, and
+  `urgent_revocation` triggers an off-cycle *full* generation plus a gossip
+  notice. The design's `[--full|--delta]` CLI and "full and delta generations"
+  milestone describe an intent, not shipped behaviour.
+- **No signer election** — one active signer per CA is an operational
+  convention, not an enforced one. There is no lease, fencing token or
+  automatic failover; the `.writer.lock` below bounds writers on one host
+  only. Signer failover is a manual procedure.
+- **CRL sources read a local file, not a URL** — `[ca.source] type = "crl"`
+  takes `path`, and there is no HTTP(S) retrieval. Fetching and rotating the
+  CRL is the operator's job (cron, systemd timer, or a distribution hook).
+- **Revocation source adapters** — CRL file and 389 DS (syncrepl/changelog/
+  timestamp/fullpoll) only. The Dogtag/RHCS REST, akamu and generic SQL
+  adapters named in the design are not implemented.
 - **Serving profile** — only full, uncompressed bundles are admitted. Deltas,
   tombstones, Zstd compression, and nonempty delta-chain metadata are ahu
   *format* features the serving path rejects at admission; runtime delta

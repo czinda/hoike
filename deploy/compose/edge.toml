@@ -1,0 +1,31 @@
+# Keyless edge for the compose reference. It mounts the bundles volume
+# read-only, holds no signing key and no seal key, and admits a generation
+# only if its CMS seal verifies against the pinned signer certificate.
+#
+# Both edges use this same file. Their state directories are separate
+# volumes: the writer lock is per state directory, and two responders sharing
+# one would fight over it.
+
+[server]
+mode = "edge"
+listen = "0.0.0.0:2560"
+max_request = 8192
+# Uncomment with a metrics-enabled build to scrape this node. The container
+# image is built with the shipped feature set, so the feature is present.
+# metrics_listen = "0.0.0.0:2561"
+
+[storage]
+bundle_dir = "/var/lib/hoike/bundles"
+state_db = "/var/lib/hoike/state"
+# A certificate, not a key. This is the whole trust input the edge needs:
+# whatever the signer sealed with this certificate is admissible, and
+# nothing else is.
+seal_signer_pins = ["/etc/hoike/seal-cert.pem"]
+
+[[ca]]
+label = "demo-ca"
+# `ignore`: answer nonce-bearing requests from the pre-signed generation,
+# discarding the nonce (RFC 9919 §3.2.1). A keyless edge cannot do otherwise
+# without forwarding to a signer.
+nonce_policy = "ignore"
+completeness = "partial"

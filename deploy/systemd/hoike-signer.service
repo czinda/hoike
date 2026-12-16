@@ -1,0 +1,91 @@
+[Unit]
+# Signer tier: holds the OCSP signing key and the seal key, reads a revocation
+# source, and writes sealed ahu bundles. It does not have to answer OCSP
+# requests at all — `mode = "signer"` produces generations and nothing else.
+Description=hoike OCSP signer
+Documentation=https://github.com/czinda/hoike
+After=network-online.target
+Wants=network-online.target
+
+# Restart rate limit (a [Unit] setting, not [Service]): enough to ride out a
+# transient problem, past which an operator must look — serving a stale
+# generation, or not serving at all, is a decision a human makes.
+StartLimitIntervalSec=600
+StartLimitBurst=5
+
+[Service]
+Type=exec
+User=hoike
+Group=hoike
+ExecStart=/usr/bin/hoike serve --config /etc/hoike/signer.toml
+KillSignal=SIGTERM
+TimeoutStopSec=60
+Restart=on-failure
+RestartSec=10s
+
+StateDirectory=hoike
+StateDirectoryMode=0700
+ConfigurationDirectory=hoike
+WorkingDirectory=/var/lib/hoike
+UMask=0077
+
+# The LDAP bind password and any PKCS#11 PIN come from the environment, not
+# from the configuration file. Keep this file 0600 and owned by root:
+#   HOIKE_LDAP_BIND_PASSWORD=…
+#   HOIKE_PKCS11_PIN=…
+# and name the variables in `bind_password_env` / `signing_key.pin_env`.
+EnvironmentFile=-/etc/hoike/signer.env
+
+# ── Hardening ───────────────────────────────────────────────────────
+# Looser than the edge in exactly three places, each because the signer's job
+# requires it: it writes bundles, it may open an HSM device, and (with
+# `rotation_command`) it may execute a configured helper.
+#   systemd-analyze security --offline=true hoike-signer.service
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+PrivateTmp=yes
+PrivateMounts=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectProc=invisible
+ProcSubset=pid
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources @obsolete
+RemoveIPC=yes
+
+# Key material: readable, never writable, and nothing else under /etc/hoike
+# needs to be. Keep the files 0400 hoike:hoike.
+ReadOnlyPaths=/etc/hoike
+# The signer writes each generation here; the edges read it.
+ReadWritePaths=/var/lib/hoike
+
+# ── PKCS#11 / HSM ───────────────────────────────────────────────────
+# A token needs the module, its sockets and often a USB or PCI device, so
+# PrivateDevices=yes is NOT set here. Grant only what the token needs, e.g.
+# for SoftHSM:
+#   ReadWritePaths=/var/lib/softhsm
+# and for a smartcard daemon:
+#   DeviceAllow=/dev/bus/usb rw
+# Without PKCS#11, add PrivateDevices=yes and drop the lines above.
+
+# ── Key rotation helper ─────────────────────────────────────────────
+# `rotation_command` runs as this unit's user with this unit's confinement.
+# A helper that needs more (writing outside /var/lib/hoike, say) belongs in
+# its own unit triggered by the audit log, not in a widened sandbox here.
+
+[Install]
+WantedBy=multi-user.target

@@ -177,39 +177,28 @@ services:
         condition: service_healthy
     volumes:
       - ./fixtures:/demo/fixtures:ro
-      - ./scripts:/demo/scripts:ro
     command:
       - sh
       - -c
       - |
         set -e
         echo "=== Demo Client: Querying hoike OCSP responders ==="
-        # Derive the exact CertID preimages hoike sign used. These must be the
-        # byte-exact SHA-256 preimages or every lookup misses. The runtime image
-        # has openssl but no python, so we cannot reuse scripts/extract-certid-params.py.
-        #   NAME = DER of the certificate subject Name. Within the TBSCertificate the
-        #   bare d=2 SEQUENCEs are always [sigAlg, issuer, validity, subject, SPKI]
-        #   (extensions hang off a tagged [3] wrapper, not a bare SEQUENCE), so the
-        #   subject is the second-to-last — offset-free, no magic constant.
-        #   KEY = the X9.62 uncompressed point: the trailing 65 bytes of the P-256 SPKI.
-        SUBJ_OFF=$$(openssl asn1parse -in /demo/fixtures/ca-cert.pem | awk '/d=2/ && /cons/ && /SEQUENCE/ {gsub(/:.*/,"",$$1); o[n++]=$$1} END{print o[n-2]}')
-        openssl asn1parse -in /demo/fixtures/ca-cert.pem -strparse "$$SUBJ_OFF" -out /tmp/issuer-name.der -noout
-        ISSUER_NAME_B64=$$(base64 -w0 < /tmp/issuer-name.der)
-        ISSUER_KEY_B64=$$(openssl x509 -in /demo/fixtures/ca-cert.pem -pubkey -noout | openssl ec -pubin -outform DER 2>/dev/null | tail -c 65 | base64 -w0)
-        echo "Issuer name (b64): $$ISSUER_NAME_B64"
-        echo "Issuer key  (b64): $$ISSUER_KEY_B64"
+        # No CertID preimage extraction: `hoike query` derives both issuer
+        # hashes from the CA certificate, with the same rules the signer uses
+        # (subject DER + raw SPKI bits). The openssl asn1parse dance this
+        # replaced had to reproduce those byte-exact preimages by hand.
         echo ""
         echo "=== Query 1: GOOD certificate (serial 01) from ECDSA edge ==="
-        /usr/local/bin/hoike query --url http://edge-ecdsa:2560 --serial 01 --issuer-name-b64 "$$ISSUER_NAME_B64" --issuer-key-b64 "$$ISSUER_KEY_B64"
+        /usr/local/bin/hoike query --url http://edge-ecdsa:2560 --cert /demo/fixtures/cert-01.pem --issuer /demo/fixtures/ca-cert.pem
         echo ""
         echo "=== Query 2: REVOKED certificate (serial 0A) from ECDSA edge ==="
-        /usr/local/bin/hoike query --url http://edge-ecdsa:2560 --serial 0A --issuer-name-b64 "$$ISSUER_NAME_B64" --issuer-key-b64 "$$ISSUER_KEY_B64"
+        /usr/local/bin/hoike query --url http://edge-ecdsa:2560 --cert /demo/fixtures/cert-0A.pem --issuer /demo/fixtures/ca-cert.pem
         echo ""
         echo "=== Query 3: UNKNOWN certificate (serial FF) from ECDSA edge ==="
-        /usr/local/bin/hoike query --url http://edge-ecdsa:2560 --serial FF --issuer-name-b64 "$$ISSUER_NAME_B64" --issuer-key-b64 "$$ISSUER_KEY_B64" || true
+        /usr/local/bin/hoike query --url http://edge-ecdsa:2560 --serial FF --issuer /demo/fixtures/ca-cert.pem || true
         echo ""
         echo "=== Query 4: GOOD certificate from ML-DSA edge with PQ preference ==="
-        /usr/local/bin/hoike query --url http://edge-mldsa:2561 --serial 01 --issuer-name-b64 "$$ISSUER_NAME_B64" --issuer-key-b64 "$$ISSUER_KEY_B64" --prefer ml-dsa-65,ecdsa-p256
+        /usr/local/bin/hoike query --url http://edge-mldsa:2561 --cert /demo/fixtures/cert-01.pem --issuer /demo/fixtures/ca-cert.pem --prefer ml-dsa-65,ecdsa-p256
         echo ""
         echo "=== Demo complete! ==="
         echo "Notice: Edge nodes hold NO signing keys — only sealed .ahu bundles."

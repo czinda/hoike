@@ -1,3 +1,6 @@
+**/.env*
+webui/dist/
+webui/node_modules/
 target/
 .git/
 .github/

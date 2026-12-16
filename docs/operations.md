@@ -1,0 +1,730 @@
+# Operating hoike
+
+A runbook for the people who install, watch and recover a hoike deployment.
+It assumes no Rust. Everything here is a command you run, a file you look at,
+a metric you alert on, or a number you plan capacity with.
+
+Companion documents:
+
+- `deploy/README.md` — the shipped units, RPM spec, compose example and
+  Prometheus/Grafana assets, with install commands.
+- `README.md` — CLI reference, every configuration key, the admin route table.
+- `hoike-design.md` — the target architecture, including parts not yet built.
+
+Everything below was exercised against the binaries in this tree. Where a
+number is measured, the measurement conditions are stated; where something is
+untested, it says so.
+
+---
+
+## 1. The one number: the signer outage budget
+
+If you remember one thing, remember this. A hoike edge serves pre-signed
+responses. It keeps answering correctly while those responses are still inside
+their validity window, whether or not the signer is alive. So:
+
+```
+signer outage budget  =  validity_secs  −  batch_interval
+```
+
+With the defaults (`validity_secs = 86400`, `batch_interval = 3600`) the budget
+is **82 800 seconds — 23 hours**. That is how long the signer, the CA database,
+the directory server and the operator can all be unavailable before relying
+parties start seeing expired responses.
+
+Three corrections to that figure in practice:
+
+| Factor | Effect |
+|---|---|
+| `jitter_secs` (default 7200) | Randomised, *added* to `nextUpdate` so a fleet does not expire in lockstep. It only ever extends the window, so the budget above is the floor, not the average. Confirm with `ahu inspect`: `next_update_max − next_update_min` equals `jitter_secs`. |
+| The source's own `nextUpdate` | A bundle's window is capped by the CRL's (or directory snapshot's) own `nextUpdate`. A CRL issued with a 6-hour `nextUpdate` caps your budget at 6 hours regardless of `validity_secs`. |
+| `max_age_fraction` (default 0.5) | Downstream HTTP caches are told to hold a response for half its validity. It does not change the budget, but it does mean a client may serve a cached response for up to that long after you publish a correction. |
+
+Widening the budget means raising `validity_secs`, which lengthens the window
+during which a freshly revoked certificate can still be answered `good` by a
+response that was signed before the revocation. `urgent_revocation = true`
+(the default) is the mitigation: the signer produces an off-cycle bundle as
+soon as it sees a new revocation rather than waiting for the next
+`batch_interval`. Pick `validity_secs` for your outage tolerance and rely on
+urgent production for revocation latency; do not try to make `validity_secs`
+small enough to serve as a revocation deadline.
+
+Write the computed budget for your deployment into your own runbook and alert
+on `hoike_bundle_next_update_seconds` crossing a fraction of it
+(`HoikeBundleExpiringSoon` ships with a 4-hour threshold — retune it).
+
+---
+
+## 2. Topologies
+
+| Profile | `server.mode` | Holds keys | Revocation source | Management plane | Use when |
+|---|---|---|---|---|---|
+| Combined | `combined` | yes | yes | usually | One host, small CA, lab, or the simplest production start. |
+| Signer | `signer` | yes | yes | yes | Separate signing tier: one (or a standby pair) per CA, firewalled away from relying parties. |
+| Edge | `edge` | **no** | no | optional | Horizontally scaled serving. Add and remove instances freely; they hold no secrets. |
+| Enclave | `edge` | no | no | **no** | Air-gapped serving. Bundles arrive by hand; no admin listener, no metrics listener, no gossip, no forwarding. |
+
+The signer/edge split is the reason this software exists: the edge tier is
+keyless, so an edge host compromise yields no signing capability. Keep it that
+way — an edge needs `bundle_dir` (read-only is fine) and its own state
+directory, nothing else.
+
+`deploy/systemd/` ships a hardened unit per profile and `deploy/README.md`
+gives the install commands and the measured `systemd-analyze security`
+exposure scores. The container image (`ghcr.io/czinda/hoike`) runs as
+`nonroot:nonroot`, **uid 65532**: every volume the responder writes, the state
+directory above all, must be writable by that uid or the first write fails with
+`Permission denied (os error 13)`. Only port 2560 is exposed; publish the admin
+and metrics listeners yourself, on a private interface.
+
+How a bundle gets from signer to edge is your choice and hoike does not do it
+for you: a shared read-only volume, `rsync`, an artifact store, or a USB stick.
+Automatic pull-on-announce over gossip is in the design document and is **not
+implemented** — receiving a generation announcement records it in the fleet
+table and nothing more.
+
+---
+
+## 3. What lives where
+
+### Bundle directory
+
+```
+<storage.bundle_dir>/<ca.label>.ahu
+```
+
+That filename is a convention the server depends on, not a hint. Each
+configured `[[ca]]` block makes the server look for exactly
+`bundle_dir/<label>.ahu` unless that CA block overrides the path. Publishing
+`demo-ca-2026-12-16.ahu` into the bundle directory does nothing; the signer
+writes, and the edge reads, `demo-ca.ahu`. Keep your dated archive somewhere
+else and publish by atomic rename onto the conventional name.
+
+### State directory
+
+`storage.state_db` names a *directory*:
+
+```
+<storage.state_db>/
+├── state.json              anti-rollback descriptor
+├── .writer.lock            OS advisory exclusive lock (never delete)
+├── generations/
+│   └── <64-hex>.ahu        immutable committed snapshot; name = SHA-256 of the bundle bytes
+└── mirror/                 signer only, 389 DS feeds only
+    └── <label>.sqlite3     SQL issuance mirror (default SQLite backend)
+```
+
+`state.json` holds three maps:
+
+- `high_water_marks` — the highest epoch admitted per `producer:issuer_key_hash`
+  scope. This is the anti-rollback memory.
+- `manifest_digests` — the last manifest digest per scope, which is what makes
+  a fork detectable.
+- `active_bundles` — label → path of the committed snapshot currently being
+  served.
+
+The snapshot paths in `active_bundles` are resolved from `storage.state_db`, so
+a relative `state_db` yields paths relative to the working directory. Keep
+`state_db` absolute in production — `/var/lib/hoike/state` is both the built-in
+default and what the shipped units and RPM template use — and restore backups
+to the same path.
+
+Give the state directory a path of its own. `hoike init-state` refuses a
+directory that contains anything other than `.writer.lock`, because every other
+entry is potential recovery material:
+
+```
+refusing to initialize state in /var/lib/hoike: directory already contains
+'bundles' — restore state and recovery material together instead of
+re-initializing
+```
+
+So `state_db = "/var/lib/hoike"` with `bundle_dir = "/var/lib/hoike/bundles"`
+cannot be initialised at all. Nest neither inside the other.
+
+Obsolete snapshots are deleted when a new generation commits, so
+`generations/` normally holds one file per active CA. Expect the state
+directory to be roughly the size of your bundles.
+
+**One writer per state directory.** `serve`, `init-state` and `import` each
+hold an exclusive `flock` on `.writer.lock` for their whole lifetime. A second
+writer fails immediately and says so:
+
+```
+Writer lock:  FAIL — state directory lock error: another writer process holds
+the state directory lock /var/lib/hoike/state/.writer.lock — one writer per
+state directory; stop the other process before restarting
+```
+
+Two caveats. The lock is advisory and kernel-held, so the file's *presence* is
+not the lock — never "clean up" `.writer.lock`, because removing a live inode
+lets a second writer create a fresh unlocked one and bypass exclusion. And
+`flock` bounds writers **on one host only**: it gives you nothing against two
+hosts mounting the same state directory over NFS. Do not share a state
+directory between hosts. Each edge gets its own.
+
+### Configuration
+
+`/etc/hoike/hoike.toml` in the shipped layout, `--config` elsewhere. The
+shipped RPM template deliberately does not start: it has no CA scope, so
+`hoike check` fails until you add one.
+
+---
+
+## 4. Bringing a CA online
+
+1. **Initialise state.** State is never created implicitly:
+
+   ```bash
+   hoike init-state --config /etc/hoike/hoike.toml
+   ```
+
+   Starting `serve` against an uninitialised directory fails with
+   *"State is never created implicitly; run `hoike init-state`"*. This is
+   deliberate: an implicitly created state directory would be an implicitly
+   reset anti-rollback high-water mark.
+
+2. **Provision trust.** For a signer: `issuer_cert` (independently obtained —
+   never taken from the CRL), the signing key (`signing_key.type = "file"` with
+   a `path`, or `"pkcs11"`), and a seal key/certificate pair distinct from the
+   signing key. For an edge: `seal_signer_pins` (exact signer certificates) or
+   `seal_trust_anchors`, plus `seal_authorizations` if you want to restrict
+   which producer may claim which CA scope. With no configured trust there is
+   no authenticated admission — do not treat certificates embedded in a bundle
+   as trust anchors.
+
+3. **Check the configuration.**
+
+   ```bash
+   hoike check --config /etc/hoike/hoike.toml
+   ```
+
+   It validates config, reports the effective trusted-channel posture, loads
+   each configured bundle and reports its seal trust — without touching state.
+
+4. **Produce or install the first bundle.** Signer:
+
+   ```bash
+   hoike sign --ca demo-ca --crl /var/lib/pki/demo.crl --issuer /etc/pki/demo-ca.der \
+     --signing-key /etc/hoike/ocsp-key.p8 \
+     --seal-key /etc/hoike/seal-key.p8 --seal-cert /etc/hoike/seal-cert.pem \
+     -o /var/lib/hoike/bundles/demo-ca.ahu
+   ```
+
+   Enclave edge (offline, server stopped):
+
+   ```bash
+   hoike import --bundle /media/transfer/demo-ca.ahu --ca demo-ca --config /etc/hoike/hoike.toml
+   ```
+
+5. **Start and verify.**
+
+   ```bash
+   systemctl start hoike-signer      # or hoike-edge / hoike-combined
+   hoike query --url http://127.0.0.1:2560 --cert /etc/pki/leaf.pem --issuer /etc/pki/demo-ca.pem
+   ```
+
+### Two things that surprise operators on day one
+
+**`hoike check` fails until a generation exists.** The bundle stage reports
+`FAIL — configuration error: reading bundle bundles/demo-ca.ahu: ... No such
+file or directory` and the command exits 1. That is correct — there is nothing
+to serve — but it means `hoike check` is not usable as a liveness probe on a
+cold volume without a start period. The shipped compose example gates its edges
+on a signer healthcheck with `start_period: 30s` and `retries: 6` for exactly
+this reason.
+
+**A CRL-backed signer with no good-serial list can only answer `revoked` or
+`unauthorized`.** A CRL enumerates revocations, not issuances: it cannot tell
+hoike that serial `01` was ever issued. There is no `good_serials`
+configuration key — only the `--good-serials` CLI flag, taking a file of hex
+serials. Without it, a `partial`-completeness scope answers `unauthorized`
+(RFC 9919 §3.2.3) for every serial that is not on the CRL, including every
+valid certificate you have issued. Either supply `--good-serials`, or use a
+source that knows about issuance (the 389 DS feeds, which populate the SQL
+issuance mirror). Operators who see `unauthorized` for a certificate they know
+is good should check this first.
+
+A related trap: a serial that appears in *both* the CRL and `--good-serials`
+produces two entries with the same CertID. `hoike sign` writes that bundle
+without complaint; the server rejects it at load with
+`bundle error: duplicate entry key at index N: <hex>`. Filter your good-serial
+list against the CRL before signing.
+
+---
+
+## 5. Steady state
+
+**Signer / combined.** Every `batch_interval` seconds the signer reads the
+revocation source, derives the next epoch, produces `<label>.ahu`, commits a
+snapshot and hot-reloads its own router. With `urgent_revocation = true` a
+newly seen revocation triggers an off-cycle pass for that scope alone. Each
+pass logs `signer_generation` on the `audit` target with the CA label, epoch,
+entry count and `bundle_id`, and records
+`hoike_signer_generation_duration_seconds`.
+
+You can also produce on demand through the admin plane:
+`POST /api/admin/sign/{label}` or `POST /api/admin/sign`. Both share the
+background loop's signer mutex, so epoch derivation never races.
+
+**Edge.** Serving-only modes poll the bundle directory every **15 seconds** and
+hot-reload. The interval is `HOIKE_RELOAD_INTERVAL_SECS` in the service
+environment (any positive integer; invalid or zero falls back to 15). Each poll
+re-reads and re-verifies the whole bundle, seal included — at 25 MB that is
+about 100 ms of CPU every 15 seconds, so raise the interval for very large
+bundles. A failed reload logs a warning, increments
+`hoike_bundle_load_failures_total`, and **keeps serving the previous
+generation**; it never degrades to serving nothing.
+
+For an immediate pickup instead of waiting out the poll, call
+`POST /api/admin/bundles/reload` (minimum role Operator).
+
+**Every bundle has an identity.** Since this release each produced bundle
+carries a UUIDv7 `bundle_id`, visible in `ahu inspect`, in the
+`signer_generation` / `bundle_install` audit events, in
+`GET /api/admin/bundles`, and in the web UI's bundle table. Quote it when
+correlating a signer pass with what an edge is serving — it is more precise
+than an epoch number, which only orders generations within a scope.
+
+---
+
+## 6. Monitoring
+
+`deploy/prometheus/hoike.rules.yml` ships 17 alerts with promtool unit tests
+(`deploy/prometheus/tests/`), and `deploy/grafana/hoike-dashboard.json` is a
+reference dashboard. The `for:` durations and thresholds are calibrated for a
+24-hour validity window with a 1-hour batch interval; retune them to your own
+numbers before deploying.
+
+Metrics require a build with the `metrics` feature and a configured
+`server.metrics_listen`. Configuring `metrics_listen` without the feature is
+refused at startup rather than silently ignored.
+
+| Alert | Severity | What it means | First action |
+|---|---|---|---|
+| `HoikeResponderDown` | critical | The scrape target is gone. | Check the unit; relying parties are now failing open or closed depending on their policy. |
+| `HoikeBundleExpired` | critical | `next_update_seconds <= 0`. Responses are past `nextUpdate`. | Treat as an outage. Publish a fresh generation; see §7. |
+| `HoikeBundleRollbackRejected` | critical | An older or implausibly advanced epoch was offered and refused. | Never "fix" by resetting state. See §7 (`rollback`). |
+| `HoikeBundleForkRejected` | critical | A bundle's `prev_manifest_digest` does not match what this host last admitted — two divergent signing chains for one scope. | Stop publishing from the second signer before anything else. See §7 (`fork`). |
+| `HoikeBundleExpiringSoon` | warning | Under 4 hours of window left. | The signer has been down for most of its budget. Fix the signer or publish manually. |
+| `HoikeBundleStale` | warning | The served bundle is older than 48 hours. | A bundle that is old but still valid; the signer stopped. |
+| `HoikeEpochNotAdvancing` | warning | `hoike_bundle_epoch` flat for an hour. | Signer loop alive but producing nothing — check the revocation source. |
+| `HoikeBundleLoadFailing` | warning | Load failures for a reason other than rollback/fork. | See §7. |
+| `HoikeRoutingCollision` | warning | One CertID matched more than one loaded scope. | Two bundles claim the same CA. Resolve which is authoritative; the responder answers from the first match and logs `routing_collision` with the chosen label. |
+| `HoikeCompletenessDowngraded` | warning | A generation that claimed `authoritative-complete` was downgraded to `partial`, usually a missed `reconcile_secs` bound on the timestamp feed. | Fix the reconciliation cadence; until then the scope answers `unauthorized` on miss. |
+| `HoikeInternalErrors` | warning | `status="internalError"` responses. | Logs; this is a bug or exhausted resources, not a client problem. |
+| `HoikeUnauthorizedSurge` | warning | A rising share of `unauthorized`. | Usually the good-serials trap in §4, a CertID the bundle does not cover, or a client querying the wrong responder. |
+| `HoikeRequestLatencyHigh` | warning | p99 above threshold. | Check bundle size and reload interval before blaming the network. |
+| `HoikeSignerGenerationSlow` | warning | Signing passes taking too long. | Source size, HSM latency, or contention with on-demand signing. |
+| `HoikeGossipMembersDown` / `HoikeGossipNoPeers` | warning / info | Fleet membership shrank or is empty. | Informational only: gossip carries no serving dependency today. |
+| `HoikeSha1CertIdsPersist` | info | Clients still sending SHA-1 CertIDs after 24 hours. | Plan the client migration before narrowing `certid_compat` from `dual`. |
+
+The `audit` tracing target is always compiled in, feature flags or not, and
+carries the operationally significant events: `bundle_admission`,
+`bundle_load_failed`, `bundle_install`, `bundle_install_committed`,
+`bundle_install_publication_warning`, `signer_generation`,
+`signer_generation_failed`, `routing_collision`, `completeness_downgraded`,
+`request_rejected` and `serials_query`. Route it to a longer-retention sink
+than ordinary diagnostics.
+
+---
+
+## 7. Failure triage by load-failure reason
+
+`hoike_bundle_load_failures_total{ca,reason}` buckets every admission failure
+into one of six reasons. Each means something different and three of them must
+never be "fixed" by clearing state.
+
+### `reason="rollback"`
+
+An older epoch, or an epoch jumping more than 10 000 generations ahead, was
+offered for a scope this host has already admitted.
+
+```
+epoch rollback: scope <producer>:<key-hash-prefix> epoch 4 <= high-water 7
+epoch jump too large: scope … epoch 100 jumps 99 from high-water 1 (max allowed: 10000)
+```
+
+This is the anti-rollback mechanism working. Causes, in order of likelihood:
+
+1. An old bundle was republished — a stale `rsync` source, a restored backup of
+   `bundle_dir` without the matching state, a replayed USB stick. **Publish the
+   current generation.** Nothing is wrong with the responder.
+2. The state directory was restored from a *newer* backup than the bundle
+   directory. Restore both from the same point (§8).
+3. The signer's epoch counter went backwards — it lost its own state, or two
+   signers are producing for one scope. That is a fork in disguise; go to
+   `fork`.
+
+Do not delete `state.json`. Resetting the high-water mark is exactly the attack
+the mark exists to stop, and it discards the only record of what this host has
+already served.
+
+### `reason="fork"`
+
+```
+fork detected: prev_manifest_digest mismatch for scope <scope>
+```
+
+Two divergent chains of generations exist for one CA scope. In practice: a
+second signer was brought up for a CA that already had one, or a signer was
+restored from a backup and resumed producing from an earlier point while the
+original kept going.
+
+Stop one of the two producers before you touch anything else. Decide which
+chain is authoritative (the one the fleet has actually been serving — compare
+`hoike_bundle_epoch` and the `bundle_id` values in `GET /api/admin/bundles`
+across hosts), retire the other signer's state and keys, and republish from
+the surviving chain. Only then does the edge admit new generations again.
+
+### `reason="bundle"`
+
+The file is not an admissible bundle: structural failure, digest mismatch,
+seal that does not authenticate against configured trust, a producer not
+authorised for the scope it claims, a duplicate entry key, or a compressed
+bundle (decompression is unimplemented and admission refuses those).
+
+The error names the path and the specific fault. Reproduce with:
+
+```bash
+ahu verify /var/lib/hoike/bundles/demo-ca.ahu --config /etc/hoike/hoike.toml
+hoike check --config /etc/hoike/hoike.toml
+```
+
+`ahu verify` without `--config` checks structure only and says so
+(`Structure valid; authenticity not checked.`) — that is not an authentication
+result, so do not use it as one.
+
+### `reason="state"`
+
+The state store or its lock failed. Most often: another writer holds
+`.writer.lock` (stop it), the directory is not writable by the service user
+(the shipped units run as `hoike` with `StateDirectory=hoike`, mode 0700), or
+the state file is corrupt.
+
+One state error deserves its own treatment. If you see:
+
+```
+durability uncertain after replacing <path>: <reason>. The replacement may or
+may not survive a crash — stop writers, inspect the persisted descriptor, and
+reopen state before continuing; do not assume the previous generation was
+preserved
+```
+
+do exactly that: stop the writer, look at `state.json` and `generations/` on
+disk, and restart. Do not assume either the old or the new generation survived.
+
+### `reason="io"`
+
+Disk, permissions, a missing bundle, a full filesystem. Check `df`, the mount,
+and the unit's `ReadWritePaths`. An edge with a read-only `bundle_dir` is
+normal; a read-only *state* directory is not.
+
+### `reason="other"`
+
+Anything unclassified. Read the log line; the error text is specific even when
+the bucket is not.
+
+---
+
+## 8. Backup and restore
+
+**The rule: the state file and its committed snapshots are one backup unit.**
+`state.json` references snapshots in `generations/` by path and digest. A
+backup of one without the other is not restorable — restore a newer
+`state.json` against older snapshots and the referenced file is missing;
+restore an older `state.json` and you have rolled back your own high-water
+mark.
+
+### What to back up
+
+| Path | Why |
+|---|---|
+| `/var/lib/hoike/state/` (whole directory, `generations/` **and** `mirror/` included) | Anti-rollback marks plus the exact bytes being served. The unit of recovery. On a signer using a 389 DS feed this also holds the SQL issuance mirror (`mirror/<label>.sqlite3` on the default SQLite backend) — the signer's single copy of truth about which serials were issued. Losing it costs a full reconciliation pass, not correctness. |
+| `/etc/hoike/` | Configuration, trust material, seal pins. |
+| Signing and seal keys (signer only) | Unless they live in an HSM, in which case back up the HSM per its own procedure. Never back these up to the same medium as the bundles. |
+| `/var/lib/hoike/bundles/` | Optional. Re-derivable on a signer; on an enclave edge it is your only copy. |
+
+### How to take it
+
+Stop the writer, or snapshot the filesystem atomically. The state directory is
+updated by atomic rename, so a volume snapshot is consistent, but a `tar` of a
+live directory can catch `state.json` and `generations/` mid-transition.
+
+```bash
+systemctl stop hoike-edge
+tar -C /var/lib/hoike -czf hoike-state-$(date -u +%Y%m%dT%H%M%SZ).tar.gz state
+systemctl start hoike-edge
+```
+
+The `.writer.lock` file in the archive is harmless — it is an empty file and
+the lock is kernel-held, not stored.
+
+### How to restore
+
+```bash
+systemctl stop hoike-edge
+rm -rf /var/lib/hoike/state
+tar -C /var/lib/hoike -xzf hoike-state-20261216T120000Z.tar.gz
+chown -R hoike:hoike /var/lib/hoike/state
+systemctl start hoike-edge
+```
+
+Restore to the **same absolute path** the backup was taken from:
+`active_bundles` holds resolved paths. Then publish a generation at least as
+new as the restored high-water mark — an edge restored from a week-old backup
+will reject nothing, but it is serving week-old responses until you do.
+
+Do **not** run `hoike init-state` as part of a recovery. It refuses a
+non-empty state directory precisely so that it cannot be used this way, and
+its own output says so: *"Existing state is never reset; to recover, restore
+marks and snapshots together."*
+
+---
+
+## 9. Upgrade
+
+hoike has no online schema migration to perform: the state file and the bundle
+format are read by the new binary directly. The procedure is therefore
+ordinary, with one ordering rule.
+
+**Upgrade edges before signers.** A new signer may produce a bundle an older
+edge cannot admit; the reverse is not true within a format version.
+
+Per host:
+
+```bash
+hoike check --config /etc/hoike/hoike.toml     # with the OLD binary: baseline
+dnf upgrade hoike                              # or your deployment mechanism
+hoike check --config /etc/hoike/hoike.toml     # with the NEW binary, before restart
+systemctl restart hoike-edge
+```
+
+The shipped RPM deliberately does **not** restart the service on upgrade. You
+choose the moment. Roll one edge at a time and confirm it is answering before
+moving on:
+
+```bash
+hoike query --url http://127.0.0.1:2560 --cert /etc/pki/leaf.pem --issuer /etc/pki/demo-ca.pem
+```
+
+An upgrade does not invalidate anything already published. If you have to back
+out, reinstall the previous package and restart — the state directory is
+compatible in both directions within a format version, and no generation is
+rewritten by the upgrade itself.
+
+Check `CHANGELOG.md` for the release you are moving to before upgrading a
+signer; a feature-set or configuration change is called out there.
+
+### The two migrations that are not automatic
+
+**Dogtag mirror checkpoints.** A signer using a 389 DS feed keeps its issuance
+state in the SQL mirror (`state_db/mirror/<label>.sqlite3` for the default
+SQLite backend). A legacy JSON checkpoint is imported on the first open of a
+binding, and an interrupted import simply re-runs on the next open — nothing
+to do. A legacy *cookie-only* checkpoint file cannot be imported and requires
+reconstruction: the feed establishes its cursor with one full-poll
+reconciliation on first start after the upgrade. Expect one slow first pass and
+do not interpret it as a bootstrap.
+
+**Gossip message authentication.** `gossip.auth_mode` defaults to `"required"`.
+Turning a previously unauthenticated fleet on is a staged rollout, in this
+order: provision an `identity_key` and the `peer_identities` map on every node →
+set `auth_mode = "permissive"` fleet-wide (unsigned legacy broadcasts still
+accepted, forged signed frames already rejected) → let every node start signing
+→ switch to `"required"`. Skipping to `"required"` before every peer is
+provisioned partitions the fleet's broadcast plane. `hoike check` reports the
+effective mode and whether unsigned frames are accepted.
+
+---
+
+## 10. Rollback of a bad generation
+
+This is the awkward one, and the honest answer is: **you cannot un-publish a
+generation that edges have already admitted.** The anti-rollback store exists
+to make that impossible, and it does not have an operator override. Plan
+accordingly.
+
+What you can do, in order of preference:
+
+1. **Roll forward.** Produce a corrected generation with a higher epoch. This
+   is almost always the right answer, and with `urgent_revocation` it is also
+   the fast one. The bad generation is replaced on the next edge poll (15 s by
+   default) or immediately via `POST /api/admin/bundles/reload`.
+
+2. **Stop the edges** if the bad generation is actively harmful (wrong
+   revocation status for a widely used certificate) and you cannot produce a
+   corrected one quickly. An edge that is down fails relying parties in a way
+   their own policy decides; an edge serving a wrong `good` does not. This is a
+   judgement call and it is yours.
+
+3. **Rebuild the state directory from backup** only when the generation was
+   admitted by mistake and you control every consumer. This is a recovery, not
+   a rollback: stop the writer, restore the paired state and snapshots from
+   before the bad generation (§8), and publish a corrected generation with an
+   epoch *above* the bad one. The restored host will then accept it. Any edge
+   you did not restore still holds the higher high-water mark and will reject
+   anything at or below it.
+
+Do not attempt rollback by editing `state.json`, deleting
+`high_water_marks` entries, or republishing an older file. The first two
+destroy the integrity property you deployed this software for; the third is
+what `reason="rollback"` is for.
+
+---
+
+## 11. Key and certificate rotation
+
+The OCSP signing key and the seal key have different lifetimes and must be
+distinct keys — hoike enforces this and refuses a half-configured seal pair.
+
+**Monitoring.** When `responder_cert` is configured, the signer checks its
+validity once before startup and again before every generation pass — so the
+effective cadence is `batch_interval`, not a separate timer. It warns
+`renew_before_days` (default 7, and applied even with no `[ca.X.key_rotation]`
+block) before expiry, and if `[ca.X.key_rotation].rotation_command` is set it
+is executed with the CA label and certificate path as arguments, then the
+certificate is re-read. hoike **monitors and invokes**; it does not itself
+obtain a new certificate. What your command does is your integration.
+
+One caveat: `check_interval_hours` is accepted by the configuration parser but
+is not consumed by anything. Setting it changes no behaviour. Treat the check
+cadence as `batch_interval` until that is wired up.
+
+Rotation is also reachable on demand: `POST /api/admin/rotate/{label}`, and
+`GET /api/admin/rotation` reports the current posture.
+
+**Rotating the OCSP signing key.** Install the new key and the new responder
+certificate, then produce a generation. Responses in previously published
+bundles remain valid until their `nextUpdate` — they were signed by the old
+key, and relying parties validate them against the responder certificate
+embedded in the response (RFC 9919 §3.2.2 delegated signing), not against
+whatever key you have now. Keep the old responder certificate's validity
+overlapping the outage budget (§1) so nothing in flight breaks.
+
+**Rotating the seal key.** The seal authenticates bundles to your own edges,
+not to relying parties. Add the new seal certificate to each edge's
+`seal_signer_pins` **before** the signer starts using the new key, confirm with
+`hoike check` on each edge that both pins load, then switch the signer. Remove
+the old pin only after no edge is serving a bundle sealed with it. Reversing
+that order fails admission on every edge at once with `reason="bundle"`.
+
+**Expired responder certificate.** After the renewal check, the signer
+re-reads the certificate and refuses to proceed if it is outside its validity
+window — `responder certificate is not currently valid after renewal check` —
+rather than emitting responses nobody will trust. The symptom is a signer that
+logs `OCSP signing certificate has EXPIRED` and then fails each pass, an epoch
+that stops advancing (`HoikeEpochNotAdvancing`), and the budget from §1
+draining. This guard applies only where `responder_cert` is configured.
+
+---
+
+## 12. Capacity
+
+Measured on this project's CI-class container — 4 vCPU Intel Xeon @ 2.30 GHz,
+16 GB RAM, release build, software P-256 key, dual CertID (both SHA-256 and
+SHA-1), single-response entries. **These are sizing anchors, not a
+qualification benchmark**: no sustained, multi-host or HSM-backed performance
+testing has been done.
+
+| Quantity | Measurement |
+|---|---|
+| Bundle size | 50 000 certificates → **24.75 MB**, i.e. **≈495 bytes per certificate** under `certid_compat = "dual"` (two index entries each; ≈248 bytes per entry). Halve it with `certid_compat = "sha256"` once no client sends SHA-1 CertIDs. |
+| Signing time | 50 000 certificates in **3.0 s** wall clock with a software key. An HSM adds one signature's latency per response and will dominate; measure yours. |
+| Startup / load | 24.75 MB, 100 000 entries: **≈120 ms** from `loading bundle` to listening, seal verification included. |
+| Reload cost | Each edge poll re-reads and re-verifies the whole bundle: **≈100 ms** at this size, every 15 s by default. Raise `HOIKE_RELOAD_INTERVAL_SECS` for large bundles. |
+| Memory | **≈62 MB RSS** at rest serving the 100 000-entry bundle (≈2.5× bundle size, since the current serving path loads bundles into memory rather than mmap'ing them). Under load it grew to ≈193 MB after 71 000 requests at 8 concurrent connections — allocator arenas and the transient second copy during reload, not characterised further. **Size for ~3× bundle size plus headroom.** |
+| Throughput | **≈7 100 requests/s** sustained over 10 s, 8 keep-alive connections, 4 vCPU, p50 **0.99 ms**, p99 **3.24 ms**, against the 100 000-entry bundle. |
+| Disk | Roughly 2× bundle size per host: one copy in `bundle_dir`, one committed snapshot in `state/generations/`. |
+
+Scaling notes:
+
+- The edge is CPU-light and stateless apart from its own anti-rollback store.
+  Scale horizontally behind a load balancer; nothing needs to be shared.
+- `MmapBundle` (zero-copy reads) exists in the `ahu` crate but is **not** the
+  deployed serving path. Memory scales with bundle size today.
+- `archive_cutoff_secs` bounds bundle growth by dropping entries for
+  certificates that expired long ago, but it needs per-certificate `notAfter`,
+  which only the 389 DS source supplies. It is a no-op for CRL sources.
+
+---
+
+## 13. Air-gapped (enclave) operation
+
+Exercised end to end by `scripts/enclave-smoke.sh`, which runs in CI on both
+pipelines. The flow:
+
+1. The signer side produces a sealed bundle. It never talks to the edge.
+2. Exactly two files cross the gap: the `.ahu` bundle and the seal signer
+   certificate the edge pins it against. No keys, no DSN, no network.
+3. The edge installs it offline with the server stopped:
+
+   ```bash
+   hoike import --bundle /media/transfer/demo-ca.ahu --ca demo-ca \
+     --config /etc/hoike/hoike.toml
+   ```
+
+   `import` holds the writer lock, so it fails cleanly if `serve` is running
+   and tells you to stop it. Success prints that the CMS seal authenticated
+   against the configured trust policy and commits the snapshot.
+4. `hoike check` on the enclave edge reports `Seal: authenticated` and, for the
+   trusted-channel section, `None configured — the OCSP data plane on
+   server.listen is the only channel, and it is plaintext by design (responses
+   carry their own signatures and CMS seal)`. That is the expected posture for
+   an enclave, not a finding.
+
+Replaying an older bundle across the gap — the classic sneakernet failure — is
+refused with `reason="rollback"`. That is the mechanism working; see §7.
+
+An enclave configuration has no admin listener, no metrics listener, no
+revocation source, no `forward_to` and no gossip. If you need any of those,
+you are not running an enclave.
+
+---
+
+## 14. Operational sharp edges
+
+Collected from the sections above, for the person reading this at 3 a.m.:
+
+- `bundle_dir/<label>.ahu` is the only filename the server looks for. Dated
+  filenames are not picked up.
+- State is never created implicitly. `hoike init-state`, once, deliberately.
+- `hoike check` exits 1 until a generation exists — not a liveness probe on a
+  cold volume.
+- No `good_serials` config key exists; only `--good-serials` on the CLI. A
+  CRL-only signer answers `unauthorized` for good certificates.
+- A serial in both the CRL and the good-serial list produces a duplicate entry
+  key that only fails at load, not at signing.
+- `.writer.lock` must never be deleted, and bounds writers on one host only.
+  Never share a state directory between hosts.
+- `state.json` and `generations/` are one backup unit, restored to the same
+  absolute path.
+- There is no rollback override. Roll forward.
+- Add a new seal pin to every edge before the signer starts using it.
+- The edge poll re-verifies the entire bundle every 15 s; at large bundle sizes
+  that is measurable CPU.
+- Gossip carries no serving dependency: a gossip alert is informational.
+  Pull-on-announce is not implemented.
+- The container image runs as uid 65532. Mounted state volumes must be
+  writable by it; the bundle volume may stay read-only.
+
+---
+
+## 15. Not covered here
+
+- **Live 389 DS, HSM and power-loss qualification.** Feature-enabled tests
+  exercise the code paths; they do not establish qualification against real
+  directory servers, real HSMs, or sudden power loss.
+- **SQL mirror TLS.** The PostgreSQL and MariaDB mirror backends connect
+  cleartext (with a loud warning and an explicit `sslmode=disable` /
+  `ssl-mode=DISABLED` opt-out) or fail with a connector-not-implemented error.
+  Use a TLS tunnel or a host-local socket until the rustls connector lands.
+- **RHEL 9 package qualification.** `deploy/rpm/hoike.spec` is a reference
+  spec; `deploy/README.md` records that it has not yet been built or installed
+  on a RHEL 9 host.
+- **General PKIX path building.** Seal admission supports exact certificate
+  pins or a bounded direct-issued CA profile, not arbitrary intermediate
+  chains or policy processing.
+- **Delta bundle installation.** The default `ahu apply` output is an
+  unsigned intermediate. Authenticate the inputs and re-seal with a real
+  authorised seal before installing one.

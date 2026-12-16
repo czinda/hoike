@@ -23,6 +23,13 @@ stages:
 variables:
   CARGO_HOME: ${CI_PROJECT_DIR}/.cargo
   CARGO_INCREMENTAL: "0"
+  # Feature set for every shipped artifact. The crates default to
+  # `features = []`, so a plain release build has no management plane:
+  # no admin/metrics TLS, no /metrics, no directory source, no HSM, no web
+  # UI. Keep in step with RELEASE_FEATURES in .github/workflows/ci.yml.
+  # `embed-webui` is omitted here because this pipeline does not build the
+  # web UI; the GitHub pipeline is authoritative for published artifacts.
+  RELEASE_FEATURES: "tls,metrics,pkcs11,dogtag-sync"
 
 # ── Reusable cache template ──────────────────────────────────────────
 .rust-cache:
@@ -57,6 +64,10 @@ cargo-check:
     - apt-get install -y --no-install-recommends cmake build-essential pkg-config
     - rustup component add clippy rustfmt
     - cargo check --workspace --locked
+    # Checked standalone as well: a multi-package check unifies features and
+    # hid `signature`'s unmet `std` gate in hoike-sign alone.
+    - cargo check -p hoike-sign --features pkcs11 --locked
+    - cargo check --workspace --features "$RELEASE_FEATURES" --locked
     - cargo clippy --workspace --locked -- -D warnings
     - cargo fmt --all -- --check
   rules:
@@ -128,6 +139,88 @@ cargo-test:
     - if: $CI_COMMIT_BRANCH
     - if: $CI_COMMIT_TAG
 
+# Supply-chain gate. The GitHub pipeline had this gated on a ref that was
+# never a push trigger, so it reported `skipped` on every merge request; this
+# pipeline had no equivalent at all. Both now run it on every pipeline.
+# Unmaintained-crate warnings do not fail: the one carried (rustls-pemfile)
+# arrives only through axum-server and has no fixed upgrade.
+supply-chain-audit:
+  stage: test
+  image: rust:1.97-slim
+  extends: .rust-cache
+  cache:
+    key:
+      files:
+        - Cargo.lock
+      prefix: audit
+    paths:
+      - .cargo/registry/cache
+      - .cargo/registry/index
+      - .cargo/git/db
+  script:
+    - apt-get update -qq
+    - apt-get install -y --no-install-recommends cmake build-essential pkg-config
+    - cargo install cargo-audit cargo-deny --locked
+    - cargo audit --deny unsound --deny yanked
+    - cargo deny check licenses bans sources
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH
+    - if: $CI_COMMIT_TAG
+
+# Enclave (air-gapped) deployment, design §6.3: sign on one side, carry one
+# sealed file across a simulated gap, install it offline with `hoike import`,
+# and serve from it with no admin plane, no metrics listener, no revocation
+# source, no forwarding and no gossip. Built at default features on purpose —
+# an enclave edge is the build with no management plane at all.
+enclave-deployment:
+  stage: test
+  image: rust:1.97-slim
+  extends: .rust-cache
+  cache:
+    key:
+      files:
+        - Cargo.lock
+      prefix: enclave
+    paths:
+      - .cargo/registry/cache
+      - .cargo/registry/index
+      - .cargo/git/db
+      - target/
+  script:
+    - apt-get update -qq
+    - apt-get install -y --no-install-recommends cmake build-essential pkg-config openssl
+    - cargo build --release --locked --bin hoike --bin ahu
+    - ./scripts/enclave-smoke.sh
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH
+    - if: $CI_COMMIT_TAG
+
+# Alerting policy is a shipped artifact, so it is gated like code: the rules
+# must parse, and each alert must fire on the series it claims to watch. The
+# GitHub pipeline additionally runs systemd-analyze over deploy/systemd/, which
+# this image has no systemd to do.
+deploy-assets:
+  stage: test
+  image: rust:1.97-slim
+  variables:
+    PROMETHEUS_VERSION: "3.6.0"
+    PROMETHEUS_SHA256: "2002ef4a55a64161affccd2786c7081d4e3b3a8d08786a98b3bb110971414916"
+  script:
+    - apt-get update -qq
+    - apt-get install -y --no-install-recommends curl ca-certificates python3
+    - curl -sSLo prometheus.tar.gz "https://github.com/prometheus/prometheus/releases/download/v${PROMETHEUS_VERSION}/prometheus-${PROMETHEUS_VERSION}.linux-amd64.tar.gz"
+    # An alerting policy validated by an unverified download is not validated.
+    - echo "${PROMETHEUS_SHA256}  prometheus.tar.gz" | sha256sum -c -
+    - tar xzf prometheus.tar.gz --strip-components=1 "prometheus-${PROMETHEUS_VERSION}.linux-amd64/promtool"
+    - ./promtool check rules deploy/prometheus/hoike.rules.yml
+    - ./promtool test rules deploy/prometheus/tests/hoike.rules.test.yml
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH
+    - if: $CI_COMMIT_TAG
+
 # ── Stage 3: build ───────────────────────────────────────────────────
 
 build-linux-x86_64:
@@ -147,7 +240,9 @@ build-linux-x86_64:
   script:
     - apt-get update -qq
     - apt-get install -y --no-install-recommends cmake build-essential pkg-config
-    - cargo build --release --locked
+    - cargo build --release --locked --features "$RELEASE_FEATURES"
+    # `[profile.release]` already strips; kept as a no-op safety net for
+    # builders using an older profile.
     - strip target/release/hoike target/release/ahu || true
     - mkdir -p artifacts
     - cp target/release/hoike target/release/ahu artifacts/

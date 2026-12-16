@@ -134,6 +134,13 @@ async fn process_request_inner(
                 return (ocsp_error_response(TRY_LATER), ca, "tryLater");
             }
             crate::obs::record_certid_alg(&ca, &cert_id.hash_alg_oid);
+            // Design §3.2: a serial answered by more than one configured scope
+            // is a misconfiguration (re-keyed CA, cross-signing, a key shared
+            // across a hierarchy migration) that must be visible as a metric,
+            // not only in the router's log line.
+            if result.scopes_matched > 1 {
+                crate::obs::record_routing_collision(&ca, result.scopes_matched);
+            }
 
             // Nonce policy only matters when the request carries a nonce.
             if has_nonce {

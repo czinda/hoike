@@ -165,6 +165,21 @@ mod imp {
         .increment(1);
     }
 
+    pub fn record_routing_collision(ca: &str, scopes: usize) {
+        metrics::counter!(
+            "hoike_routing_collisions_total",
+            "ca" => ca.to_string(),
+        )
+        .increment(1);
+        // The widest collision seen, so an operator can tell a two-scope
+        // re-key overlap from something badly wrong.
+        metrics::gauge!(
+            "hoike_routing_collision_scopes",
+            "ca" => ca.to_string(),
+        )
+        .set(scopes as f64);
+    }
+
     pub fn record_serials_query(ca: &str, kind: &'static str) {
         metrics::counter!(
             "hoike_serials_query_total",
@@ -245,6 +260,8 @@ mod imp {
     pub fn record_certid_alg(_ca: &str, _alg: &str) {}
     #[inline]
     pub fn record_nonce(_ca: &str, _policy: &str, _outcome: &'static str) {}
+    #[inline]
+    pub fn record_routing_collision(_ca: &str, _scopes: usize) {}
     #[inline]
     pub fn record_serials_query(_ca: &str, _kind: &'static str) {}
     #[inline]
@@ -337,6 +354,7 @@ mod tests {
         let scopes = [ScopeDetail {
             ca_label: "ca-a".into(),
             producer_id: "hoike-combined".into(),
+            bundle_id: "01939f6e-b000-7000-8000-00000000000a".into(),
             epoch: 3,
             completeness: "authoritative-complete".into(),
             entry_count: 7,

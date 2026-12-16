@@ -20,6 +20,20 @@ edition = "2024"
 # floor is a source-level constraint on this repository's own code.
 rust-version = "1.85"
 
+[profile.release]
+# Shipped binaries: the responder is a long-lived service whose hot path is a
+# bundle lookup and a socket write, so link-time optimisation across a single
+# codegen unit is worth the build time. `strip` keeps the published artifact
+# and the container image from carrying symbol tables.
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+# Abort rather than unwind: a panic on the request path is a bug, and a
+# half-unwound signer holding the writer lock is worse than a clean crash a
+# supervisor restarts. Benches and tests still unwind (cargo overrides this
+# for the `bench`/`test` profiles).
+panic = "abort"
+
 [workspace.dependencies]
 # RustCrypto
 der = "0.8"
@@ -50,7 +64,6 @@ hyper = "1"
 # alignment (NIAP PPCA / TLS Functional Package). The OCSP data plane stays
 # plaintext — these deps are gated behind the `tls` feature of each crate.
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "logging", "std", "tls12"] }
-rustls-pemfile = "2"
 axum-server = { version = "0.7", features = ["tls-rustls"] }
 
 # Config
@@ -58,7 +71,7 @@ toml = "0.8"
 
 # General
 thiserror = "2"
-uuid = { version = "1", features = ["v7", "serde"] }
+uuid = { version = "1", features = ["v7", "v8", "serde"] }
 memmap2 = "0.9"
 hex = "0.4"
 byteorder = "1"

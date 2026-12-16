@@ -300,6 +300,9 @@ mode instead logs `trust="unauthenticated_demo"` and does not authenticate seals
 
 **Command:**
 ```bash
+# As run in October 2026; the equivalent today is
+#   hoike query --url http://127.0.0.1:12560 \
+#     --cert fixtures/cert-01.pem --issuer fixtures/issuer.der
 hoike query --url http://127.0.0.1:12560 --serial 01 \
   --issuer-name-b64 <extracted_from_issuer_cert> \
   --issuer-key-b64 <extracted_from_issuer_cert>
@@ -354,11 +357,18 @@ Sending OCSP request to http://127.0.0.1:12560
 
 ## CertID Hash Extraction (Fixed)
 
-The demo now uses a Python helper script (`demo/scripts/extract-certid-params.py`) that extracts the issuer name and key bytes in exactly the same format that `hoike sign` uses internally:
+> **Superseded (December 2026).** The helper described below was retired when
+> `hoike query` gained `--cert` / `--issuer` file inputs: the CLI now derives the
+> issuer name and key itself, so there is nothing to extract and nothing that
+> can drift from the signer. Both the native and Compose paths pass certificate
+> files. The record below is kept as the account of the October run.
+
+The demo then used a Python helper script (`demo/scripts/extract-certid-params.py`) that extracted the issuer name and key bytes in exactly the same format that `hoike sign` uses internally:
 - Issuer name: DER-encoded X.509 Name structure from the certificate's Subject field
 - Issuer key: Raw public key bytes (X9.62 uncompressed point for EC keys)
 
-This matches the extraction logic in `hoike-cli/src/main.rs` lines 1238-1256.
+That matched the extraction logic then in `hoike-cli/src/main.rs`; the same
+rules now live in `resolve_certid_inputs` in that file, used by the CLI itself.
 
 ### Docker Compose
 Not tested in this verification — the Dockerfile and compose file are correct by construction (standard Rust multi-stage build), but were not executed due to time constraints.

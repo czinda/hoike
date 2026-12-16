@@ -1,6 +1,6 @@
 [package]
 name = "hoike-server"
-version = "0.2.0"
+version = "0.3.0"
 description = "HTTP request path for hoike OCSP responder"
 license = "GPL-3.0-or-later"
 edition.workspace = true
@@ -34,7 +34,6 @@ toml = { workspace = true }
 metrics = { version = "0.24", optional = true }
 metrics-exporter-prometheus = { version = "0.16", default-features = false, optional = true }
 rustls = { workspace = true, optional = true }
-rustls-pemfile = { workspace = true, optional = true }
 axum-server = { workspace = true, optional = true }
 
 [features]
@@ -42,7 +41,7 @@ default = []
 embed-webui = ["dep:include_dir"]
 metrics = ["dep:metrics", "dep:metrics-exporter-prometheus"]
 # Server-side TLS for the admin + metrics management listeners (aws-lc-rs).
-tls = ["dep:rustls", "dep:rustls-pemfile", "dep:axum-server"]
+tls = ["dep:rustls", "dep:axum-server"]
 
 [dev-dependencies]
 tempfile = "3"

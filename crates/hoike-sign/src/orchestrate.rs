@@ -91,6 +91,32 @@ pub struct SignedScope {
     /// [`sign_ca_scope`] itself. Not serialized — consumers project it
     /// into their own surfaces.
     pub completeness_downgrade: Option<String>,
+    /// The generation's `bundle_id` (UUIDv7), read back from the manifest it
+    /// was written into. Carried so the audit event and the admin response can
+    /// name the artifact an operator will later find on disk, rather than only
+    /// its (label, epoch) coordinates.
+    pub bundle_id: uuid::Uuid,
+}
+
+/// Read a produced bundle's `bundle_id` without parsing index or data.
+///
+/// The signer has the serialized bytes, not the `Manifest` value (the manifest
+/// is built inside `produce_bundle`), and parsing a whole multi-megabyte bundle
+/// back just to learn 16 bytes would be wasteful — so this walks the header to
+/// the manifest region and decodes only that.
+fn bundle_id_of(bytes: &[u8]) -> std::result::Result<uuid::Uuid, String> {
+    let mut cursor = bytes;
+    let header = ahu::FileHeader::read_from(&mut cursor)
+        .map_err(|e| format!("reading bundle header: {e}"))?;
+    let start = usize::try_from(header.manifest_offset)
+        .map_err(|_| "manifest offset out of range".to_string())?;
+    let end = start
+        .checked_add(header.manifest_length as usize)
+        .filter(|end| *end <= bytes.len())
+        .ok_or_else(|| "manifest region out of bounds".to_string())?;
+    Ok(ahu::Manifest::from_cbor(&bytes[start..end])
+        .map_err(|e| format!("decoding manifest: {e}"))?
+        .bundle_id)
 }
 
 /// Build the persistent revocation sources for a config. Only stateful sources
@@ -409,12 +435,15 @@ pub fn sign_ca_scope(
         responder_cert_der.as_deref(),
     )?;
 
+    let bundle_id = bundle_id_of(&bundle_bytes)?;
+
     Ok(SignedScope {
         label: ca_config.label.clone(),
         entry_count: snapshot.entries.len(),
         epoch,
         bytes: bundle_bytes,
         completeness_downgrade,
+        bundle_id,
     })
 }
 
@@ -459,6 +488,7 @@ pub fn sign_and_write_scope(
     info!(
         ca = signed.label,
         epoch = signed.epoch,
+        bundle_id = %signed.bundle_id,
         entries = signed.entry_count,
         size = signed.bytes.len(),
         path = %path.display(),

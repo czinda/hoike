@@ -47,6 +47,16 @@ pub struct LookupResult {
     pub nonce_policy: String,
     pub forward_to: Option<String>,
     pub max_age_fraction: f64,
+    /// How many configured scopes held an entry for this serial. Normally 1.
+    ///
+    /// Greater than 1 means several scopes answer for the same serial under
+    /// the same `(issuerNameHash, issuerKeyHash)` — a misconfiguration that
+    /// design §3.2 requires be both logged loudly *and* exposed as a metric,
+    /// because otherwise the only trace of a wrong-status cause is a log line.
+    /// `hoike-core` carries no metrics dependency, so the count rides out on
+    /// the result and the server records it (same shape as the CertID
+    /// algorithm label).
+    pub scopes_matched: usize,
 }
 
 /// Per-bundle scope detail for diagnostic/admin views. Unlike `scope_info`,
@@ -55,6 +65,11 @@ pub struct LookupResult {
 pub struct ScopeDetail {
     pub ca_label: String,
     pub producer_id: String,
+    /// The serving bundle's `bundle_id`, rendered, so an admin view can name
+    /// the exact artifact in service rather than only its (label, epoch)
+    /// coordinates. A string because this is a display surface and `hoike-core`
+    /// carries no `uuid` dependency of its own.
+    pub bundle_id: String,
     pub epoch: u64,
     pub completeness: String,
     pub entry_count: u64,
@@ -218,6 +233,7 @@ impl ResponderState {
             }
         }
 
+        let matched = hits.len();
         let make_result =
             |entry: &ScopeEntry, response_bytes: Vec<u8>, window: ahu::Window| LookupResult {
                 response_bytes,
@@ -226,22 +242,35 @@ impl ResponderState {
                 nonce_policy: entry.nonce_policy.clone(),
                 forward_to: entry.forward_to.clone(),
                 max_age_fraction: entry.max_age_fraction,
+                scopes_matched: matched,
             };
 
-        match hits.len() {
+        match matched {
             0 => None,
             1 => {
                 let (entry, response_bytes, window) = hits.into_iter().next().unwrap();
                 Some(make_result(entry, response_bytes, window))
             }
             n => {
+                let (entry, response_bytes, window) = hits.into_iter().next().unwrap();
                 warn!(
                     count = n,
                     serial = hex::encode(&cert_id.serial_number),
                     issuer_key_hash = hex::encode(&cert_id.issuer_key_hash),
+                    answered_from = entry.ca_label,
                     "multiple scopes hold entry for same serial — answering from first by config order"
                 );
-                let (entry, response_bytes, window) = hits.into_iter().next().unwrap();
+                // Audited as well as logged: a wrong-status investigation
+                // starts from the audit trail, and the warn! line above can be
+                // filtered out by level.
+                warn!(
+                    target: "audit",
+                    event = "routing_collision",
+                    scopes = n,
+                    serial = %hex::encode(&cert_id.serial_number),
+                    ca = entry.ca_label,
+                    "several CA scopes answer for one serial"
+                );
                 Some(make_result(entry, response_bytes, window))
             }
         }
@@ -307,6 +336,7 @@ impl ResponderState {
                 out.push(ScopeDetail {
                     ca_label: entry.ca_label.clone(),
                     producer_id: bundle.manifest.producer_id.clone(),
+                    bundle_id: bundle.manifest.bundle_id.to_string(),
                     epoch: bundle
                         .manifest
                         .ca_scopes

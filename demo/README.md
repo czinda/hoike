@@ -242,22 +242,19 @@ A restart reuses the existing state directory as-is: it never initializes, reset
 
 ### Stage 5: Client Queries
 
-**Extracting CertID Parameters:**
-
-The query command needs the exact issuer name and key bytes that the signer used. The demo includes a Python helper to extract these:
-
-```bash
-eval "$(python3 scripts/extract-certid-params.py fixtures/issuer.der)"
-# Sets ISSUER_NAME_B64 and ISSUER_KEY_B64 env vars
-```
+**CertID parameters:** none to extract. `hoike query --issuer FILE` derives both
+issuer hashes from the CA certificate itself, using the same rules the signer
+uses (subject DER + raw SPKI bits), and `--cert FILE` supplies the serial number.
+Given both, it also checks that the issuer actually issued the certificate and
+refuses the query if it did not — otherwise the responder would answer
+`unauthorized` with nothing to explain why.
 
 **Query for a GOOD certificate (serial `01`):**
 ```bash
 hoike query \
   --url http://localhost:2560 \
-  --serial 01 \
-  --issuer-name-b64 "$ISSUER_NAME_B64" \
-  --issuer-key-b64 "$ISSUER_KEY_B64"
+  --cert fixtures/cert-01.pem \
+  --issuer fixtures/issuer.der
 ```
 
 **Expected response:**
@@ -275,7 +272,7 @@ hoike query \
 
 **Query for a REVOKED certificate (serial `0A`):**
 ```bash
-hoike query --url http://localhost:2560 --serial 0A --issuer-name-b64 <BASE64> --issuer-key-b64 <BASE64>
+hoike query --url http://localhost:2560 --cert fixtures/cert-0A.pem --issuer fixtures/issuer.der
 ```
 
 **Expected response:**
@@ -402,14 +399,12 @@ The `docker-compose.yml` orchestrates:
 **named volumes** shared only among the containers — see [Resetting the
 containerized demo](#resetting-the-containerized-demo) for why, and how to wipe them.
 
-**Client CertID extraction:** `hoike query` needs the byte-exact issuer name and
-key that the signer hashed into each CertID. The runtime image has `openssl` but
-not Python, so the client derives them with `openssl` alone: the subject Name is
-the second-to-last bare `d=2` SEQUENCE in the certificate (offset-free — extensions
-sit under a tagged `[3]` wrapper), and the key is the trailing 65-byte X9.62
-uncompressed point of the P-256 SPKI. The native `./run.sh` path instead uses
-`scripts/extract-certid-params.py` (Python `cryptography`), which is the reference
-implementation both methods are validated against.
+**Client CertID extraction:** none. Both the Compose client and the native
+`./run.sh` path pass `--cert` / `--issuer` and let `hoike query` derive the
+CertID. Earlier revisions reproduced the byte-exact preimages outside the binary
+— an `openssl asn1parse` offset walk in the container (which has no Python) and a
+`cryptography`-based helper script natively — and either could drift from what
+the signer hashes. The derivation now has one implementation.
 
 ## Troubleshooting
 

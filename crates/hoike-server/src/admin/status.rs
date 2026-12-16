@@ -38,6 +38,7 @@ pub async fn get_status(State(state): State<AppState>, auth: Authenticated) -> i
 struct BundleInfo {
     ca_label: String,
     producer_id: String,
+    bundle_id: String,
     epoch: u64,
     completeness: String,
     entry_count: u64,
@@ -63,6 +64,7 @@ pub async fn get_bundles(State(state): State<AppState>, auth: Authenticated) -> 
         .map(|s| BundleInfo {
             ca_label: s.ca_label,
             producer_id: s.producer_id,
+            bundle_id: s.bundle_id,
             epoch: s.epoch,
             completeness: s.completeness,
             entry_count: s.entry_count,

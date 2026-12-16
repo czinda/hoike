@@ -1,7 +1,14 @@
 name: CI
 
 on:
+  # Day-to-day branch work is gated through `pull_request`, which every branch
+  # here reaches via its PR. Listing branches under `push` as well made each
+  # commit run the pipeline twice: `push` and `pull_request` produce different
+  # `github.ref` values (refs/heads/… vs refs/pull/N/merge), so no concurrency
+  # group can collapse them. Push is therefore scoped to what has no PR of its
+  # own — the default branch and release tags.
   push:
+    branches: [main]
     tags: ['v*']
   pull_request:
     branches: [main]
@@ -9,9 +16,21 @@ on:
   schedule:
     - cron: '0 7 1 * *'  # Monthly 1st, 07:00 UTC — security audit
 
+# Cancel superseded runs on a pull request — except on tags and the default
+# branch, where every run is release evidence and must finish.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/tags/v') }}
+
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
+  # Feature set for every *shipped* artifact (release tarballs, container
+  # image). The crates default to `[]`, so a plain `cargo build --release`
+  # produces a binary with no management plane at all: no admin/metrics TLS,
+  # no /metrics, no directory source, no HSM, no web UI. Anything published
+  # must be built with this set.
+  RELEASE_FEATURES: tls,metrics,pkcs11,dogtag-sync,embed-webui
 
 jobs:
   # ──────────────────────────────────────────────
@@ -32,21 +51,36 @@ jobs:
       # Build the web UI first so the `embed-webui` feature (include_dir over
       # webui/dist) compiles against a real UI build, never a stale or empty
       # directory. The all-features clippy gate below depends on this output.
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 20
+          node-version: 24
           cache: npm
           cache-dependency-path: webui/package-lock.json
+      - name: Match release tag to workspace versions
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        run: |
+          set -euo pipefail
+          cargo metadata --locked --no-deps --format-version 1 |
+            jq -e --arg tag "$GITHUB_REF_NAME" 'all(.packages[]; ("v" + .version) == $tag)'
       - name: Build web UI
         working-directory: webui
         run: |
           npm ci --no-audit --no-fund
+          npm audit --audit-level=high
           npm exec tsc -- --noEmit
           npm run build
       - name: cargo check
         run: cargo check --workspace --locked
       - name: cargo check (pkcs11 feature)
         run: cargo check -p hoike-sign -p hoike-cli --features pkcs11 --locked
+      # Checked on its own as well: a multi-package check unifies features, so
+      # it hid `signature`'s `std` gate (Error::from_source) being unmet in
+      # hoike-sign alone. Any downstream crate depending on hoike-sign with
+      # `pkcs11` and nothing else sees this build, so CI must too.
+      - name: cargo check (hoike-sign + pkcs11, single crate)
+        run: cargo check -p hoike-sign --features pkcs11 --locked
+      - name: cargo check (release feature set)
+        run: cargo check --workspace --features "$RELEASE_FEATURES" --locked
       - name: cargo clippy (all features)
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       - name: cargo fmt
@@ -174,13 +208,53 @@ jobs:
         if: matrix.use_cross
         run: cargo install cross --git https://github.com/cross-rs/cross
 
+      # The embed-webui feature compiles webui/dist in via include_dir, so the
+      # UI must be built before the binary, on every target.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: webui/package-lock.json
+      - name: Build web UI
+        working-directory: webui
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
+
       - name: Build (native)
         if: ${{ !matrix.use_cross }}
-        run: cargo build --release --locked --target ${{ matrix.target }}
+        run: cargo build --release --locked --features "$RELEASE_FEATURES" --target ${{ matrix.target }}
 
       - name: Build (cross)
         if: matrix.use_cross
-        run: cross build --release --locked --target ${{ matrix.target }}
+        run: cross build --release --locked --features "$RELEASE_FEATURES" --target ${{ matrix.target }}
+
+      # Guards the whole point of RELEASE_FEATURES: a binary that silently lost
+      # the management plane must not ship. `hoike check` fails a config whose
+      # metrics_listen it cannot serve, so a feature-less build cannot pass.
+      - name: Verify shipped features are present
+        if: ${{ !matrix.use_cross }}
+        run: |
+          set -euo pipefail
+          BIN="target/${{ matrix.target }}/release/hoike"
+          "$BIN" --help > /dev/null
+          tmp="$(mktemp -d)"
+          cat > "$tmp/hoike.toml" <<EOF
+          [server]
+          mode = "edge"
+          listen = "127.0.0.1:2560"
+          metrics_listen = "127.0.0.1:2561"
+          [storage]
+          bundle_dir = "$tmp/bundles"
+          state_db = "$tmp/state"
+          EOF
+          mkdir -p "$tmp/bundles"
+          # Exits nonzero for want of a bundle, not for want of the feature;
+          # the feature-missing message is the failure we are ruling out.
+          if "$BIN" check --config "$tmp/hoike.toml" 2>&1 | grep -q 'without the metrics feature'; then
+            echo "::error::release binary was built without the metrics feature"
+            exit 1
+          fi
 
       - name: Package
         run: |
@@ -209,13 +283,130 @@ jobs:
           retention-days: 7
 
   # ──────────────────────────────────────────────
+  # 3b. Enclave (air-gapped) deployment
+  # ──────────────────────────────────────────────
+  # Design §6.3 asks that air-gapped operation be a first-class tested
+  # configuration rather than a documented possibility. The script signs on one
+  # side, carries a single sealed file across a simulated gap, installs it with
+  # `hoike import`, and serves from it — with no admin plane, no metrics
+  # listener, no revocation source, no forwarding and no gossip. Default
+  # features on purpose: an enclave edge is the build with no management plane
+  # at all, so this job also proves that build serves.
+  enclave:
+    name: Enclave deployment
+    runs-on: ubuntu-latest
+    needs: check
+    env:
+      RUSTUP_TOOLCHAIN: "1.97"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.97"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: enclave
+      - name: Build hoike and ahu (default features)
+        run: cargo build --release --locked --bin hoike --bin ahu
+      - name: Air-gapped sign, transfer, import, serve, query
+        run: ./scripts/enclave-smoke.sh
+
+  # ──────────────────────────────────────────────
+  # 3c. Deployment assets
+  # ──────────────────────────────────────────────
+  # The units and alert rules in deploy/ are shipped artifacts, so they are
+  # gated like code: promtool checks the rules parse and unit-tests that each
+  # alert fires on the series it claims to watch, and systemd-analyze both
+  # verifies the units and holds their sandbox exposure under a threshold, so
+  # a loosened `Protect*` directive has to be argued for in review.
+  deploy-assets:
+    name: Deployment assets
+    runs-on: ubuntu-latest
+    env:
+      # Pinned with its digest: an alerting policy validated by an unverified
+      # download is not validated.
+      PROMETHEUS_VERSION: 3.6.0
+      PROMETHEUS_SHA256: 2002ef4a55a64161affccd2786c7081d4e3b3a8d08786a98b3bb110971414916
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install promtool
+        run: |
+          set -euo pipefail
+          tarball="prometheus-${PROMETHEUS_VERSION}.linux-amd64.tar.gz"
+          curl -sSLo "$tarball" \
+            "https://github.com/prometheus/prometheus/releases/download/v${PROMETHEUS_VERSION}/${tarball}"
+          echo "${PROMETHEUS_SHA256}  ${tarball}" | sha256sum -c -
+          tar xzf "$tarball" --strip-components=1 \
+            "prometheus-${PROMETHEUS_VERSION}.linux-amd64/promtool"
+          sudo install -m0755 promtool /usr/local/bin/promtool
+
+      - name: Check alerting rules
+        run: promtool check rules deploy/prometheus/hoike.rules.yml
+
+      - name: Unit-test alerting rules
+        run: promtool test rules deploy/prometheus/tests/hoike.rules.test.yml
+
+      - name: Validate the Grafana dashboard's PromQL
+        run: |
+          set -euo pipefail
+          # Every panel expression, extracted into a throwaway rules file so
+          # promtool parses it the same way Prometheus would. `$ca` is a
+          # Grafana template variable, not PromQL, so it is substituted out.
+          python3 - <<'EOF' > /tmp/dashboard-exprs.yml
+          import json
+          d = json.load(open("deploy/grafana/hoike-dashboard.json"))
+          print("groups:\n  - name: dashboard\n    rules:")
+          for i, t in enumerate(
+              t for p in d["panels"] for t in p.get("targets", [])
+          ):
+              expr = t["expr"].replace("$ca", ".*")
+              print(f"      - record: dash:e{i}\n        expr: {json.dumps(expr)}")
+          EOF
+          promtool check rules /tmp/dashboard-exprs.yml
+
+      - name: Verify systemd units
+        run: |
+          set -euo pipefail
+          # `systemd-analyze verify` resolves ExecStart=, which is an
+          # installation path rather than a property of the unit, so the copy
+          # it checks points at a binary that exists here. Every other
+          # directive is verified as shipped.
+          mkdir -p /tmp/units
+          for unit in deploy/systemd/*.service; do
+            sed 's#/usr/bin/hoike#/bin/true#' "$unit" > "/tmp/units/$(basename "$unit")"
+          done
+          systemd-analyze verify /tmp/units/*.service
+
+          # `systemd-analyze verify` resolves every Documentation= URI, so a
+          # man: reference to a page the project does not ship fails the run.
+          # It is also invisible on a minimized image whose `man` exits 0 for
+          # any argument, so assert the absence directly rather than relying on
+          # the runner having a real one.
+          if grep -n 'Documentation=man:' deploy/systemd/*.service; then
+            echo "::error::a unit references a man page; this project ships none" >&2
+            exit 1
+          fi
+
+      - name: Hold the sandbox exposure
+        run: |
+          set -euo pipefail
+          # Scale is 0-100; today the edge scores 11 and the signer and
+          # combined profiles 15. The threshold leaves room for a justified
+          # change and fails on a careless one.
+          for unit in deploy/systemd/*.service; do
+            echo "== $unit"
+            systemd-analyze security --offline=true --threshold=20 "$unit"
+          done
+
+  # ──────────────────────────────────────────────
   # 4. Release (on v* tags only)
   # ──────────────────────────────────────────────
   release:
     name: Release
     runs-on: ubuntu-latest
-    needs: [check, test, build]
-    if: startsWith(github.ref, 'refs/tags/v')
+    needs: publish-image
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     permissions:
       contents: write
     steps:
@@ -225,6 +416,7 @@ jobs:
 
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
+          pattern: hoike-*
           path: artifacts
 
       - name: Collect assets
@@ -232,7 +424,10 @@ jobs:
           mkdir -p release-assets
           find artifacts -name '*.tar.gz' -exec mv {} release-assets/ \;
           find artifacts -name '*.sha256' -exec mv {} release-assets/ \;
-          ls -lh release-assets/
+          cd release-assets
+          for target in x86_64-unknown-linux-gnu x86_64-unknown-linux-musl aarch64-unknown-linux-gnu aarch64-apple-darwin; do
+            sha256sum --check "hoike-${GITHUB_REF_NAME}-$target.tar.gz.sha256"
+          done
 
       - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
@@ -240,21 +435,69 @@ jobs:
           generate_release_notes: true
 
   # ──────────────────────────────────────────────
-  # 5. Container image (main + tags)
-  # ──────────────────────────────────────────────
+  # Build and execute the image without registry credentials, including on PRs.
   container:
-    name: Container Image
+    name: Container smoke and vulnerability scan
     runs-on: ubuntu-latest
-    needs: [check, test]
-    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - name: Build
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: Containerfile
+          push: false
+          load: true
+          tags: hoike:ci
+          labels: org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          platforms: linux/amd64
+
+      - name: Exercise the shipped image
+        run: ./scripts/container-smoke.sh hoike:ci
+      - name: Scan runtime OS packages
+        env:
+          TRIVY_VERSION: 0.77.0
+          TRIVY_SHA256: c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl --fail --silent --show-error --location --retry 3 -o trivy.tar.gz \
+            "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          echo "$TRIVY_SHA256  trivy.tar.gz" | sha256sum --check
+          tar -xzf trivy.tar.gz trivy
+          ./trivy image --image-src docker --scanners vuln --pkg-types os \
+            --severity HIGH,CRITICAL --exit-code 1 hoike:ci
+      - name: Save the tested image
+        if: github.event_name == 'push'
+        run: docker save -o "$RUNNER_TEMP/image.tar" hoike:ci
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: github.event_name == 'push'
+        with:
+          name: tested-image
+          path: ${{ runner.temp }}/image.tar
+          if-no-files-found: error
+          retention-days: 1
+
+  publish-image:
+    name: Publish tested image
+    runs-on: ubuntu-latest
+    needs: [check, test, build, enclave, deploy-assets, platform, audit, container]
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
     permissions:
       contents: read
       packages: write
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-
-      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
-
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: tested-image
+      - run: docker load -i image.tar
       - name: Log in to GHCR
         uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
@@ -273,32 +516,41 @@ jobs:
             type=semver,pattern={{major}}.{{minor}}
             type=sha
 
-      - name: Build and push
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
-        with:
-          context: .
-          file: Containerfile
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-          platforms: linux/amd64
+      - name: Push
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          set -euo pipefail
+          while IFS= read -r tag; do
+            [ -n "$tag" ] || continue
+            docker tag hoike:ci "$tag"
+            docker push "$tag"
+          done <<< "$TAGS"
 
   # ──────────────────────────────────────────────
-  # 6. Security audit (main + weekly schedule)
+  # 6. Security audit (every event) + licence/bans policy
   # ──────────────────────────────────────────────
+  # Runs on every event, pull requests included. It used to be gated on
+  # `refs/heads/main`, which was never a push trigger, so in practice it only
+  # ever ran on the monthly cron and reported `skipped` on every PR — the one
+  # gate that would have caught an advisory never gated anything.
   audit:
     name: Security Audit
     runs-on: ubuntu-latest
-    if: github.ref == 'refs/heads/main' || github.event_name == 'schedule'
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
           key: audit
-      - name: Install cargo-audit
-        run: cargo install cargo-audit
+      - name: Install cargo-audit and cargo-deny
+        run: cargo install cargo-audit cargo-deny --locked
+      # Vulnerabilities and yanked crates fail the build. Unmaintained-crate
+      # warnings remain visible until we migrate off axum-server 0.7.
       - name: Run audit
-        run: cargo audit
+        run: cargo audit --deny unsound --deny yanked
+      # Licence and duplicate-version policy — the workspace deliberately
+      # splits Apache-2.0 OR MIT (ahu) from GPL-3.0-or-later (server crates),
+      # so drift there matters.
+      - name: Run cargo-deny
+        run: cargo deny check licenses bans sources

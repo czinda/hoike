@@ -1,0 +1,69 @@
+[Unit]
+# Combined node: signs and serves in one process (`mode = "combined"`). The
+# convenient deployment and the weaker one — a compromise of the responder is
+# a compromise of the signing key. Use it for a single-site PKI, a lab, or a
+# pilot; split the tiers before the edge faces anything untrusted.
+Description=hoike OCSP responder (combined signer + edge)
+Documentation=https://github.com/czinda/hoike
+After=network-online.target
+Wants=network-online.target
+
+# Restart rate limit (a [Unit] setting, not [Service]): enough to ride out a
+# transient problem, past which an operator must look — serving a stale
+# generation, or not serving at all, is a decision a human makes.
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=exec
+User=hoike
+Group=hoike
+ExecStart=/usr/bin/hoike serve --config /etc/hoike/hoike.toml
+KillSignal=SIGTERM
+TimeoutStopSec=60
+Restart=on-failure
+RestartSec=5s
+
+StateDirectory=hoike
+StateDirectoryMode=0700
+ConfigurationDirectory=hoike
+WorkingDirectory=/var/lib/hoike
+UMask=0077
+
+EnvironmentFile=-/etc/hoike/hoike.env
+
+# ── Hardening ───────────────────────────────────────────────────────
+# The signer profile: this process holds keys and writes bundles.
+#   systemd-analyze security --offline=true hoike-combined.service
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+PrivateTmp=yes
+PrivateMounts=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectProc=invisible
+ProcSubset=pid
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources @obsolete
+RemoveIPC=yes
+ReadOnlyPaths=/etc/hoike
+ReadWritePaths=/var/lib/hoike
+# Add PrivateDevices=yes unless a PKCS#11 token is configured; see
+# hoike-signer.service for what a token needs instead.
+
+[Install]
+WantedBy=multi-user.target

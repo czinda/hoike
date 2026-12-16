@@ -1,0 +1,299 @@
+# Prometheus alerting rules for hoike.
+#
+# Design §9 names the two that matter most: `hoike_bundle_next_update_seconds`
+# trending toward zero (status is about to go stale), and any nonzero
+# `hoike_bundle_load_failures_total{reason="rollback"}` or `reason="fork"`
+# (someone is attacking you, or your signer forked — a human is needed either
+# way). The rest cover what an operator cannot see from those two.
+#
+# Every metric here is one `hoike-server/src/obs.rs` emits; nothing is
+# aspirational. They exist only in a binary built with `--features metrics`
+# and scraped on `server.metrics_listen`.
+#
+# Validate and test after any edit:
+#   promtool check rules deploy/prometheus/hoike.rules.yml
+#   promtool test rules deploy/prometheus/tests/hoike.rules.test.yml
+#
+# Thresholds assume a daily generation with a ~24h validity window. Scale the
+# `for:` durations and the `next_update` thresholds to your own window; the
+# comments say what each one means so the arithmetic is yours to redo.
+
+groups:
+  # ────────────────────────────────────────────────────────────────
+  # Freshness: is the responder still answering from a live generation?
+  # ────────────────────────────────────────────────────────────────
+  - name: hoike-freshness
+    rules:
+      - alert: HoikeBundleExpiringSoon
+        # The gauge is computed at scrape time against `next_update_min`, so it
+        # falls in real time. Four hours gives a daily signer two missed passes
+        # of margin before responses go stale.
+        expr: hoike_bundle_next_update_seconds < 14400
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "hoike bundle for CA {{ $labels.ca }} expires in under 4h"
+          description: >-
+            The generation serving CA {{ $labels.ca }} (producer
+            {{ $labels.producer }}) has {{ $value | humanizeDuration }} left
+            before nextUpdate. Clients that honour it will treat the response
+            as stale after that. Check the signer: generation may have stopped,
+            or publication to this node may have.
+
+      - alert: HoikeBundleExpired
+        # Past zero the responder keeps serving — admission checked the window
+        # at load, not per request — so this is an availability *and* a
+        # correctness problem: revocations since the last generation are
+        # invisible.
+        expr: hoike_bundle_next_update_seconds <= 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "hoike bundle for CA {{ $labels.ca }} is past nextUpdate"
+          description: >-
+            The generation for CA {{ $labels.ca }} is past its nextUpdate and
+            any revocation since it was produced is not being served. Produce
+            and publish a new generation now.
+
+      - alert: HoikeBundleStale
+        # Independent of the window: a signer that stopped producing shows up
+        # here even if someone issued a generation with a long window.
+        expr: hoike_bundle_age_seconds > 172800
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: "hoike bundle for CA {{ $labels.ca }} is over 48h old"
+          description: >-
+            No newer generation has reached this node in
+            {{ $value | humanizeDuration }}. The signer may be healthy and the
+            publication path broken; compare `hoike_bundle_epoch` here against
+            the signer's.
+
+      - alert: HoikeEpochNotAdvancing
+        # A fleet-level reading: the epoch gauge flat for a day on a CA whose
+        # signer runs daily means generations are being produced and not
+        # arriving, or not being produced at all.
+        expr: changes(hoike_bundle_epoch[24h]) == 0
+        for: 1h
+        labels:
+          severity: warning
+        annotations:
+          summary: "hoike epoch for CA {{ $labels.ca }} has not advanced in 24h"
+          description: >-
+            Epoch {{ $value }} has been the serving generation for CA
+            {{ $labels.ca }} for over a day. Expected for a weekly signer;
+            for a daily one, something stopped.
+
+  # ────────────────────────────────────────────────────────────────
+  # Integrity: the failures that mean a human, not a retry
+  # ────────────────────────────────────────────────────────────────
+  - name: hoike-integrity
+    rules:
+      - alert: HoikeBundleRollbackRejected
+        # Design §9: "someone is either attacking you or your signer forked —
+        # both need a human immediately". The rejection itself is the
+        # responder working correctly; the alert is for the cause.
+        expr: increase(hoike_bundle_load_failures_total{reason="rollback"}[15m]) > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: "hoike rejected a rolled-back generation for CA {{ $labels.ca }}"
+          description: >-
+            A bundle with an epoch at or below the committed high-water mark
+            was offered to CA {{ $labels.ca }} and refused. Either an old
+            generation is being replayed at this node, or state was restored
+            without its matching bundle snapshots. Read the `bundle_admission`
+            audit events before touching the state directory.
+
+      - alert: HoikeBundleForkRejected
+        expr: increase(hoike_bundle_load_failures_total{reason="fork"}[15m]) > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: "hoike detected a forked generation chain for CA {{ $labels.ca }}"
+          description: >-
+            A generation claimed an epoch already committed with a different
+            manifest digest: two signers produced for CA {{ $labels.ca }} at
+            the same epoch, or one signer's state was rolled back and it
+            re-produced. Stop the second writer before publishing anything
+            else.
+
+      - alert: HoikeBundleLoadFailing
+        # Everything that is not rollback or fork: a broken file, a seal that
+        # does not verify, an unreadable state directory.
+        expr: increase(hoike_bundle_load_failures_total{reason!~"rollback|fork"}[30m]) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "hoike cannot load bundles for CA {{ $labels.ca }} ({{ $labels.reason }})"
+          description: >-
+            Bundle load is failing with reason {{ $labels.reason }}. The
+            responder keeps serving the last committed generation, so this is
+            not yet an outage — it becomes one when that generation expires.
+
+      - alert: HoikeRoutingCollision
+        # Two configured scopes answering for one serial under the same issuer
+        # hashes: a re-keyed CA kept alongside its predecessor, a cross-signed
+        # pair, a half-done migration. The responder answers from the first by
+        # configuration order, which may not be the one you meant.
+        expr: increase(hoike_routing_collisions_total[1h]) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "hoike has overlapping CA scopes for CA {{ $labels.ca }}"
+          description: >-
+            More than one configured scope holds an entry for the same serial
+            under the same issuer hashes. Answers come from the first scope by
+            configuration order. Check `hoike_routing_collision_scopes` for how
+            many overlap and the `routing_collision` audit events for serials.
+
+      - alert: HoikeCompletenessDowngraded
+        # A generation that claimed authoritative-complete but could not prove
+        # it now answers `unauthorized` instead of `unknown` for serials it
+        # does not hold. Correct, and a visible behaviour change.
+        expr: increase(hoike_completeness_downgrades_total[1h]) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "hoike downgraded CA {{ $labels.ca }} to partial completeness"
+          description: >-
+            The delete view was older than the reconciliation bound, so the
+            generation was published as `partial`. Unknown serials now answer
+            `unauthorized` rather than a signed `unknown`. Check the directory
+            feed and `reconcile_secs`.
+
+  # ────────────────────────────────────────────────────────────────
+  # Serving: the data plane itself
+  # ────────────────────────────────────────────────────────────────
+  - name: hoike-serving
+    rules:
+      - alert: HoikeResponderDown
+        # `up` comes from the scrape, so this fires when the metrics listener
+        # stops answering — which on a single-listener node means the process
+        # is gone. Adjust the job name to your scrape config.
+        expr: up{job="hoike"} == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "hoike responder {{ $labels.instance }} is not answering scrapes"
+          description: >-
+            Prometheus cannot reach {{ $labels.instance }}. OCSP clients fail
+            open or closed depending on their own policy; treat this as an
+            outage of the status service.
+
+      - alert: HoikeInternalErrors
+        expr: increase(hoike_requests_total{status="internalError"}[15m]) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "hoike is returning internalError for CA {{ $labels.ca }}"
+          description: >-
+            An internalError response means the responder could not answer a
+            request it should have been able to answer — a live-signing
+            failure, a forward with no URL, or a malformed stored response.
+
+      - alert: HoikeUnauthorizedSurge
+        # `unauthorized` is the correct answer for an out-of-scope serial
+        # (RFC 9919), so a baseline is normal. A surge usually means a CA was
+        # dropped from the configuration or its bundle stopped loading, and
+        # every client for it is now being told nothing.
+        expr: >-
+          sum by (ca) (rate(hoike_requests_total{status="unauthorized"}[10m]))
+          > 0.5 * sum by (ca) (rate(hoike_requests_total[10m]))
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "over half of hoike's answers for CA {{ $labels.ca }} are unauthorized"
+          description: >-
+            Most requests are being answered `unauthorized`. Check that the
+            CA's scope is still configured and its bundle still loads; an
+            unloaded scope answers every serial this way.
+
+      - alert: HoikeRequestLatencyHigh
+        # Serving is a binary search over an mmap-able index; p99 above 100ms
+        # means something other than lookup is in the path.
+        expr: >-
+          histogram_quantile(
+            0.99,
+            sum by (ca, le) (rate(hoike_request_duration_seconds_bucket[5m]))
+          ) > 0.1
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "hoike p99 latency for CA {{ $labels.ca }} is over 100ms"
+          description: >-
+            p99 is {{ $value | humanizeDuration }}. Pre-signed serving should
+            be far below this; look for nonce forwarding, live signing, or a
+            node under memory pressure.
+
+      - alert: HoikeSha1CertIdsPersist
+        # Not a failure: RFC 9919 §3.2.2 requires dual CertID support, and
+        # clients still send SHA-1. Worth watching so the dual-CertID cost can
+        # eventually be dropped, which is why design §9 says "watch SHA-1
+        # decline to zero".
+        expr: >-
+          sum by (ca) (rate(hoike_certid_hash_alg_total{alg="1.3.14.3.2.26"}[1h])) > 0
+        for: 24h
+        labels:
+          severity: info
+        annotations:
+          summary: "clients still send SHA-1 CertIDs for CA {{ $labels.ca }}"
+          description: >-
+            SHA-1 CertIDs are still arriving. Dual-CertID bundles must stay
+            enabled for this CA; they roughly double entry count.
+
+  # ────────────────────────────────────────────────────────────────
+  # Signer and fleet
+  # ────────────────────────────────────────────────────────────────
+  - name: hoike-signer
+    rules:
+      - alert: HoikeSignerGenerationSlow
+        expr: >-
+          histogram_quantile(
+            0.9,
+            sum by (ca, le) (rate(hoike_signer_generation_duration_seconds_bucket[1h]))
+          ) > 600
+        for: 1h
+        labels:
+          severity: warning
+        annotations:
+          summary: "hoike signer passes for CA {{ $labels.ca }} take over 10 minutes"
+          description: >-
+            Generation is taking {{ $value | humanizeDuration }} at p90. A pass
+            that approaches the generation interval leaves no room for a
+            retry, and an off-cycle urgent revocation has to wait behind it.
+
+      - alert: HoikeGossipMembersDown
+        expr: hoike_gossip_members{state="down"} > 0
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $value }} hoike fleet members are down"
+          description: >-
+            SWIM reports members in the `down` state. A down edge is not
+            serving; a down signer is not producing. Membership is not
+            authority — check the node itself, not only the gossip view.
+
+      - alert: HoikeGossipNoPeers
+        # A node that sees only itself has either lost the mesh or was never
+        # seeded. Gossip carries no authority, so this is informational — but
+        # a silent split is worth knowing about.
+        expr: hoike_gossip_members{state="alive"} < 2
+        for: 30m
+        labels:
+          severity: info
+        annotations:
+          summary: "hoike node {{ $labels.instance }} sees no live peers"
+          description: >-
+            Only this node is alive in its own membership view. Check
+            `gossip.seeds` and that the gossip port is reachable between
+            nodes.

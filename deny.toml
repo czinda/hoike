@@ -1,0 +1,64 @@
+# cargo-deny policy.
+#
+# The workspace deliberately splits licences — `ahu` is Apache-2.0 OR MIT so
+# that a differently licensed responder can implement against the reference
+# reader, while the server crates are GPL-3.0-or-later. That split is the
+# reason this file exists: licence drift in the dependency graph is a product
+# decision, not a detail.
+#
+# Vulnerability scanning lives in `cargo audit`; this file covers licences,
+# duplicate versions and source provenance.
+
+[graph]
+all-features = true
+
+[licenses]
+# Permissive licences plus the ones the RustCrypto/rustls ecosystem actually
+# uses. Anything copyleft-incompatible with GPL-3.0-or-later distribution, or
+# simply unrecognised, fails the check rather than being waved through.
+allow = [
+    # hoike's own crates: the server tier is GPL-3.0-or-later (matching
+    # kipuka), `ahu` is Apache-2.0 OR MIT.
+    "GPL-3.0-or-later",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "MIT",
+    "MIT-0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "CDLA-Permissive-2.0",
+    "MPL-2.0",
+    "CC0-1.0",
+]
+confidence-threshold = 0.9
+
+[bans]
+# Duplicate major versions are a fact of life mid-ecosystem-migration here:
+# the tree knowingly carries two `der`/`spki`/`signature` generations because
+# x509-ocsp 0.2 sits on der 0.7 while ahu and cms sit on der 0.8. Warn so the
+# count is visible in CI output, and fail only on the things below.
+multiple-versions = "warn"
+# Warn, not deny: the crates reference each other as bare `path = "../ahu"`,
+# and `allow-wildcard-paths` exempts those only for crates marked
+# `publish = false`. None is marked, because whether anything beyond `ahu`
+# should ever reach crates.io is an open question (the licence split exists so
+# that `ahu` can be depended on; the server tier has no such need). Settle
+# that, then either add `version` next to `path` or mark the server crates
+# unpublishable, and raise this back to `deny`.
+wildcards = "warn"
+allow-wildcard-paths = true
+deny = [
+    # Pulls in a second TLS stack and a second crypto boundary. All TLS here
+    # runs on rustls over aws-lc-rs, deliberately and for FIPS alignment.
+    { name = "openssl" },
+    { name = "openssl-sys" },
+    { name = "native-tls" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

@@ -1,0 +1,280 @@
+# promtool unit tests for deploy/prometheus/hoike.rules.yml.
+#
+# These are the evidence that each alert fires on the series it claims to watch
+# — cheaper and more repeatable than waiting for a demo deployment to go stale.
+# Run:
+#   promtool test rules deploy/prometheus/tests/hoike.rules.test.yml
+#
+# Series values are written in promtool's expanding notation: `A+B x N` means
+# N samples starting at A, stepping by B.
+
+rule_files:
+  - ../hoike.rules.yml
+
+evaluation_interval: 1m
+
+tests:
+  # ────────────────────────────────────────────────────────────────
+  - interval: 1m
+    name: a generation running out of validity warns, then goes critical
+    input_series:
+      # Starts with 5h left and loses a minute of it every minute.
+      - series: 'hoike_bundle_next_update_seconds{ca="prod-ca",producer="hoike-signer"}'
+        values: '18000-60x400'
+    alert_rule_test:
+      # 20 minutes in there is still 4h40m left: nothing yet.
+      - eval_time: 20m
+        alertname: HoikeBundleExpiringSoon
+        exp_alerts: []
+      # Under 4h at minute 60; the rule needs 15m of it.
+      - eval_time: 80m
+        alertname: HoikeBundleExpiringSoon
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              ca: prod-ca
+              producer: hoike-signer
+            exp_annotations:
+              summary: "hoike bundle for CA prod-ca expires in under 4h"
+              description: >-
+                The generation serving CA prod-ca (producer hoike-signer) has
+                3h 40m 0s left before nextUpdate. Clients that honour it will
+                treat the response as stale after that. Check the signer:
+                generation may have stopped, or publication to this node may
+                have.
+      # Zero at minute 300; critical needs 5m past that.
+      - eval_time: 310m
+        alertname: HoikeBundleExpired
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              ca: prod-ca
+              producer: hoike-signer
+            exp_annotations:
+              summary: "hoike bundle for CA prod-ca is past nextUpdate"
+              description: >-
+                The generation for CA prod-ca is past its nextUpdate and any
+                revocation since it was produced is not being served. Produce
+                and publish a new generation now.
+
+  # ────────────────────────────────────────────────────────────────
+  - interval: 1m
+    name: a rejected rollback pages immediately
+    input_series:
+      - series: 'hoike_bundle_load_failures_total{ca="prod-ca",reason="rollback"}'
+        values: '0x5 1x20'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: HoikeBundleRollbackRejected
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: HoikeBundleRollbackRejected
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              ca: prod-ca
+              reason: rollback
+            exp_annotations:
+              summary: "hoike rejected a rolled-back generation for CA prod-ca"
+              description: >-
+                A bundle with an epoch at or below the committed high-water
+                mark was offered to CA prod-ca and refused. Either an old
+                generation is being replayed at this node, or state was
+                restored without its matching bundle snapshots. Read the
+                `bundle_admission` audit events before touching the state
+                directory.
+      # The same increase must not trip the catch-all rule, which excludes
+      # rollback and fork — otherwise every rollback pages twice.
+      - eval_time: 12m
+        alertname: HoikeBundleLoadFailing
+        exp_alerts: []
+
+  # ────────────────────────────────────────────────────────────────
+  - interval: 1m
+    name: a forked chain pages, and an ordinary load failure only warns
+    input_series:
+      - series: 'hoike_bundle_load_failures_total{ca="prod-ca",reason="fork"}'
+        values: '0x3 1x20'
+      - series: 'hoike_bundle_load_failures_total{ca="lab-ca",reason="bundle"}'
+        values: '0x3 1x20'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: HoikeBundleForkRejected
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              ca: prod-ca
+              reason: fork
+            exp_annotations:
+              summary: "hoike detected a forked generation chain for CA prod-ca"
+              description: >-
+                A generation claimed an epoch already committed with a
+                different manifest digest: two signers produced for CA prod-ca
+                at the same epoch, or one signer's state was rolled back and it
+                re-produced. Stop the second writer before publishing anything
+                else.
+      - eval_time: 15m
+        alertname: HoikeBundleLoadFailing
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              ca: lab-ca
+              reason: bundle
+            exp_annotations:
+              summary: "hoike cannot load bundles for CA lab-ca (bundle)"
+              description: >-
+                Bundle load is failing with reason bundle. The responder keeps
+                serving the last committed generation, so this is not yet an
+                outage — it becomes one when that generation expires.
+
+  # ────────────────────────────────────────────────────────────────
+  - interval: 1m
+    name: overlapping CA scopes warn
+    input_series:
+      - series: 'hoike_routing_collisions_total{ca="prod-ca"}'
+        values: '0x10 3x60'
+      - series: 'hoike_routing_collision_scopes{ca="prod-ca"}'
+        values: '2x70'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: HoikeRoutingCollision
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              ca: prod-ca
+            exp_annotations:
+              summary: "hoike has overlapping CA scopes for CA prod-ca"
+              description: >-
+                More than one configured scope holds an entry for the same
+                serial under the same issuer hashes. Answers come from the
+                first scope by configuration order. Check
+                `hoike_routing_collision_scopes` for how many overlap and the
+                `routing_collision` audit events for serials.
+
+  # ────────────────────────────────────────────────────────────────
+  - interval: 1m
+    name: a scope that answers unauthorized for everything is caught
+    input_series:
+      # 9 of every 10 answers are unauthorized: the shape of a CA whose bundle
+      # stopped loading while its clients keep asking.
+      - series: 'hoike_requests_total{ca="prod-ca",status="unauthorized",method="post"}'
+        values: '0+9x60'
+      - series: 'hoike_requests_total{ca="prod-ca",status="good",method="post"}'
+        values: '0+1x60'
+    alert_rule_test:
+      - eval_time: 40m
+        alertname: HoikeUnauthorizedSurge
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              ca: prod-ca
+            exp_annotations:
+              summary: "over half of hoike's answers for CA prod-ca are unauthorized"
+              description: >-
+                Most requests are being answered `unauthorized`. Check that the
+                CA's scope is still configured and its bundle still loads; an
+                unloaded scope answers every serial this way.
+
+  # ────────────────────────────────────────────────────────────────
+  - interval: 1m
+    name: a healthy responder raises nothing
+    input_series:
+      # Fresh generation, advancing epoch, all answers good, no failures.
+      - series: 'hoike_bundle_next_update_seconds{ca="prod-ca",producer="hoike-signer"}'
+        values: '86400-60x120'
+      - series: 'hoike_bundle_age_seconds{ca="prod-ca",producer="hoike-signer"}'
+        values: '0+60x120'
+      - series: 'hoike_requests_total{ca="prod-ca",status="good",method="post"}'
+        values: '0+10x120'
+      - series: 'up{job="hoike",instance="edge-1:2561"}'
+        values: '1x120'
+    alert_rule_test:
+      - eval_time: 100m
+        alertname: HoikeBundleExpiringSoon
+        exp_alerts: []
+      - eval_time: 100m
+        alertname: HoikeBundleExpired
+        exp_alerts: []
+      - eval_time: 100m
+        alertname: HoikeBundleStale
+        exp_alerts: []
+      - eval_time: 100m
+        alertname: HoikeUnauthorizedSurge
+        exp_alerts: []
+      - eval_time: 100m
+        alertname: HoikeResponderDown
+        exp_alerts: []
+      - eval_time: 100m
+        alertname: HoikeInternalErrors
+        exp_alerts: []
+
+  # ────────────────────────────────────────────────────────────────
+  - interval: 1m
+    name: a responder that stops answering scrapes pages
+    input_series:
+      - series: 'up{job="hoike",instance="edge-1:2561"}'
+        values: '1x10 0x10'
+    alert_rule_test:
+      - eval_time: 11m
+        alertname: HoikeResponderDown
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: HoikeResponderDown
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              job: hoike
+              instance: edge-1:2561
+            exp_annotations:
+              summary: "hoike responder edge-1:2561 is not answering scrapes"
+              description: >-
+                Prometheus cannot reach edge-1:2561. OCSP clients fail open or
+                closed depending on their own policy; treat this as an outage
+                of the status service.
+
+  # ────────────────────────────────────────────────────────────────
+  - interval: 1m
+    name: a downgraded completeness claim warns
+    input_series:
+      - series: 'hoike_completeness_downgrades_total{ca="dir-ca"}'
+        values: '0x5 1x40'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: HoikeCompletenessDowngraded
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              ca: dir-ca
+            exp_annotations:
+              summary: "hoike downgraded CA dir-ca to partial completeness"
+              description: >-
+                The delete view was older than the reconciliation bound, so the
+                generation was published as `partial`. Unknown serials now
+                answer `unauthorized` rather than a signed `unknown`. Check the
+                directory feed and `reconcile_secs`.
+
+  # ────────────────────────────────────────────────────────────────
+  - interval: 1m
+    name: a down fleet member warns
+    input_series:
+      - series: 'hoike_gossip_members{state="down"}'
+        values: '0x5 1x30'
+      - series: 'hoike_gossip_members{state="alive"}'
+        values: '4x35'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: HoikeGossipMembersDown
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              state: down
+            exp_annotations:
+              summary: "1 hoike fleet members are down"
+              description: >-
+                SWIM reports members in the `down` state. A down edge is not
+                serving; a down signer is not producing. Membership is not
+                authority — check the node itself, not only the gossip view.
+      # Four alive peers: no split-brain alert.
+      - eval_time: 20m
+        alertname: HoikeGossipNoPeers
+        exp_alerts: []

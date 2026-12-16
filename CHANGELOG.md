@@ -1,0 +1,311 @@
+# Changelog
+
+All notable changes to this project are recorded here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
+[Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+Status words in this file describe *implementation*, never production
+qualification or any certification. See
+[`docs/delivery-gap-analysis-2026-12-15.md`](docs/delivery-gap-analysis-2026-12-15.md)
+for what is built versus what is qualified.
+
+## [Unreleased] — 0.3.0
+
+Release-readiness and operability work (phases 1 and 2 of the delivery gap
+analysis). The OCSP data plane's decisions are unchanged: request parsing,
+routing, bundle admission and status selection answer exactly as before. Both
+test suites pass — 342 on default features and 391 with
+`tls,metrics,pkcs11,dogtag-sync`, up from 333 and 382 by the regression tests
+added below — alongside a clean `cargo clippy --all-features -D warnings`,
+`cargo audit` and `cargo deny`.
+
+### Security
+
+- **Dependency advisories closed.** `cargo audit` reported seven advisories
+  and five yanked crates. All are resolved: `serde_json` 1.0.151 → 1.0.157
+  (RUSTSEC-2026-0650 stack overflow parsing untrusted input, plus
+  RUSTSEC-2026-0649 and -0659), `url` 2.5.8 → 2.5.9 (RUSTSEC-2026-0592),
+  `rustix` 1.1.4 → 1.1.6 (RUSTSEC-2026-0486), `quinn-udp` 0.5.15 → 0.5.16
+  (RUSTSEC-2026-0538), and the yanked `ecdsa` 0.17.0 → 0.17.1,
+  `serde`/`serde_core`/`serde_derive` 1.0.229 → 1.0.230 and `pin-project-lite`.
+
+  Two needed dependency bumps rather than a lockfile refresh. `ed25519-dalek`
+  2 → 3 carries `curve25519-dalek` 4.1.3 → 5.1.0, closing RUSTSEC-2026-0620
+  (scalar-multiplication bug in the AVX-512 backend) under the Ed25519
+  verification that authenticates gossip broadcasts. `rusqlite` 0.32 → 0.44
+  carries `libsqlite3-sys` to 0.41, closing RUSTSEC-2026-0459
+  (CVE-2026-119375) in the issuance mirror. Neither required a source change.
+
+  The gossip decoder reads a typed `GossipMessage`. The JSON stack overflow
+  concerns deserialization into `Value`, and its reachability through gossip
+  has not been established. The affected curve25519-dalek 4.1.3 backend
+  requires a nightly compiler and specific AVX-512 hardware.
+
+- **Web UI dependencies.** Update React Router to 7.18.7, Vite to 6.4.6,
+  cross-spawn to 7.1.2 and typescript-eslint to 8.76.0. CI and the image
+  builder use Node 24 LTS. High and critical npm findings block publication.
+
+- **Release checks.** Pull requests run the container smoke test and scan
+  runtime OS packages for high and critical vulnerabilities. Publication
+  waits for the audit, platform tests, all archive builds, deployment checks
+  and container checks. The release verifies all four archive checksums.
+
+- **Serials query parameters are bounded.** `?ca=` is capped at 256 bytes and
+  `?cursor=`, `?since=` and the `/{serial}` path segment at 1 KiB, checked
+  before the audit line is written and before any hex decode. Hyper applies no
+  default URI-length cap, so an authenticated Viewer could previously spend
+  arbitrary allocation and audit-log volume on one request. Closes LOW-1 of the
+  2026-12-09 differential review.
+
+- **`rustls-pemfile` removed from first-party code.** PEM loading in
+  `hoike-server/src/tls.rs` and the LDAPS CA bundle loader in
+  `hoike-sign/src/dogtag_sync.rs` now use `rustls::pki_types::pem::PemObject`.
+  The crate is unmaintained (RUSTSEC-2025-0134) with no fixed upgrade; it
+  remains in the tree only transitively, through `axum-server`.
+
+### Added
+
+- `CHANGELOG.md` (this file).
+- `deny.toml` and a `cargo-deny` gate covering licences, banned crates
+  (a second TLS stack: `openssl`, `openssl-sys`, `native-tls`) and source
+  provenance. The workspace's deliberate licence split — `ahu` under
+  Apache-2.0 OR MIT so other responders can implement against the reference
+  reader, server crates under GPL-3.0-or-later — is now enforced, not just
+  documented.
+- `[profile.release]`: thin LTO, one codegen unit, symbol stripping, and
+  `panic = "abort"` so a panicking signer crashes cleanly rather than
+  unwinding while holding the writer lock.
+- **Bundle identity.** The signer assigns each generation a UUIDv7 `bundle_id`
+  (the format spec's recommendation; previously every bundle shipped with the
+  nil UUID, indistinguishable from every other). It is surfaced in
+  `ahu inspect`, in the `signer_generation` and `bundle_install*` audit events,
+  in `POST /api/admin/sign*` responses, in `GET /api/admin/bundles`, and as a
+  Bundle ID column in the web UI's bundle table. A bundle materialized by
+  `ahu apply` no longer inherits its base's identity: it gets one derived from
+  the delta-chain head digest (UUIDv8, the application-defined version), so the
+  pure function stays pure — replaying a chain reproduces the same identity —
+  while two distinct artifacts never share one id.
+- **`deploy/`: reference packaging.** Hardened systemd units for the edge,
+  signer and combined profiles — empty capability bounding set, the `Protect*`
+  / `Restrict*` set, a `@system-service` syscall filter, `PrivateUsers` on the
+  edge — scoring 1.1 (edge) and 1.5 (signer, combined) under
+  `systemd-analyze security`, with sysusers and tmpfiles fragments. An RPM spec
+  that builds with the shipped feature set and splits `ahu` into its own
+  Apache-2.0 OR MIT subpackage. A two-tier compose example (one signer, two
+  keyless edges, bundles mounted read-only, separate state directories) with a
+  material generator. A configuration template that deliberately will not
+  start: it declares no CA scope, because a default that happens to serve
+  something is worse than one that refuses. Closes D2, except that the RPM has
+  not been built or installed on RHEL 9 — there is no RPM toolchain in CI, and
+  `deploy/README.md` says so rather than implying otherwise.
+- **`deploy/prometheus/hoike.rules.yml` and a Grafana dashboard.** Seventeen
+  alerts: the two design §9 calls out as needing a human immediately (a
+  rejected rollback, a detected fork), bundle expiry and staleness, a flat
+  epoch, ordinary load failures, routing collisions, completeness downgrades,
+  process-down, internal errors, an `unauthorized` surge, p99 latency, SHA-1
+  CertIDs still arriving, slow signer passes and fleet membership. Each one
+  has a promtool unit test that drives the series and asserts it fires, which
+  is better evidence than watching a demo go stale. The 15-panel dashboard
+  uses only metrics `obs.rs` actually emits. Closes D3.
+- **`deploy-assets` CI job** (both pipelines): `promtool check rules`,
+  `promtool test rules`, the dashboard's PromQL parsed as rules, and — on
+  GitHub — `systemd-analyze verify` plus a sandbox-exposure threshold, so
+  loosening a `Protect*` directive has to be argued for in review. promtool is
+  pinned by digest.
+- **Enclave (air-gapped) CI job.** `scripts/enclave-smoke.sh` runs the whole
+  offline path from an empty directory: it generates a CA, two end-entity
+  certificates, a CRL and a seal pair; signs a sealed bundle; carries one file
+  across a simulated gap; installs it with `hoike import`; and serves from it
+  with no admin plane, no metrics listener, no revocation source, no forwarding
+  and no gossip. It asserts the authenticated installation, the
+  `None configured` trusted-channel posture, an anti-rollback rejection of a
+  replayed older generation (the sneakernet failure mode), GOOD / REVOKED /
+  Unauthorized answers, `ahu verify` against the pin, and that no private key
+  material reached the enclave side. Wired into both pipelines (`Enclave
+  deployment` / `enclave-deployment`) at default features — an enclave edge is
+  the build with no management plane at all — and the GitHub release job now
+  depends on it. Design §6.3 asked for exactly this. Closes D4.
+- **`hoike query` takes certificate files.** `--cert FILE` supplies the serial
+  number and `--issuer FILE` both issuer hashes (PEM or DER), derived with the
+  rules the signer uses: the issuing certificate's subject DER and the raw bits
+  of its SPKI key. Given both, the query is refused when the issuer did not
+  issue the certificate — previously the responder answered `unauthorized` with
+  nothing to say why. The derived SHA-256 issuer name and key hashes are printed,
+  so a failing query can be compared against `ahu inspect`'s CA scopes.
+  `--issuer-name-b64` / `--issuer-key-b64` still work for cases with no issuer
+  certificate at hand, and produce a byte-identical CertID (pinned by a test).
+  `demo/scripts/extract-certid-params.py` is removed: the native demo and the
+  Compose client (which reproduced the preimages with an `openssl asn1parse`
+  offset walk) now both pass certificate files, so the derivation has one
+  implementation instead of three that could drift.
+- **Routing-collision metric.** `hoike_routing_collisions_total{ca}` and
+  `hoike_routing_collision_scopes{ca}` record the case design §3.2 names: two
+  configured scopes answering for one serial under the same issuer hashes. The
+  responder already logged it and answered from the first scope by
+  configuration order; it now also emits the audit event
+  `routing_collision` and the metric, so a misconfigured fleet is visible on a
+  dashboard rather than only in a log a level filter may drop. The count rides
+  out of `hoike-core` on `LookupResult.scopes_matched` (that crate has no
+  metrics dependency) and the server records it.
+
+### Changed
+
+- **Shipped artifacts now carry the management plane.** Every crate defaults
+  to `features = []`, and both the release build and the container image built
+  with cargo's defaults — so the published binaries and image had no admin or
+  metrics TLS, no `/metrics`, no directory source, no HSM support and no web
+  UI, three of which the NIAP matrix credits as implemented. Both now build
+  with `tls,metrics,pkcs11,dogtag-sync,embed-webui` (`RELEASE_FEATURES`), the
+  Containerfile builds the web UI in its own stage first, and the release job
+  fails if the resulting binary cannot serve a `metrics_listen` config.
+
+- **`metrics_listen` without the `metrics` feature is refused.** It previously
+  bound the port and answered every scrape with HTTP 503, with no startup
+  warning and nothing from `hoike check` — an operator would wire up a
+  Prometheus job that silently never worked. It is now a config error at
+  startup and in `hoike check`, the same contract `admin_tls` already had.
+  `Config::validate_transport` takes a second `metrics_supported` argument.
+
+- **CI runs on pushes.** The GitHub workflow had no `push` trigger beyond
+  tags, so branch pushes ran nothing, and the `container` and `audit` jobs
+  were unreachable by their own `if:` conditions — `Security Audit` reported
+  `skipped` on every pull request, meaning the one gate that would have caught
+  the advisories above had never gated anything. `push: branches: ['**']` is
+  added and the audit job now runs on every event. GitLab gained an equivalent
+  `supply-chain-audit` job, which it had lacked entirely.
+
+- **CI checks `hoike-sign` with `pkcs11` on its own**, in addition to the
+  existing multi-package check, which unified features and hid the break
+  below.
+
+- `hoike check` labels build and transport failures `Build/transport:` rather
+  than `Mode:`, which described the wrong thing.
+
+### Fixed
+
+- **`cargo check -p hoike-sign --features pkcs11` no longer fails.**
+  `signature` 2.2.0 gates `Error::from_source` behind its `std` feature, and
+  `hoike-sign` declared a bare `signature = "2"`; the workspace build only
+  worked because another member happened to enable `std`. Any downstream crate
+  depending on `hoike-sign` with `pkcs11` alone hit `E0599`. Open since the
+  2026-12-09 differential review (LOW-3).
+
+- **Bundle errors in `hoike check` name the file.** A missing bundle produced
+  a bare `I/O error: No such file or directory (os error 2)` with no path,
+  leaving no way to see which `bundle_dir/<label>.ahu` was expected.
+
+- **The empty NIAP heading in `hoike check`.** An edge with no management or
+  inter-component channels printed
+  `── Transport / Trusted Channels (NIAP PPCA) ──` with nothing under it, which
+  reads as "the check did not run" rather than "there is nothing to check". It
+  now says which it is, naming the OCSP data plane as the only channel and why
+  it is plaintext by design. The enclave CI job asserts that line.
+
+- **The container image could not start, and never could.** The build stage
+  (`rust:1.97-slim`, which floats to the current Debian — trixie, glibc 2.41)
+  and the runtime stage (`gcr.io/distroless/cc-debian12`, which provides
+  GLIBC_2.36 at most) had drifted apart, so the binary's dynamic linking could
+  not be satisfied:
+
+  ```
+  hoike: /lib/x86_64-linux-gnu/libc.so.6: version `GLIBC_2.38' not found (required by hoike)
+  ```
+
+  The `Container Image` job reported success regardless, because it pushed
+  straight from the builder and nothing executed the result — the image
+  published from the `v0.2.0` tag on 2026-08-29 has this defect *and* was built
+  with cargo's default features, so it has no `/metrics`, no admin TLS, no
+  directory source, no HSM and no web UI.
+
+  Both bases are now pinned to an explicit, matching Debian release
+  (`rust:1.97-slim-trixie` and `distroless/cc-debian13`, glibc 2.41 on each),
+  and the job builds with `load: true`, runs `scripts/container-smoke.sh`, and
+  pushes only the exact image that passed. The script checks the entrypoint and
+  dynamic linking, signs a bundle with the image's own `hoike sign`, inspects it
+  with the image's own `ahu`, serves it and reads back REVOKED and GOOD, scrapes
+  `/metrics` for `hoike_*` series (which a cargo-default build cannot serve),
+  and asserts the nonroot posture. Verified in both directions: the fixed image
+  passes, the `cc-debian12` one fails on the first check with the production
+  error.
+
+- **`hoike-edge.service` referenced a man page that does not exist.**
+  `Documentation=man:hoike(8)` named a page the project does not ship (and
+  that the signer and combined units did not claim), so
+  `systemd-analyze verify` failed the unit with
+  `Command 'man hoike(8)' failed with code 16`. The line is removed, and the
+  CI job now also asserts directly that no unit declares a `man:` URI — the
+  check is otherwise invisible on a minimized image whose `man` exits 0 for
+  any argument.
+
+- **The shipped RPM configuration template could not be initialised.**
+  `deploy/rpm/hoike.toml` set `state_db = "/var/lib/hoike"` while the package
+  also creates `/var/lib/hoike/bundles` inside it, so `hoike init-state`
+  refused the directory with *"directory already contains 'bundles' — restore
+  state and recovery material together instead of re-initializing"* — a first
+  start that could never succeed. The template now uses
+  `/var/lib/hoike/state`, which is also the built-in default, and the RPM,
+  tmpfiles and unit comments create and name that directory. Found by running
+  the template, not by reading it.
+
+- **Duplicate CI runs.** Listing every branch under `push` while also running
+  on `pull_request` ran the whole pipeline twice per commit: the two events
+  produce different `github.ref` values (`refs/heads/…` vs `refs/pull/N/merge`),
+  so the concurrency group added in phase 1 could not collapse them. `push` is
+  now scoped to `main` and `v*` tags — the refs with no pull request of their
+  own — and branch work is gated through its pull request, supply-chain audit
+  included.
+
+### Documentation
+
+- README: the build section now states that the crates default to no
+  features, gives the shipped feature set, tabulates what each feature gates,
+  and corrects the binary sizes — `hoike` is ~12 MB at default features and
+  ~16 MB with the shipped set, not the ~8 MB claimed, and `ahu` is ~3 MB, not
+  ~1 MB.
+- README: documents that `[ca.source] tls` defaults to `"none"`, which sends
+  the directory bind password in cleartext, and that this is inconsistent with
+  the explicit opt-outs required for cleartext forwarding and the SQL mirror
+  backends. Making `"none"` an explicit opt-in is a breaking configuration
+  change, deferred to a decision rather than applied silently. Closes LOW-2 of
+  the 2026-12-09 review as documented-not-fixed.
+- README: new limitations for gaps that were real but undisclosed — no delta
+  production, no signer election, CRL sources read a local file rather than a
+  URL, only two revocation adapters exist, and `hoike query` needs
+  pre-extracted CertID parameters. (The `bundle_id` limitation listed here in
+  phase 1 is now fixed, and the bullet is replaced by a description of what
+  bundle identity is.)
+- README: the M2 and M5 milestone rows are qualified rather than bare "Done".
+- `docs/delivery-gap-analysis-2026-12-15.md`: the gap register and the phased
+  plan this work implements.
+- `scripts/container-smoke.sh`: runs a built container image end to end before
+  it is published.
+- `deploy/README.md`: a container-image section covering the published tags,
+  the `linux/amd64`-only platform, the uid-65532 volume-ownership requirement
+  and the pinned-base rule.
+- **`docs/operations.md`: the runbook.** Deployment topologies, the signer
+  outage budget (`validity_secs − batch_interval`, 23 hours at the defaults)
+  that design §6.1 asks be stated for operators, the state-directory layout,
+  bringing a CA online, steady-state behaviour of the signer loop and the
+  15-second edge reload poll, an alert-by-alert response table keyed to the
+  shipped rules, triage for each `hoike_bundle_load_failures_total` reason,
+  paired backup and restore of state and snapshots, upgrade and rollback
+  (including that there is no rollback override — roll forward), key and seal
+  rotation ordering, measured capacity anchors, air-gapped operation, and the
+  operational sharp edges that cost time to discover. Also records two honest
+  findings from writing it: `key_rotation.check_interval_hours` is parsed but
+  never consumed (the effective cadence is `batch_interval`), and a serial
+  appearing in both the CRL and `--good-serials` yields a duplicate entry key
+  that `hoike sign` writes without complaint and only fails at load.
+
+### Known gaps carried forward
+
+Nothing in this release closes the architecture gaps: gossip still announces
+without pulling, deltas have no producer, there is no signer election, and no
+live 389 DS, SQL, HSM, interop or load qualification exists. See the gap
+analysis §4 phase 4 for the open scope decisions.
+
+## [0.2.0] — 2026-08-29
+
+[GitHub release v0.2.0](https://github.com/czinda/hoike/releases/tag/v0.2.0)
+published four platform archives with checksums. Subsequent development
+continued under the same crate version until the 0.3.0 preparation.

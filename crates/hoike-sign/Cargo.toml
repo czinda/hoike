@@ -1,6 +1,6 @@
 [package]
 name = "hoike-sign"
-version = "0.2.0"
+version = "0.3.0"
 description = "Signing, generation production, and revocation source adapters for hoike"
 license = "GPL-3.0-or-later"
 edition.workspace = true
@@ -20,7 +20,11 @@ spki = { version = "0.7", features = ["alloc", "std"] }
 # Signing (0.10/2.x generation matching x509-ocsp builder)
 p256 = { version = "0.14", features = ["ecdsa", "pkcs8"] }
 ecdsa = { version = "0.17", features = ["der"] }
-signature = "2"
+# `std` is required, not optional: `Error::from_source` (used by the PKCS#11
+# bridge) is gated behind it. Without it, `cargo check -p hoike-sign
+# --features pkcs11` fails standalone and only builds because another
+# workspace member happens to enable the feature.
+signature = { version = "2", features = ["std"] }
 digest = { version = "0.10", features = ["oid"] }
 sha2 = { version = "0.10", features = ["oid"] }
 sha1 = { version = "0.10", features = ["oid"] }
@@ -45,7 +49,6 @@ ldap3 = { version = "0.12", default-features = false, features = [
 # rustls ClientConfig for LDAPS/StartTLS with a custom CA (FTP_ITC.1). Only
 # needed on the dogtag-sync path; gated with it below.
 rustls = { workspace = true, optional = true }
-rustls-pemfile = { workspace = true, optional = true }
 
 # CMS seal (uses der 0.8 ecosystem — separate from OCSP's der 0.7)
 cms = { version = "0.3.0-pre.2", features = ["std"] }
@@ -56,7 +59,7 @@ x509-cert-v03 = { package = "x509-cert", version = "0.3", features = ["std"] }
 # SQL issuance mirror. Bundled SQLite: zero-ops embedded backend that builds
 # everywhere without a system libsqlite3 (the same "works everywhere"
 # rationale as aws-lc-rs; not a FIPS-validation claim).
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 
 # PostgreSQL mirror backend (optional — connects to an external server, so it
 # never enters default or dogtag-sync builds; feature `mirror-postgres`).
@@ -90,7 +93,7 @@ aws-lc-rs = { version = "1.18", default-features = false, features = ["non-fips"
 [features]
 default = []
 pkcs11 = ["dep:cryptoki"]
-dogtag-sync = ["dep:ldap3", "dep:rustls", "dep:rustls-pemfile"]
+dogtag-sync = ["dep:ldap3", "dep:rustls"]
 mirror-postgres = ["dep:postgres"]
 mirror-mariadb = ["dep:mysql", "dep:url"]
 
