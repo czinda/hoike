@@ -707,7 +707,10 @@ What `hoike check` tells you beforehand depends on the key backend:
 | File | **Exits 0 and says nothing.** The violation appears only when the node starts. |
 | Any, unknown profile name | Fails, naming the valid profiles. |
 
-For a file key there is no dry run: the restart is the test. Do it on a signer
+`hoike check` does not load a file signing key at all, so the same holds for
+a key whose type does not match `sig_alg` (`key/algorithm mismatch: key is
+ec-p384 but sig_alg is ecdsa-p256`): check passes, start fails. For a file key
+there is no dry run: the restart is the test. Do it on a signer
 while the edges have budget (§1), keep the previous configuration to hand, and
 on a combined node treat it as a change that can take the responder down.
 
@@ -828,8 +831,9 @@ Collected from the sections above, for the person reading this at 3 a.m.:
   `validity_secs` and a `[crypto]` policy the key violates both do this. A
   failed pass on a node that is already running is only logged
   (`signer_generation_failed`), and it keeps serving.
-- `hoike check` does not evaluate `[crypto]` policy against file keys (0.3.1).
-  It passes a configuration that then refuses to start (§11).
+- `hoike check` does not load file signing keys (0.3.1): a `[crypto]` policy
+  violation or a key that does not match `sig_alg` passes the check and then
+  refuses to start (§11). PKCS#11 keys are probed and do fail the check.
 - `[crypto]` policy is signer-side. It does not filter what an edge admits or
   serves.
 - `certid_compat = "sha256"` answers `unauthorized` to SHA-1 CertID requests,
