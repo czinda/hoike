@@ -12,7 +12,12 @@ use crate::error::{CoreError, Result};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum AdmissionTrust {
-    Authenticated { signer_sha256: String },
+    Authenticated {
+        signer_sha256: String,
+        /// The seal's signature algorithm as the signer configuration names
+        /// it (`ecdsa-p256`, `ml-dsa-65`, `rsa-pss-sha256`, …).
+        seal_algorithm: String,
+    },
     UnauthenticatedDemo,
 }
 
@@ -112,7 +117,11 @@ pub fn authenticate_bundle(
             }
         }
     }
-    info!(signer = %verification.signer_sha256, "CMS seal authenticated against configured trust policy");
+    info!(
+        signer = %verification.signer_sha256,
+        seal_alg = %verification.signature_algorithm,
+        "CMS seal authenticated against configured trust policy"
+    );
     Ok(verification)
 }
 
@@ -189,6 +198,7 @@ pub fn admit_bundle(bundle: &Bundle, storage: &StorageConfig, now: u64) -> Resul
     let verification = authenticate_bundle(bundle, storage, now)?;
     Ok(AdmissionTrust::Authenticated {
         signer_sha256: verification.signer_sha256,
+        seal_algorithm: verification.signature_algorithm,
     })
 }
 

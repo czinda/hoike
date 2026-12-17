@@ -19,16 +19,19 @@ memmap2 = { workspace = true }
 
 # CMS seal verification (der 0.8 ecosystem)
 cms = { version = "0.3.0-pre.2", features = ["std"], optional = true }
-der = { workspace = true, optional = true }
+der = { workspace = true, features = ["derive"], optional = true }
 x509-cert = { workspace = true, optional = true }
 spki = { workspace = true, optional = true }
 p256 = { version = "0.14", features = ["ecdsa"], optional = true }
 ecdsa = { version = "0.17", features = ["der"], optional = true }
 ml-dsa = { workspace = true, optional = true }
+# RSA seal verification: public-key operations only, pure Rust (no C toolchain
+# in the format crate). `pkcs1v15` is the RSASSA-PKCS1-v1_5 verifier.
+rsa = { version = "0.10", default-features = false, features = ["std", "pkcs1v15"], optional = true }
 
 [features]
 default = ["seal-verify"]
-seal-verify = ["dep:cms", "dep:der", "dep:x509-cert", "dep:spki", "dep:p256", "dep:ecdsa", "dep:ml-dsa"]
+seal-verify = ["dep:cms", "dep:der", "dep:x509-cert", "dep:spki", "dep:p256", "dep:ecdsa", "dep:ml-dsa", "dep:rsa"]
 
 [dev-dependencies]
 tempfile = "3"

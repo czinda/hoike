@@ -65,12 +65,18 @@ enum Commands {
         /// Output path for the materialized bundle
         #[arg(short, long)]
         output: PathBuf,
-        /// P-256 PKCS#8 seal key; omit to produce an unsigned intermediate
+        /// PKCS#8 seal key (ECDSA P-256, ML-DSA-44/65/87 or RSA, detected
+        /// from the file); omit to produce an unsigned intermediate
         #[arg(long, requires_all = ["seal_cert", "input_signer_pin"])]
         seal_key: Option<PathBuf>,
         /// PEM or DER certificate matching --seal-key
         #[arg(long, requires = "seal_key")]
         seal_cert: Option<PathBuf>,
+        /// Seal algorithm for an RSA --seal-key: rsa-pss-sha{256,384,512}
+        /// or rsa-pkcs1-sha{256,384,512} (default rsa-pss-sha256). ECDSA
+        /// P-256 and ML-DSA keys need no setting.
+        #[arg(long, requires = "seal_key")]
+        seal_alg: Option<String>,
         /// Trusted input signer certificate (repeat for multiple signers)
         #[arg(long, requires = "seal_key")]
         input_signer_pin: Vec<PathBuf>,
@@ -100,6 +106,7 @@ fn main() {
             output,
             seal_key,
             seal_cert,
+            seal_alg,
             input_signer_pin,
         } => ahu_commands::apply(
             &base,
@@ -107,6 +114,7 @@ fn main() {
             &output,
             seal_key.as_deref(),
             seal_cert.as_deref(),
+            seal_alg.as_deref(),
             &input_signer_pin,
         ),
     };

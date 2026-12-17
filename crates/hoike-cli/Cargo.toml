@@ -59,3 +59,6 @@ tempfile = "3"
 uuid = { workspace = true }
 # Test-only gossip identity generation; same locked version as hoike-gossip.
 ed25519-dalek = { version = "3", features = ["pkcs8", "pem"] }
+# Test-only RSA and P-384 seal-key generation; same crate and features as
+# hoike-sign's software provider.
+aws-lc-rs = { version = "1.18", default-features = false, features = ["non-fips", "alloc"] }

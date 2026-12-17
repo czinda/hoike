@@ -4,8 +4,14 @@
 //! The seal proves that a specific producer assembled the bundle; it does not
 //! make the OCSP responses more trustworthy (their own signatures do that).
 //!
+//! A seal key may be ECDSA P-256, ML-DSA-44/65/87 or RSA (RSASSA-PKCS1-v1_5
+//! or RSASSA-PSS over SHA-256/384/512). Key files load through the crypto
+//! provider layer ([`load_seal_key`]); `[crypto] policy` applies to the seal
+//! key exactly as it does to an OCSP signing key.
+//!
 //! Uses the der 0.8 ecosystem (via cms crate), separate from the OCSP-side
-//! der 0.7 types. The p256 signing key bridges between them.
+//! der 0.7 types. Signature algorithm identifiers come from the one encoder
+//! in `crypto::encoding` and cross over as DER.
 
 use cms::content_info::ContentInfo;
 use cms::signed_data::{
@@ -14,32 +20,265 @@ use cms::signed_data::{
 };
 use der_v08::asn1::{ObjectIdentifier, OctetString, SetOfVec};
 use der_v08::{Any, Decode, Encode};
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha256, Sha384, Sha512};
+use std::sync::Arc;
 use tracing::warn;
 use x509_cert_v03::attr::{Attribute, AttributeValue, Attributes};
 use x509_cert_v03::certificate::Certificate;
 
+use crate::crypto::encoding::signature_algorithm_identifier;
+use crate::crypto::{
+    CryptoError, CryptoPolicy, CryptoProvider, Curve, DigestAlgorithm, KeyAlgorithm, KeyHandle,
+    MlDsaParameterSet, ProviderSigner, PublicKey, SIGNING_ALGORITHMS, SignatureAlgorithm,
+    SigningAlgorithm, SoftwareProvider, signing_algorithm,
+};
 use crate::error::{Result, SignError};
-use crate::ml_dsa_bridge::{ML_DSA_44_OID, ML_DSA_65_OID, ML_DSA_87_OID};
 
 // OIDs
 const ID_SIGNED_DATA: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.7.2");
 const ID_CT_DATA: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.7.1");
 const ID_CONTENT_TYPE: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.3");
 const ID_MESSAGE_DIGEST: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.4");
-const ID_SHA256: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.2.1");
-const ID_ECDSA_SHA256: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.4.3.2");
 
-/// Algorithm-agnostic seal signing key.
+/// Seal signing key.
+///
+/// The first four variants hold a key in memory — demo material, tests and
+/// library callers. [`SealKey::Provider`] holds a key behind the crypto
+/// provider layer, bound to one seal algorithm; it is what [`load_seal_key`]
+/// returns for every key file, whatever its type.
 #[derive(Clone)]
 pub enum SealKey {
     EcdsaP256(p256::ecdsa::SigningKey),
     MlDsa44(ml_dsa::SigningKey<ml_dsa::MlDsa44>),
     MlDsa65(ml_dsa::SigningKey<ml_dsa::MlDsa65>),
     MlDsa87(ml_dsa::SigningKey<ml_dsa::MlDsa87>),
+    Provider(ProviderSigner),
+}
+
+impl std::fmt::Debug for SealKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Never print key material.
+        f.debug_struct("SealKey")
+            .field("algorithm", &self.algorithm_name())
+            .field("key", &self.key_algorithm())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Whether a registry algorithm can seal a bundle. The `ahu` reader verifies
+/// ECDSA on P-256 only, every ML-DSA parameter set, and RSA with either
+/// padding over SHA-256/384/512 — nothing the reader cannot check is ever
+/// produced.
+fn can_seal(signature: SignatureAlgorithm, key: KeyAlgorithm) -> bool {
+    match (signature, key) {
+        (SignatureAlgorithm::Ecdsa(DigestAlgorithm::Sha256), KeyAlgorithm::Ec(Curve::P256)) => true,
+        (SignatureAlgorithm::MlDsa(a), KeyAlgorithm::MlDsa(b)) => a == b,
+        (SignatureAlgorithm::RsaPkcs1(d) | SignatureAlgorithm::RsaPss(d), KeyAlgorithm::Rsa) => {
+            d != DigestAlgorithm::Sha1
+        }
+        _ => false,
+    }
+}
+
+/// Every value a `seal_alg` setting may take, in registry order.
+pub fn seal_algorithm_names() -> Vec<&'static str> {
+    SIGNING_ALGORITHMS
+        .iter()
+        .filter(|a| can_seal(a.signature, a.key))
+        .map(|a| a.name)
+        .collect()
+}
+
+/// The RSA seal algorithm used when `seal_alg` is not set. An RSA key file
+/// does not say which padding or digest to sign with; ECDSA P-256 and ML-DSA
+/// keys have exactly one seal algorithm each and need no setting.
+pub const DEFAULT_RSA_SEAL_ALGORITHM: &str = "rsa-pss-sha256";
+
+/// Choose the seal algorithm for a key of type `key`: the configured
+/// `seal_alg` when there is one (it must fit the key), otherwise the key
+/// type's own.
+fn resolve_seal_algorithm(
+    key: KeyAlgorithm,
+    seal_alg: Option<&str>,
+) -> Result<&'static SigningAlgorithm> {
+    let Some(name) = seal_alg else {
+        let name = match key {
+            KeyAlgorithm::Ec(Curve::P256) => "ecdsa-p256",
+            KeyAlgorithm::MlDsa(set) => set.name(),
+            KeyAlgorithm::Rsa => DEFAULT_RSA_SEAL_ALGORITHM,
+            KeyAlgorithm::Ec(_) => {
+                return Err(SignError::Seal(format!(
+                    "a {key} key cannot seal bundles — seal keys are ECDSA P-256, \
+                     ML-DSA-44/65/87 or RSA"
+                )));
+            }
+        };
+        return Ok(signing_algorithm(name)?);
+    };
+    let algorithm = signing_algorithm(name)
+        .ok()
+        .filter(|a| can_seal(a.signature, a.key))
+        .ok_or_else(|| {
+            SignError::Seal(format!(
+                "seal_alg '{name}' is not a seal algorithm — expected one of: {}",
+                seal_algorithm_names().join(", ")
+            ))
+        })?;
+    if algorithm.key != key {
+        return Err(SignError::Seal(format!(
+            "seal key is {key} but seal_alg is {name} (which needs a {} key)",
+            algorithm.key
+        )));
+    }
+    Ok(algorithm)
+}
+
+/// Bind a provider-held key to a seal algorithm, failing closed unless the
+/// provider can sign with it and `policy` allows it. Nothing is signed.
+pub fn seal_key_from_handle(
+    provider: Arc<dyn CryptoProvider>,
+    key: KeyHandle,
+    seal_alg: Option<&str>,
+    policy: &CryptoPolicy,
+) -> Result<SealKey> {
+    let algorithm = resolve_seal_algorithm(key.algorithm(), seal_alg)?;
+    let signer = ProviderSigner::new(provider, key, algorithm.signature, policy).map_err(|e| {
+        // The RSA default is a choice made for the operator; when policy
+        // refuses it, say how to make another.
+        let hint = if seal_alg.is_none()
+            && algorithm.key == KeyAlgorithm::Rsa
+            && matches!(e, CryptoError::PolicyViolation { .. })
+        {
+            format!(
+                " ({} is the default for RSA seal keys; set seal_alg to choose another)",
+                algorithm.name
+            )
+        } else {
+            String::new()
+        };
+        SignError::Seal(format!("seal key: {e}{hint}"))
+    })?;
+    Ok(SealKey::Provider(signer))
+}
+
+/// Load a seal key from a PKCS#8 PEM or DER file.
+///
+/// The key type is read from the file: ECDSA P-256, ML-DSA-44/65/87 (the
+/// RFC 9881 `seed` and `both` encodings) or RSA. `seal_alg` is needed only to
+/// choose an RSA padding and digest other than [`DEFAULT_RSA_SEAL_ALGORITHM`];
+/// when given, it must fit the key. `policy` is applied to the key exactly as
+/// it is to an OCSP signing key.
+pub fn load_seal_key(
+    path: &std::path::Path,
+    seal_alg: Option<&str>,
+    policy: &CryptoPolicy,
+) -> Result<SealKey> {
+    let key = SoftwareProvider::new()
+        .load_key_file(path)
+        .map_err(|e| SignError::Seal(format!("load seal key {}: {e}", path.display())))?;
+    seal_key_from_handle(SoftwareProvider::shared(), key, seal_alg, policy)
 }
 
 impl SealKey {
+    /// A seal key from PKCS#8 DER held in memory — [`load_seal_key`] without
+    /// the file.
+    pub fn from_pkcs8_der(
+        pkcs8_der: &[u8],
+        seal_alg: Option<&str>,
+        policy: &CryptoPolicy,
+    ) -> Result<Self> {
+        let key = SoftwareProvider::new()
+            .load_pkcs8_der(pkcs8_der)
+            .map_err(|e| SignError::Seal(format!("seal key: {e}")))?;
+        seal_key_from_handle(SoftwareProvider::shared(), key, seal_alg, policy)
+    }
+
+    /// The signature algorithm this key seals with.
+    pub fn signature_algorithm(&self) -> SignatureAlgorithm {
+        match self {
+            SealKey::EcdsaP256(_) => SignatureAlgorithm::Ecdsa(DigestAlgorithm::Sha256),
+            SealKey::MlDsa44(_) => SignatureAlgorithm::MlDsa(MlDsaParameterSet::MlDsa44),
+            SealKey::MlDsa65(_) => SignatureAlgorithm::MlDsa(MlDsaParameterSet::MlDsa65),
+            SealKey::MlDsa87(_) => SignatureAlgorithm::MlDsa(MlDsaParameterSet::MlDsa87),
+            SealKey::Provider(signer) => signer.algorithm(),
+        }
+    }
+
+    /// The type of the key.
+    pub fn key_algorithm(&self) -> KeyAlgorithm {
+        match self {
+            SealKey::EcdsaP256(_) => KeyAlgorithm::Ec(Curve::P256),
+            SealKey::MlDsa44(_) => KeyAlgorithm::MlDsa(MlDsaParameterSet::MlDsa44),
+            SealKey::MlDsa65(_) => KeyAlgorithm::MlDsa(MlDsaParameterSet::MlDsa65),
+            SealKey::MlDsa87(_) => KeyAlgorithm::MlDsa(MlDsaParameterSet::MlDsa87),
+            SealKey::Provider(signer) => signer.public_key().algorithm(),
+        }
+    }
+
+    /// The seal algorithm's configuration name — what `seal_alg` would say
+    /// and what `ahu::SealVerification::signature_algorithm` reports.
+    pub fn algorithm_name(&self) -> &'static str {
+        let (signature, key) = (self.signature_algorithm(), self.key_algorithm());
+        SIGNING_ALGORITHMS
+            .iter()
+            .find(|a| a.signature == signature && a.key == key)
+            .map_or("unsupported", |a| a.name)
+    }
+
+    /// The seal key's public half, as SPKI `subjectPublicKey` contents.
+    pub fn public_key_bytes(&self) -> Vec<u8> {
+        use ml_dsa::Keypair;
+        match self {
+            SealKey::EcdsaP256(key) => p256::PublicKey::from(p256::ecdsa::VerifyingKey::from(key))
+                .to_sec1_bytes()
+                .to_vec(),
+            SealKey::MlDsa44(key) => key.verifying_key().encode().to_vec(),
+            SealKey::MlDsa65(key) => key.verifying_key().encode().to_vec(),
+            SealKey::MlDsa87(key) => key.verifying_key().encode().to_vec(),
+            SealKey::Provider(signer) => signer.public_key().as_bytes().to_vec(),
+        }
+    }
+
+    /// The seal key's public half.
+    pub fn public_key(&self) -> Result<PublicKey> {
+        match self {
+            SealKey::Provider(signer) => Ok(signer.public_key().clone()),
+            _ => Ok(PublicKey::new(
+                self.key_algorithm(),
+                self.public_key_bytes(),
+            )?),
+        }
+    }
+
+    /// The digest of the manifest carried in the `message-digest` attribute.
+    ///
+    /// ECDSA and RSA use the digest their signature algorithm names, so one
+    /// digest covers the content and the signed attributes (RFC 5652 §5.4).
+    /// ML-DSA signs the attributes whole and has no digest of its own;
+    /// SHA-512 is the one RFC 9882 requires every implementation to support
+    /// and the only SHA-2 digest it lists as suitable for all three
+    /// parameter sets.
+    fn content_digest(&self) -> DigestAlgorithm {
+        match self.signature_algorithm() {
+            SignatureAlgorithm::Ecdsa(d)
+            | SignatureAlgorithm::RsaPkcs1(d)
+            | SignatureAlgorithm::RsaPss(d) => d,
+            SignatureAlgorithm::MlDsa(_) => DigestAlgorithm::Sha512,
+        }
+    }
+
+    /// The `signatureAlgorithm` to place in the `SignerInfo` (and in a
+    /// self-signed certificate), produced by the one encoder the OCSP path
+    /// uses and carried across to the `der` 0.8 types CMS speaks.
+    fn signature_identifier(&self) -> Result<spki_v08::AlgorithmIdentifierOwned> {
+        use der::Encode as _;
+        let encoded = signature_algorithm_identifier(self.signature_algorithm())?
+            .to_der()
+            .map_err(|e| SignError::Seal(format!("encode signature algorithm: {e}")))?;
+        spki_v08::AlgorithmIdentifierOwned::from_der(&encoded)
+            .map_err(|e| SignError::Seal(format!("signature algorithm: {e}")))
+    }
+
     fn sign_attrs(&self, attrs_der: &[u8]) -> Result<Vec<u8>> {
         match self {
             SealKey::EcdsaP256(key) => {
@@ -53,25 +292,22 @@ impl SealKey {
             SealKey::MlDsa44(key) => sign_ml_dsa(key, attrs_der),
             SealKey::MlDsa65(key) => sign_ml_dsa(key, attrs_der),
             SealKey::MlDsa87(key) => sign_ml_dsa(key, attrs_der),
+            SealKey::Provider(signer) => signer
+                .sign_message(attrs_der)
+                .map_err(|e| SignError::Seal(format!("seal signature: {e}"))),
         }
     }
+}
 
-    fn algorithm_oid(&self) -> ObjectIdentifier {
-        match self {
-            SealKey::EcdsaP256(_) => ID_ECDSA_SHA256,
-            SealKey::MlDsa44(_) => ObjectIdentifier::new_unwrap(ML_DSA_44_OID),
-            SealKey::MlDsa65(_) => ObjectIdentifier::new_unwrap(ML_DSA_65_OID),
-            SealKey::MlDsa87(_) => ObjectIdentifier::new_unwrap(ML_DSA_87_OID),
+fn digest_of(algorithm: DigestAlgorithm, data: &[u8]) -> Result<Vec<u8>> {
+    Ok(match algorithm {
+        DigestAlgorithm::Sha256 => Sha256::digest(data).to_vec(),
+        DigestAlgorithm::Sha384 => Sha384::digest(data).to_vec(),
+        DigestAlgorithm::Sha512 => Sha512::digest(data).to_vec(),
+        DigestAlgorithm::Sha1 => {
+            return Err(SignError::Seal("SHA-1 is never used in a seal".into()));
         }
-    }
-
-    fn digest_algorithm_oid(&self) -> ObjectIdentifier {
-        match self {
-            SealKey::EcdsaP256(_) => ID_SHA256,
-            // ML-DSA is a full-message scheme — no external digest
-            SealKey::MlDsa44(_) | SealKey::MlDsa65(_) | SealKey::MlDsa87(_) => ID_SHA256,
-        }
-    }
+    })
 }
 
 fn sign_ml_dsa<P>(key: &ml_dsa::SigningKey<P>, data: &[u8]) -> Result<Vec<u8>>
@@ -90,14 +326,20 @@ where
 
 /// Create a detached CMS SignedData seal over the manifest bytes.
 ///
-/// Accepts any `SealKey` variant (ECDSA-P256 or ML-DSA). ECDSA uses
-/// prehash signing; ML-DSA signs the raw signed attributes DER.
+/// Accepts any `SealKey`. The manifest digest and the signature over the
+/// signed attributes use the digest the seal algorithm calls for (SHA-512
+/// for ML-DSA, which signs the attributes whole).
 pub fn create_cms_seal(
     manifest_bytes: &[u8],
     seal_key: &SealKey,
     seal_cert_der: &[u8],
 ) -> Result<Vec<u8>> {
-    let manifest_digest = Sha256::digest(manifest_bytes);
+    let digest = seal_key.content_digest();
+    let manifest_digest = digest_of(digest, manifest_bytes)?;
+    let digest_alg = spki_v08::AlgorithmIdentifierOwned {
+        oid: ObjectIdentifier::new_unwrap(digest.oid()),
+        parameters: None,
+    };
 
     let cert = Certificate::from_der(seal_cert_der)
         .map_err(|e| SignError::Seal(format!("parse seal cert: {e}")))?;
@@ -117,24 +359,14 @@ pub fn create_cms_seal(
     let signer_info = SignerInfo {
         version: cms::content_info::CmsVersion::V1,
         sid: cms::signed_data::SignerIdentifier::from(&cert),
-        digest_alg: spki_v08::AlgorithmIdentifierOwned {
-            oid: seal_key.digest_algorithm_oid(),
-            parameters: None,
-        },
+        digest_alg: digest_alg.clone(),
         signed_attrs: Some(signed_attrs),
-        signature_algorithm: spki_v08::AlgorithmIdentifierOwned {
-            oid: seal_key.algorithm_oid(),
-            parameters: None,
-        },
+        signature_algorithm: seal_key.signature_identifier()?,
         signature: OctetString::new(sig_bytes)
             .map_err(|e| SignError::Seal(format!("sig octet string: {e}")))?,
         unsigned_attrs: None,
     };
 
-    let digest_alg = spki_v08::AlgorithmIdentifierOwned {
-        oid: ID_SHA256,
-        parameters: None,
-    };
     let digest_algorithms = DigestAlgorithmIdentifiers::try_from(vec![digest_alg])
         .map_err(|e| SignError::Seal(format!("digest algs: {e}")))?;
 
@@ -291,19 +523,22 @@ const SEAL_OCSP_KEY_SEPARATION_MESSAGE: &[u8] = b"hoike:seal-ocsp-key-separation
 /// the result as a valid DER P-256 signature, and rejects the configuration
 /// if it verifies under the seal key's public key — proving the same key
 /// material is configured for both roles even through different file names.
-/// ML-DSA seal keys are algorithm-distinct from ECDSA OCSP signers and always
-/// pass. Any signer or encoding error fails the preflight: this never
-/// silently skips the check.
+/// ML-DSA and RSA seal keys are a different kind of key from an ECDSA P-256
+/// OCSP signer and always pass. Any signer or encoding error fails the
+/// preflight: this never silently skips the check.
 pub fn ensure_distinct_ecdsa_seal_key<S, Sig>(signer: &S, seal: &SealKey) -> Result<()>
 where
     S: signature::Signer<Sig>,
     Sig: spki::SignatureBitStringEncoding,
 {
-    let seal_verifying = match seal {
-        SealKey::EcdsaP256(key) => p256::ecdsa::VerifyingKey::from(key),
-        // An ECDSA signature cannot verify under an ML-DSA seal key: the
-        // algorithms are distinct by construction.
-        SealKey::MlDsa44(_) | SealKey::MlDsa65(_) | SealKey::MlDsa87(_) => return Ok(()),
+    let seal_verifying = match seal.key_algorithm() {
+        KeyAlgorithm::Ec(Curve::P256) => {
+            p256::ecdsa::VerifyingKey::from_sec1_bytes(&seal.public_key_bytes())
+                .map_err(|e| SignError::Seal(format!("seal public key: {e}")))?
+        }
+        // A P-256 ECDSA signature cannot verify under a key of another
+        // type: the two are distinct by construction.
+        _ => return Ok(()),
     };
     let sig = signer
         .try_sign(SEAL_OCSP_KEY_SEPARATION_MESSAGE)
@@ -338,28 +573,13 @@ where
     Ok(())
 }
 
-impl SealKey {
-    /// The seal key's public half, as SPKI `subjectPublicKey` contents.
-    pub fn public_key_bytes(&self) -> Vec<u8> {
-        use ml_dsa::Keypair;
-        match self {
-            SealKey::EcdsaP256(key) => p256::PublicKey::from(p256::ecdsa::VerifyingKey::from(key))
-                .to_sec1_bytes()
-                .to_vec(),
-            SealKey::MlDsa44(key) => key.verifying_key().encode().to_vec(),
-            SealKey::MlDsa65(key) => key.verifying_key().encode().to_vec(),
-            SealKey::MlDsa87(key) => key.verifying_key().encode().to_vec(),
-        }
-    }
-}
-
 /// Prove an OCSP signing key is not the seal key (F07) when the signer's
 /// public key is known — the provider path, where any algorithm may sign.
 ///
 /// Keys of different types cannot be the same key; keys of the same type are
 /// the same key exactly when their public halves are equal. Unlike
 /// [`ensure_distinct_ecdsa_seal_key`] this needs no trial signature, and it
-/// also covers ML-DSA signer / ML-DSA seal pairs.
+/// covers every pairing — ML-DSA with ML-DSA and RSA with RSA included.
 pub fn ensure_distinct_from_seal_key(
     signer_public: &crate::crypto::PublicKey,
     seal: &SealKey,
@@ -430,33 +650,127 @@ pub fn demo_ephemeral_seal_key() -> p256::ecdsa::SigningKey {
     }
 }
 
+/// A fresh, random seal key for `seal_alg`, held only in memory — demo
+/// material and tests. Production seal keys are provisioned as files with a
+/// certificate from the deployment's CA. RSA keys are 3072 bits.
+pub fn ephemeral_seal_key(seal_alg: &str) -> Result<SealKey> {
+    use rand_core::{OsRng, RngCore};
+    let algorithm = signing_algorithm(seal_alg)
+        .ok()
+        .filter(|a| can_seal(a.signature, a.key))
+        .ok_or_else(|| {
+            SignError::Seal(format!(
+                "'{seal_alg}' is not a seal algorithm — expected one of: {}",
+                seal_algorithm_names().join(", ")
+            ))
+        })?;
+    let mut seed = [0u8; 32];
+    OsRng.fill_bytes(&mut seed);
+    Ok(match algorithm.key {
+        KeyAlgorithm::Ec(_) => SealKey::EcdsaP256(demo_ephemeral_seal_key()),
+        KeyAlgorithm::MlDsa(MlDsaParameterSet::MlDsa44) => {
+            SealKey::MlDsa44(ml_dsa::SigningKey::<ml_dsa::MlDsa44>::from_seed(
+                (&seed).into(),
+            ))
+        }
+        KeyAlgorithm::MlDsa(MlDsaParameterSet::MlDsa65) => {
+            SealKey::MlDsa65(ml_dsa::SigningKey::<ml_dsa::MlDsa65>::from_seed(
+                (&seed).into(),
+            ))
+        }
+        KeyAlgorithm::MlDsa(MlDsaParameterSet::MlDsa87) => {
+            SealKey::MlDsa87(ml_dsa::SigningKey::<ml_dsa::MlDsa87>::from_seed(
+                (&seed).into(),
+            ))
+        }
+        KeyAlgorithm::Rsa => {
+            use aws_lc_rs::encoding::AsDer;
+            let pkcs8 = aws_lc_rs::rsa::KeyPair::generate(aws_lc_rs::rsa::KeySize::Rsa3072)
+                .and_then(|key| key.as_der().map(|der| der.as_ref().to_vec()))
+                .map_err(|e| SignError::Seal(format!("generate RSA seal key: {e}")))?;
+            SealKey::from_pkcs8_der(&pkcs8, Some(seal_alg), &CryptoPolicy::compatibility())?
+        }
+    })
+}
+
+/// A fresh, random demo seal key in an algorithm `policy` allows: ECDSA
+/// P-256 where it is permitted, otherwise ML-DSA-87 (the one parameter set
+/// every profile that permits ML-DSA includes). Errors when the policy
+/// permits neither, rather than sealing outside it.
+fn demo_ephemeral_seal(policy: &CryptoPolicy) -> std::result::Result<SealKey, String> {
+    let set = MlDsaParameterSet::MlDsa87;
+    for (name, signature, key) in [
+        (
+            "ecdsa-p256",
+            SignatureAlgorithm::Ecdsa(DigestAlgorithm::Sha256),
+            KeyAlgorithm::Ec(Curve::P256),
+        ),
+        (
+            set.name(),
+            SignatureAlgorithm::MlDsa(set),
+            KeyAlgorithm::MlDsa(set),
+        ),
+    ] {
+        if policy.check_signing_kind(signature, key).is_ok() {
+            return ephemeral_seal_key(name).map_err(seal_message);
+        }
+    }
+    Err(format!(
+        "cryptographic policy '{}' permits neither an ECDSA P-256 nor an ML-DSA-87 demo \
+         seal — configure seal_key and seal_cert",
+        policy.name
+    ))
+}
+
+/// [`load_or_generate_seal_material_with_policy`] under the default
+/// `compatibility` policy with no `seal_alg`.
+pub fn load_or_generate_seal_material(
+    seal_key: Option<&std::path::Path>,
+    seal_cert: Option<&std::path::Path>,
+    demo: bool,
+) -> std::result::Result<(SealKey, Vec<u8>), String> {
+    load_or_generate_seal_material_with_policy(
+        seal_key,
+        seal_cert,
+        None,
+        demo,
+        &CryptoPolicy::compatibility(),
+    )
+}
+
 /// Resolve seal material under the shared F07 policy — the single source of
 /// truth for the seal-material decision, consumed by the configured loader
 /// (`orchestrate::load_seal_materials`) and the one-shot `hoike sign` path.
 /// (`hoike-core`'s config validation mirrors the structural rules; it cannot
 /// depend on `hoike-sign`.)
 ///
-/// - both `seal_key` and `seal_cert` → load the persistent pair (the
-///   certificate is PEM/DER-normalized) and prove it with the real CMS
-///   preflight;
+/// - both `seal_key` and `seal_cert` → load the persistent pair (ECDSA
+///   P-256, ML-DSA or RSA key, detected from the file; the certificate is
+///   PEM/DER-normalized) and prove it with the real CMS preflight;
 /// - exactly one → error: a half-configured seal pair is always an error;
 /// - neither → error for production; explicit demo generates a distinct
 ///   ephemeral pair (warned, NOT FOR PRODUCTION) and proves it the same way.
 ///
+/// `seal_alg` chooses the padding and digest of an RSA seal key and must fit
+/// the key when given; it is meaningless without a configured key. `policy`
+/// is the `[crypto]` policy: a seal key it forbids is refused here, before
+/// anything is sealed — a `cnsa-2.0` signer cannot seal with P-256.
+///
 /// Errors are policy messages without caller context; callers prefix their
 /// own scope (CA label, flag-name guidance).
-pub fn load_or_generate_seal_material(
+pub fn load_or_generate_seal_material_with_policy(
     seal_key: Option<&std::path::Path>,
     seal_cert: Option<&std::path::Path>,
+    seal_alg: Option<&str>,
     demo: bool,
+    policy: &CryptoPolicy,
 ) -> std::result::Result<(SealKey, Vec<u8>), String> {
     let (seal_key, seal_cert_der) = match (seal_key, seal_cert) {
         (Some(key_path), Some(cert_path)) => {
-            let ecdsa_key = crate::load_ecdsa_p256_key(key_path)
-                .map_err(|e| format!("load seal key {}: {e}", key_path.display()))?;
+            let key = load_seal_key(key_path, seal_alg, policy).map_err(seal_message)?;
             let cert =
                 load_seal_certificate(cert_path).map_err(|e| format!("load seal cert: {e}"))?;
-            (SealKey::EcdsaP256(ecdsa_key), cert)
+            (key, cert)
         }
         (Some(_), None) | (None, Some(_)) => {
             return Err("seal_key and seal_cert must be configured together — \
@@ -464,6 +778,13 @@ pub fn load_or_generate_seal_material(
                 .into());
         }
         (None, None) => {
+            if seal_alg.is_some() {
+                return Err(
+                    "seal_alg is set but no seal_key is configured — it selects \
+                     the algorithm of a configured seal key"
+                        .into(),
+                );
+            }
             if !demo {
                 return Err("production signing requires a persistent seal_key and \
                      seal_cert pair — configure both, or use the demo signing \
@@ -474,12 +795,18 @@ pub fn load_or_generate_seal_material(
                 "no seal material configured — generating a distinct ephemeral \
                  demo seal pair (NOT FOR PRODUCTION)"
             );
-            let key = demo_ephemeral_seal_key();
-            let cert = generate_seal_cert_for_key(&SealKey::EcdsaP256(key.clone()))
+            let key = demo_ephemeral_seal(policy)?;
+            let cert = generate_seal_cert_for_key(&key)
                 .map_err(|e| format!("generate demo seal cert: {e}"))?;
-            (SealKey::EcdsaP256(key), cert)
+            (key, cert)
         }
     };
+    // The policy decision is made for every key however it was obtained;
+    // provider keys were already checked when they were bound.
+    let public = seal_key.public_key().map_err(seal_message)?;
+    policy
+        .check_signing(seal_key.signature_algorithm(), &public)
+        .map_err(|e| format!("seal key: {e}"))?;
     // F08: prove the pair on every load — callers run this per signing pass
     // (background loop, on-demand signing, post-rotation reload), so the
     // verdict is never a startup-only cache. Failures propagate before any
@@ -489,54 +816,113 @@ pub fn load_or_generate_seal_material(
     Ok((seal_key, seal_cert_der))
 }
 
-/// Generate a self-signed seal certificate for any `SealKey` type.
-pub fn generate_seal_cert_for_key(seal_key: &SealKey) -> Result<Vec<u8>> {
-    let (pub_key_bytes, alg_id_der) = match seal_key {
-        SealKey::EcdsaP256(key) => {
-            let vk = p256::ecdsa::VerifyingKey::from(key);
-            let pub_key = p256::PublicKey::from(vk).to_sec1_bytes().to_vec();
-            (pub_key, encode_ecdsa_alg_id())
-        }
-        SealKey::MlDsa44(key) => {
-            use ml_dsa::Keypair;
-            (
-                key.verifying_key().encode().to_vec(),
-                encode_ml_dsa_alg_id(ML_DSA_44_OID),
-            )
-        }
-        SealKey::MlDsa65(key) => {
-            use ml_dsa::Keypair;
-            (
-                key.verifying_key().encode().to_vec(),
-                encode_ml_dsa_alg_id(ML_DSA_65_OID),
-            )
-        }
-        SealKey::MlDsa87(key) => {
-            use ml_dsa::Keypair;
-            (
-                key.verifying_key().encode().to_vec(),
-                encode_ml_dsa_alg_id(ML_DSA_87_OID),
-            )
-        }
-    };
+/// A seal error as its bare message, without the `SignError` variant prefix.
+fn seal_message(e: SignError) -> String {
+    match e {
+        SignError::Seal(message) => message,
+        other => other.to_string(),
+    }
+}
 
-    let spki_der = match seal_key {
-        SealKey::EcdsaP256(_) => encode_ecdsa_spki(&pub_key_bytes),
-        _ => encode_ml_dsa_spki(&pub_key_bytes, &alg_id_der),
-    };
+/// Generate a self-signed seal certificate for any `SealKey` — demo material
+/// and tests. The certificate is signed with the key's own seal algorithm
+/// and carries no extensions.
+pub fn generate_seal_cert_for_key(seal_key: &SealKey) -> Result<Vec<u8>> {
+    build_certificate(
+        seal_key,
+        "hoike-seal",
+        &seal_key.public_key()?,
+        "hoike-seal",
+        None,
+    )
+}
+
+/// What a certificate issued by [`issue_seal_cert`] is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SealCertRole {
+    /// A CA usable as a `seal_trust_anchors` entry: BasicConstraints CA and
+    /// keyCertSign, both critical.
+    Ca,
+    /// A seal signer: critical digitalSignature key usage.
+    Signer,
+}
+
+/// Issue a certificate for `subject`, signed by `issuer` with its seal
+/// algorithm — a throwaway PKI for tests and demonstrations (fresh two-year
+/// validity, serial derived from the subject key). Real seal certificates
+/// come from the deployment's CA.
+///
+/// The issuer and subject may hold keys of different types, which is how a
+/// classical CA certifies an ML-DSA seal key during a migration.
+pub fn issue_seal_cert(
+    issuer: &SealKey,
+    issuer_cn: &str,
+    subject: &PublicKey,
+    subject_cn: &str,
+    role: SealCertRole,
+) -> Result<Vec<u8>> {
+    build_certificate(issuer, issuer_cn, subject, subject_cn, Some(role))
+}
+
+fn build_certificate(
+    issuer: &SealKey,
+    issuer_cn: &str,
+    subject: &PublicKey,
+    subject_cn: &str,
+    role: Option<SealCertRole>,
+) -> Result<Vec<u8>> {
+    use der_v08::Encode as _;
+    let alg_id_der = issuer
+        .signature_identifier()?
+        .to_der()
+        .map_err(|e| SignError::Seal(format!("encode signature algorithm: {e}")))?;
+    let spki_der = subject.to_spki_der()?;
 
     let mut tbs = Vec::new();
     tbs.extend_from_slice(&[0xA0, 0x03, 0x02, 0x01, 0x02]);
-    tbs.extend_from_slice(&[0x02, 0x01, 0x01]);
+    match role {
+        // The historic demo certificate: serial 1, no extensions.
+        None => tbs.extend_from_slice(&[0x02, 0x01, 0x01]),
+        Some(_) => {
+            // A positive serial unique to the subject key and name, so two
+            // certificates from one issuer never share issuer-and-serial.
+            let mut hasher = Sha256::new();
+            hasher.update(&spki_der);
+            hasher.update(subject_cn.as_bytes());
+            let mut serial = hasher.finalize()[..8].to_vec();
+            serial[0] = (serial[0] & 0x7F) | 0x40;
+            tbs.extend_from_slice(&tlv(0x02, &serial));
+        }
+    }
     tbs.extend_from_slice(&alg_id_der);
-    let name = encode_cn("hoike-seal");
-    tbs.extend_from_slice(&name);
+    tbs.extend_from_slice(&encode_cn(issuer_cn));
     tbs.extend_from_slice(&encode_validity()?);
-    tbs.extend_from_slice(&name);
+    tbs.extend_from_slice(&encode_cn(subject_cn));
     tbs.extend_from_slice(&spki_der);
+    if let Some(role) = role {
+        // KeyUsage is a BIT STRING; bit 0 is digitalSignature, bit 5 is
+        // keyCertSign.
+        let key_usage: &[u8] = match role {
+            SealCertRole::Ca => &[0x03, 0x02, 0x02, 0x04],
+            SealCertRole::Signer => &[0x03, 0x02, 0x07, 0x80],
+        };
+        let critical = [0x01, 0x01, 0xFF];
+        let mut extensions = Vec::new();
+        if role == SealCertRole::Ca {
+            let mut basic = vec![0x06, 0x03, 0x55, 0x1D, 0x13];
+            basic.extend_from_slice(&critical);
+            basic.extend_from_slice(&tlv(0x04, &wrap_seq(&critical)));
+            extensions.extend_from_slice(&wrap_seq(&basic));
+        }
+        let mut usage = vec![0x06, 0x03, 0x55, 0x1D, 0x0F];
+        usage.extend_from_slice(&critical);
+        usage.extend_from_slice(&tlv(0x04, key_usage));
+        extensions.extend_from_slice(&wrap_seq(&usage));
+        tbs.extend_from_slice(&tlv(0xA3, &wrap_seq(&extensions)));
+    }
     let tbs_seq = wrap_seq(&tbs);
 
-    let sig_bytes = seal_key.sign_attrs(&tbs_seq)?;
+    let sig_bytes = issuer.sign_attrs(&tbs_seq)?;
 
     let mut cert = Vec::new();
     cert.extend_from_slice(&tbs_seq);
@@ -572,17 +958,6 @@ fn encode_der_length(out: &mut Vec<u8>, len: usize) {
         out.push(((len >> 8) & 0xFF) as u8);
         out.push((len & 0xFF) as u8);
     }
-}
-
-fn encode_ecdsa_alg_id() -> Vec<u8> {
-    let oid = &[0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02];
-    wrap_seq(oid)
-}
-
-fn encode_ml_dsa_alg_id(oid_str: &str) -> Vec<u8> {
-    let oid = ObjectIdentifier::new_unwrap(oid_str);
-    let oid_der = oid.to_der().unwrap();
-    wrap_seq(&oid_der)
 }
 
 fn encode_cn(cn: &str) -> Vec<u8> {
@@ -641,27 +1016,6 @@ fn format_utc_time(unix_secs: u64) -> String {
     )
 }
 
-fn encode_ecdsa_spki(pub_key_uncompressed: &[u8]) -> Vec<u8> {
-    let ec_oid = &[0x06, 0x07, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01];
-    let p256_oid = &[0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07];
-    let mut alg = Vec::new();
-    alg.extend_from_slice(ec_oid);
-    alg.extend_from_slice(p256_oid);
-    let alg_seq = wrap_seq(&alg);
-
-    let mut spki = Vec::new();
-    spki.extend_from_slice(&alg_seq);
-    spki.extend_from_slice(&encode_bitstring(pub_key_uncompressed));
-    wrap_seq(&spki)
-}
-
-fn encode_ml_dsa_spki(pub_key_bytes: &[u8], alg_id_der: &[u8]) -> Vec<u8> {
-    let mut spki = Vec::new();
-    spki.extend_from_slice(alg_id_der);
-    spki.extend_from_slice(&encode_bitstring(pub_key_bytes));
-    wrap_seq(&spki)
-}
-
 fn wrap_seq(content: &[u8]) -> Vec<u8> {
     tlv(0x30, content)
 }
@@ -713,26 +1067,23 @@ mod tests {
         // A complete pair loads and passes the CMS preflight.
         let (loaded, cert) =
             load_or_generate_seal_material(Some(&key_path), Some(&cert_path), false).unwrap();
-        assert!(matches!(loaded, SealKey::EcdsaP256(_)));
+        assert_eq!(loaded.algorithm_name(), "ecdsa-p256");
         assert_eq!(cert, cert_der);
 
         // Exactly one input is always an error, in either direction, demo or
         // not.
         for demo in [false, true] {
             let err = load_or_generate_seal_material(Some(&key_path), None, demo)
-                .err()
-                .expect("half pair (key only) must error");
+                .expect_err("half pair (key only) must error");
             assert!(err.contains("half-configured"), "demo={demo}: {err}");
             let err = load_or_generate_seal_material(None, Some(&cert_path), demo)
-                .err()
-                .expect("half pair (cert only) must error");
+                .expect_err("half pair (cert only) must error");
             assert!(err.contains("half-configured"), "demo={demo}: {err}");
         }
 
         // Neither input errors for production...
         let err = load_or_generate_seal_material(None, None, false)
-            .err()
-            .expect("production without seal material must error");
+            .expect_err("production without seal material must error");
         assert!(err.contains("persistent"), "{err}");
 
         // ...and generates distinct ephemeral material for explicit demo.
@@ -833,7 +1184,12 @@ mod tests {
         let si = &sd.signer_infos.0.as_slice()[0];
 
         let sig_alg = si.signature_algorithm.oid.to_string();
-        assert_eq!(sig_alg, ML_DSA_87_OID);
+        assert_eq!(sig_alg, MlDsaParameterSet::MlDsa87.oid());
+        assert_eq!(
+            si.digest_alg.oid.to_string(),
+            DigestAlgorithm::Sha512.oid(),
+            "ML-DSA seals carry a SHA-512 message digest (RFC 9882)"
+        );
         assert!(
             si.signature.as_bytes().len() > 4000,
             "ML-DSA-87 sig should be ~4627 bytes"
