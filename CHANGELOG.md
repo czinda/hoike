@@ -23,6 +23,17 @@ for what is built versus what is qualified.
   notices in `/usr/share/doc/hoike/`, which `scripts/container-smoke.sh` now
   checks. GitLab's archive carries the same files.
 
+- **Documentation corrected against the running 0.3.0 binaries.** The runbook
+  said `rotation_command` receives the CA label and certificate path — it is
+  run as `sh -c <command>` with no arguments; that the all-CA signing route is
+  `POST /api/admin/sign` — it is `/api/admin/sign/all`; and that any serial in
+  both the CRL and `--good-serials` yields a duplicate entry key — only a
+  serial repeated with different zero-padding does, a byte-identical repeat
+  resolves to revoked. The README's shipped `hoike` size was ~16 MB; the
+  released x86-64 binary is 19.4 MB (default features: 12.9 MB). The runbook's
+  back-out advice now excepts the 0.2.0 release, whose binaries are not
+  qualified to read 0.3.0 state.
+
 ### Added
 
 - **A glibc floor for the `-gnu` archives, gated in CI.**
@@ -65,6 +76,11 @@ musl limitation is documented.
   and `ghcr.io/czinda/hoike:0.3.0` (also `:0.3` and `:latest`,
   `sha256:62cd6f4f…`) passed the smoke test and a clean OS vulnerability scan
   before it was pushed.
+- **An unrecognised `server.mode` is accepted.** Found on 2026-12-17 and not
+  specific to the artifacts: only `signer` and `combined` enable signing, and
+  any other string — a typo of either included — validates and runs
+  serving-only, so a misconfigured signer never produces a generation. Read the
+  `Mode:` line of `hoike check`. Still open (gap analysis C17).
 
 Release-readiness and operability work (phases 1 and 2 of the delivery gap
 analysis). The OCSP data plane's decisions are unchanged: request parsing,
@@ -160,8 +176,8 @@ added below — alongside a clean `cargo clippy --all-features -D warnings`,
   process-down, internal errors, an `unauthorized` surge, p99 latency, SHA-1
   CertIDs still arriving, slow signer passes and fleet membership. Each one
   has a promtool unit test that drives the series and asserts it fires, which
-  is better evidence than watching a demo go stale. The 15-panel dashboard
-  uses only metrics `obs.rs` actually emits. Closes D3.
+  is better evidence than watching a demo go stale. The dashboard (twelve
+  graphs in three rows) uses only metrics `obs.rs` actually emits. Closes D3.
 - **`deploy-assets` CI job** (both pipelines): `promtool check rules`,
   `promtool test rules`, the dashboard's PromQL parsed as rules, and — on
   GitHub — `systemd-analyze verify` plus a sandbox-exposure threshold, so

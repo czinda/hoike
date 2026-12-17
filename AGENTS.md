@@ -110,7 +110,7 @@ cargo run --bin hoike -- query --url http://localhost:2560 --serial 0A --issuer-
   interrupted initial refresh self-heals from degraded meta), with UUID deletion/present
   handling and positive issuance after successful complete refresh. Legacy cookie-only
   checkpoint files require reconstruction.
-- **On-demand signing endpoint**: `POST /api/admin/sign/{label}` and `/api/admin/sign`
+- **On-demand signing endpoint**: `POST /api/admin/sign/{label}` and `/api/admin/sign/all`
   produce a bundle and hot-reload it, sharing the background loop's `SignerContext`
   mutex so epoch derivation and `.ahu` writes never race. Orchestration lives in
   `hoike-sign/src/orchestrate.rs`.

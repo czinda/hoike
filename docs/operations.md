@@ -36,7 +36,7 @@ Three corrections to that figure in practice:
 
 | Factor | Effect |
 |---|---|
-| `jitter_secs` (default 7200) | Randomised, *added* to `nextUpdate` so a fleet does not expire in lockstep. It only ever extends the window, so the budget above is the floor, not the average. Confirm with `ahu inspect`: `next_update_max − next_update_min` equals `jitter_secs`. |
+| `jitter_secs` (default 7200) | A per-certificate offset (deterministic, from a hash of the serial), *added* to `nextUpdate` so a fleet does not expire in lockstep. It only ever extends the window, so the budget above is the floor, not the average. Confirm with `ahu inspect`: `next_update_max − next_update_min` equals `jitter_secs`. |
 | The source's own `nextUpdate` | A bundle's window is capped by the CRL's (or directory snapshot's) own `nextUpdate`. A CRL issued with a 6-hour `nextUpdate` caps your budget at 6 hours regardless of `validity_secs`. |
 | `max_age_fraction` (default 0.5) | Downstream HTTP caches are told to hold a response for half its validity. It does not change the budget, but it does mean a client may serve a cached response for up to that long after you publish a correction. |
 
@@ -245,11 +245,14 @@ source that knows about issuance (the 389 DS feeds, which populate the SQL
 issuance mirror). Operators who see `unauthorized` for a certificate they know
 is good should check this first.
 
-A related trap: a serial that appears in *both* the CRL and `--good-serials`
-produces two entries with the same CertID. `hoike sign` writes that bundle
-without complaint; the server rejects it at load with
-`bundle error: duplicate entry key at index N: <hex>`. Filter your good-serial
-list against the CRL before signing.
+A related trap: a revoked serial that also appears in `--good-serials` *with
+different zero-padding* (`0A` in the CRL, `000A` in your list) produces two
+entries with the same CertID. `hoike sign` writes that bundle without
+complaint; the server rejects it at load with
+`bundle error: duplicate entry key at index N: <hex>`. A byte-identical repeat
+is harmless — the revocation wins. Write good serials in the CA's own hex form
+(`openssl x509 -noout -serial`), and run `hoike check` on the bundle before it
+leaves the signer.
 
 ---
 
@@ -264,7 +267,7 @@ entry count and `bundle_id`, and records
 `hoike_signer_generation_duration_seconds`.
 
 You can also produce on demand through the admin plane:
-`POST /api/admin/sign/{label}` or `POST /api/admin/sign`. Both share the
+`POST /api/admin/sign/{label}` or `POST /api/admin/sign/all`. Both share the
 background loop's signer mutex, so epoch derivation never races.
 
 **Edge.** Serving-only modes poll the bundle directory every **15 seconds** and
@@ -511,7 +514,10 @@ hoike query --url http://127.0.0.1:2560 --cert /etc/pki/leaf.pem --issuer /etc/p
 An upgrade does not invalidate anything already published. If you have to back
 out, reinstall the previous package and restart — the state directory is
 compatible in both directions within a format version, and no generation is
-rewritten by the upgrade itself.
+rewritten by the upgrade itself. The exception is the 0.2.0 release: its
+binaries predate the committed-snapshot state layout and are not qualified to
+read state that 0.3.0 has written, so take a backup of the state directory
+(§8) before a 0.2.0 → 0.3.0 upgrade and back out by restoring it.
 
 Check `CHANGELOG.md` for the release you are moving to before upgrading a
 signer; a feature-set or configuration change is called out there.
@@ -583,8 +589,9 @@ validity once before startup and again before every generation pass — so the
 effective cadence is `batch_interval`, not a separate timer. It warns
 `renew_before_days` (default 7, and applied even with no `[ca.X.key_rotation]`
 block) before expiry, and if `[ca.X.key_rotation].rotation_command` is set it
-is executed with the CA label and certificate path as arguments, then the
-certificate is re-read. hoike **monitors and invokes**; it does not itself
+is run as `sh -c <command>` — with **no arguments**, so the command must know
+which CA and certificate it renews — then the certificate is re-read. It runs
+when the certificate is inside the renewal window *or already expired*. hoike **monitors and invokes**; it does not itself
 obtain a new certificate. What your command does is your integration.
 
 One caveat: `check_interval_hours` is accepted by the configuration parser but
@@ -693,8 +700,10 @@ Collected from the sections above, for the person reading this at 3 a.m.:
   cold volume.
 - No `good_serials` config key exists; only `--good-serials` on the CLI. A
   CRL-only signer answers `unauthorized` for good certificates.
-- A serial in both the CRL and the good-serial list produces a duplicate entry
-  key that only fails at load, not at signing.
+- A revoked serial repeated in the good-serial list with different zero-padding
+  produces a duplicate entry key that only fails at load, not at signing.
+- `server.mode` is not validated: a typo of `signer` or `combined` runs as a
+  serving-only node that never signs. Read the `Mode:` line of `hoike check`.
 - `.writer.lock` must never be deleted, and bounds writers on one host only.
   Never share a state directory between hosts.
 - `state.json` and `generations/` are one backup unit, restored to the same

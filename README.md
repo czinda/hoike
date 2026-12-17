@@ -118,7 +118,7 @@ Binaries (release profile, stripped, x86-64 Linux):
 
 | | Default features | Shipped feature set |
 |---|---|---|
-| `target/release/hoike` | ~12 MB | ~16 MB |
+| `target/release/hoike` | ~13 MB | ~19 MB |
 | `target/release/ahu` | ~3 MB | ~3 MB |
 
 Running tests:

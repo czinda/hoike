@@ -25,8 +25,9 @@
 > Writing the runbook surfaced three defects that are also fixed or recorded:
 > the shipped RPM config template could never be initialised (`state_db`
 > nested the bundle directory), `key_rotation.check_interval_hours` is parsed
-> but never consumed, and a serial in both the CRL and `--good-serials`
-> produces a duplicate entry key that only fails at load.
+> but never consumed, and a revoked serial repeated in `--good-serials` under a
+> different byte encoding produces a duplicate entry key that only fails at
+> load.
 >
 > **A1 is closed:** `v0.3.0` was tagged on `97d6b50` on 2026-12-16 and its
 > pipeline published the release, the four archives and
@@ -36,7 +37,8 @@
 > Still open and unchanged: **C1–C6**, **C10**,
 > **D5**, **E**, **G2**, **G3**. Three findings are newly raised: **C11**
 > (`check_interval_hours` dead knob, open), **C12** (duplicate entry key from
-> overlapping CRL and good-serial inputs, open) and **C13** (the published
+> a revoked serial repeated in the good-serial list under a different
+> encoding, open) and **C13** (the published
 > container image cannot start — fixed 2026-12-16, with a smoke-test gate).
 >
 > **On A1:** a `v0.2.0` tag already exists, on a commit from 2026-08-27 that is
@@ -325,15 +327,20 @@ and again before every generation pass, so the effective cadence is
 did nothing. Documented as a known wart in `docs/operations.md` §11; the fix is
 either to consume it or to reject it.
 
-**C12 — A serial in both the CRL and `--good-serials` fails only at load.** 🟡
-*(found 2026-12-16)* The two inputs are merged without a conflict check, so a
-serial present in both produces two entries with the same CertID. `hoike sign`
-writes the bundle and exits 0; the server rejects it at admission with
-`bundle error: duplicate entry key at index N: <hex>`. Reproduced on a 50,000-
-serial list where serial 10 was also revoked. The failure is safe — the bundle
-never serves — but it is detected on the wrong side of the transfer, which for
-an enclave means the error surfaces after the air gap. `generate.rs` should
-refuse the conflict, or decide revocation wins, at production time.
+**C12 — A revoked serial repeated in `--good-serials` under a different
+encoding fails only at load.** 🟡 *(found 2026-12-16, cause refined
+2026-12-17)* The two inputs are merged in a map keyed by the serial's **raw
+bytes** (`main.rs`, `entry(serial).or_insert(Good)`). A byte-identical serial
+in both inputs is therefore handled correctly — the revocation wins and one
+entry is produced. The defect is narrower: the same integer written with
+different padding (`0A` in the CRL, `000A` in the good list — a leading `00`
+is the common case) is two map keys, both normalise to one DER `INTEGER`, and
+the bundle carries two entries with the same CertID. `hoike sign` writes it and
+exits 0; the server rejects it at admission with
+`bundle error: duplicate entry key at index N: <hex>`. The failure is safe —
+the bundle never serves — but it is detected on the wrong side of the transfer,
+which for an enclave means the error surfaces after the air gap. The merge
+should key on the normalised serial, so revocation wins there too.
 
 **C13 — The published container image cannot start, and never could.** 🔴
 *(found 2026-12-16 while preparing a release)* The build stage is
@@ -392,6 +399,17 @@ all four targets; cross-checked against `cargo tree` with no difference either
 way) and the 24 npm packages behind the embedded web UI, whose minified bundle
 keeps only React's banner. It ships in every archive and the image, and the
 Security Audit job fails a lockfile change that does not regenerate it.
+
+**C17 — An unrecognised `server.mode` is accepted.** 🟡 *(found 2026-12-17,
+open)* `server.mode` is a free string: only the exact values `signer` and
+`combined` enable signing, and nothing rejects any other value. Measured on the
+0.3.0 binary with a complete signer configuration and `mode = "signr"`:
+`hoike check` prints `Config: OK` and `Mode: signr`, and `hoike serve` runs as
+a serving-only node — no signer loop, no generation. A signer misconfigured
+this way keeps answering from its last bundle until that ages out. Config
+validation should reject anything but `edge`, `signer` and `combined`; until
+then the `Mode:` line of `hoike check` and the bundle-age alerts are the
+detection.
 
 ### D. Operability — high
 
