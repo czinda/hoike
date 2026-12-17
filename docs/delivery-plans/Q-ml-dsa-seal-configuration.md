@@ -5,6 +5,44 @@
 - **Decision needed:** scope only — whether PKCS#11 seal keys are in this piece of work
 - **Verified at:** `d7dd932`
 
+## Status — 2026-12-17: file-key seals implemented, RSA added
+
+Tasks 1 to 6 and 8 are done on the branch that carries this note, and the
+scope grew by an owner decision: **RSA seal keys are in** (they were listed
+under "Out of scope" below). What was built:
+
+| Task | State |
+|---|---|
+| 1 — one loader | Done. `seal::load_seal_key` behind `seal_key`, `hoike sign --seal-key`, `ahu apply --seal-key`; P-256, ML-DSA-44/65/87 and RSA detected from the file. `seal_alg` / `--seal-alg` exists for RSA only (padding and digest are not in the key file). |
+| 2 — policy | Done, as refuse (no warn-then-refuse release): `[crypto] policy` applies to the seal key on every pass and in `hoike check`. |
+| 3 — edge trust | Done. Pins, anchors (every issuer/signer pairing across P-256, RSA and ML-DSA, 25 combinations), authorizations. The anchor path needed work: it verified P-256 and ML-DSA issuers only. |
+| 4 — migration | Done. `hoike-core/tests/seal_migration.rs`; runbook §11 "Changing the seal key or algorithm". |
+| 5 — check / inspect | Done, plus `ahu verify --config`, the admin verify route and the admission audit event. |
+| 6 — CLI tests, interop, vectors | Done. OpenSSL 3.5's `cms` does support ML-DSA signers (RFC 9882) — both directions verified in the `pqc` job. Three OpenSSL-made golden vectors (RSA-PSS, RSA PKCS#1, ML-DSA-87). |
+| 7 — seal keys on a token | **Not done — still a separate issue.** The refactor it needs is in place: seals from file keys already sign through `CryptoProvider`/`KeyHandle` (`SealKey::Provider`, `seal::seal_key_from_handle`), so a PKCS#11 seal key is configuration, startup probing and tests against SoftHSM2 and Kryoptic, not another signing path. |
+| 8 — docs | Done in this repository. The hoike.dev pages follow once this merges. |
+
+Decisions taken while building, for the owner to confirm or reverse:
+
+- **ML-DSA seals carry SHA-512**, not the SHA-256 the library-only seals used.
+  RFC 9882 requires SHA-512 support and lists it as the digest suitable for
+  all three parameter sets; CNSA 2.0 rules out SHA-256. The reader accepts
+  both. Cost: a 0.3.1 edge does not verify an ML-DSA seal made by this code
+  (confirmed against the 0.3.0 release binary) — which it could not be
+  configured to receive anyway.
+- **RSA verification in `ahu` uses the RustCrypto `rsa` crate** (pure Rust,
+  public-key operations only) rather than AWS-LC, keeping the permissively
+  licensed format crate free of C. RSA *signing* is AWS-LC in `hoike-sign`.
+- **RSA seals default to RSASSA-PSS with SHA-256.**
+- **P-384/P-521 seals are not added.** Nothing asked for them; they would be
+  a registry row in the reader's table plus `p384`/`p521` in `ahu`.
+- **`format_minor` stays 1.** The seal algorithm set is specified as growing
+  additively (`ahu-format-spec.md` §2.3.2): older readers refuse, never
+  misread. Edges upgrade before a seal changes algorithm.
+
+The sections below are the plan as written before the work, kept for the
+record.
+
 ## What exists
 
 - `SealKey` already has four variants: `EcdsaP256`, `MlDsa44`, `MlDsa65`,

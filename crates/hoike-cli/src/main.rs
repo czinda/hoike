@@ -76,14 +76,20 @@ enum Commands {
         /// Path to PKCS#8 PEM or DER signing key file
         #[arg(long, conflicts_with = "demo_key")]
         signing_key: Option<PathBuf>,
-        /// Path to PKCS#8 PEM or DER P-256 seal key file (required with --seal-cert
-        /// for file/HSM production signing; must be distinct from the signing key)
+        /// Path to PKCS#8 PEM or DER seal key file: ECDSA P-256, ML-DSA-44/65/87
+        /// or RSA, detected from the file (required with --seal-cert for
+        /// file/HSM production signing; must be distinct from the signing key)
         #[arg(long)]
         seal_key: Option<PathBuf>,
         /// Path to PEM or DER seal certificate (required with --seal-key for
         /// file/HSM production signing)
         #[arg(long)]
         seal_cert: Option<PathBuf>,
+        /// Seal algorithm for an RSA --seal-key: rsa-pss-sha{256,384,512} or
+        /// rsa-pkcs1-sha{256,384,512} (default rsa-pss-sha256). ECDSA P-256
+        /// and ML-DSA seal keys need no setting.
+        #[arg(long, requires = "seal_key")]
+        seal_alg: Option<String>,
         /// Produce a dual-algorithm bundle: --sig-alg is the classical algorithm,
         /// --dual-alg is the post-quantum algorithm (e.g. ml-dsa-87)
         #[arg(long)]
@@ -170,6 +176,7 @@ fn main() {
             signing_key,
             seal_key,
             seal_cert,
+            seal_alg,
             dual_alg,
             pq_signing_key,
             demo_key,
@@ -188,6 +195,7 @@ fn main() {
                 signing_key,
                 seal_key,
                 seal_cert,
+                seal_alg,
                 dual_alg,
                 pq_signing_key,
                 demo_key,
@@ -1453,6 +1461,7 @@ fn run_check(config_path: PathBuf) {
     }
 
     check_pkcs11_keys(&config);
+    check_seal_keys(&config);
 
     // ── Transport / Trusted Channels (NIAP PPCA v2.1) ──
     // Surface cleartext management and inter-component channels. The OCSP data
@@ -1527,6 +1536,76 @@ fn check_pkcs11_keys(config: &hoike_core::Config) {
     }
 }
 
+/// Load each signing CA's configured seal pair exactly as a signing pass
+/// does — key type, `seal_alg`, `[crypto]` policy, and a real CMS seal made
+/// and verified against the configured certificate — and report what it
+/// seals with. Any failure exits 1: the signer could not publish a bundle.
+/// Makes one signature per key in memory; writes nothing.
+fn check_seal_keys(config: &hoike_core::Config) {
+    if !config.needs_signing() {
+        return;
+    }
+    let policy = match hoike_sign::crypto::policy_from_config(&config.crypto) {
+        Ok(policy) => policy,
+        Err(e) => {
+            eprintln!("  [crypto]:  FAIL — {e}");
+            std::process::exit(1);
+        }
+    };
+    let mut failed = false;
+    for ca in &config.ca {
+        // Demo signing without a seal pair generates an ephemeral one per
+        // pass; there is nothing persistent to check.
+        if ca.seal_key.is_none() && ca.seal_cert.is_none() {
+            continue;
+        }
+        println!("\n  ── Seal Key ({}) ──", ca.label);
+        match hoike_sign::orchestrate::load_seal_materials_with_policy(ca, &policy) {
+            Ok((key, cert_der)) => {
+                use sha2::Digest;
+                let bits = key
+                    .public_key()
+                    .ok()
+                    .and_then(|public| public.rsa_bits())
+                    .map(|bits| format!(" ({bits} bits)"))
+                    .unwrap_or_default();
+                println!("    seal_alg:  {}", key.algorithm_name());
+                println!("    Key:       {}{bits}", key.key_algorithm());
+                println!(
+                    "    Signer SHA-256: {}",
+                    hex::encode(sha2::Sha256::digest(&cert_der))
+                );
+                println!("    Policy:    {} — allowed", policy.name);
+                println!("    Self-test: seal made and verified against seal_cert");
+                println!("    Status:    OK");
+                // The seal is what every edge trusts a bundle by. Signing
+                // responses with a post-quantum key while sealing with a
+                // classical one leaves the bundle only classically
+                // authenticated.
+                let seal_is_pq = matches!(
+                    key.key_algorithm(),
+                    hoike_sign::crypto::KeyAlgorithm::MlDsa(_)
+                );
+                if ca.is_ml_dsa() && !seal_is_pq {
+                    eprintln!(
+                        "    WARNING: sig_alg {} is post-quantum but the seal is {} — edges \
+                         authenticate bundles by the seal; use an ML-DSA seal key",
+                        ca.sig_alg,
+                        key.algorithm_name()
+                    );
+                }
+            }
+            Err(e) => {
+                eprintln!("    Status:    FAIL — {e}");
+                failed = true;
+            }
+        }
+    }
+    if failed {
+        std::process::exit(1);
+    }
+}
+
 fn check_bundles(
     config: &hoike_core::Config,
     paths: &[std::path::PathBuf],
@@ -1558,8 +1637,13 @@ fn check_bundles(
         })?;
         println!("\n  Bundle:    {}", path.display());
         match trust {
-            AdmissionTrust::Authenticated { signer_sha256 } => {
-                println!("    Seal: authenticated (signer SHA-256: {signer_sha256})");
+            AdmissionTrust::Authenticated {
+                signer_sha256,
+                seal_algorithm,
+            } => {
+                println!(
+                    "    Seal: authenticated ({seal_algorithm}, signer SHA-256: {signer_sha256})"
+                );
             }
             AdmissionTrust::UnauthenticatedDemo => {
                 println!("    Unauthenticated demo admission; authenticity not checked.");
@@ -1828,6 +1912,7 @@ fn run_sign(
     signing_key_path: Option<PathBuf>,
     seal_key_path: Option<PathBuf>,
     seal_cert_path: Option<PathBuf>,
+    seal_alg: Option<String>,
     dual_alg: Option<String>,
     pq_signing_key_path: Option<PathBuf>,
     demo_key: bool,
@@ -2005,25 +2090,27 @@ fn run_sign(
     // helper the configured orchestration path also uses. The CLI only adds
     // flag-name guidance and exits nonzero on failure.
     let seal_inputs_missing = seal_key_path.is_none() && seal_cert_path.is_none();
-    let (cli_seal_key, cli_seal_cert) =
-        hoike_sign::load_or_generate_seal_material(
-            seal_key_path.as_deref(),
-            seal_cert_path.as_deref(),
-            demo_key,
-        )
-        .unwrap_or_else(|e| {
-            eprintln!("Error: {e}");
-            if seal_inputs_missing && !demo_key {
-                eprintln!(
-                    "\nProvide a complete persistent pair:\n  \
-                     --seal-key PATH    PKCS#8 PEM or DER P-256 seal key (distinct from the signing key)\n  \
+    let (cli_seal_key, cli_seal_cert) = hoike_sign::load_or_generate_seal_material_with_policy(
+        seal_key_path.as_deref(),
+        seal_cert_path.as_deref(),
+        seal_alg.as_deref(),
+        demo_key,
+        &hoike_sign::crypto::CryptoPolicy::compatibility(),
+    )
+    .unwrap_or_else(|e| {
+        eprintln!("Error: {e}");
+        if seal_inputs_missing && !demo_key {
+            eprintln!(
+                "\nProvide a complete persistent pair:\n  \
+                     --seal-key PATH    PKCS#8 PEM or DER seal key: ECDSA P-256, ML-DSA or RSA \
+                     (distinct from the signing key)\n  \
                      --seal-cert PATH   PEM or DER seal certificate\n\n\
                      Or use --demo-key, which generates a distinct ephemeral seal \
                      pair for testing only (NOT FOR PRODUCTION)."
-                );
-            }
-            std::process::exit(1);
-        });
+            );
+        }
+        std::process::exit(1);
+    });
     // F07: prove the classical ECDSA OCSP signing key is distinct from the
     // seal key before producing anything. Runs per loaded signer below; a
     // failure exits before any bundle is written.

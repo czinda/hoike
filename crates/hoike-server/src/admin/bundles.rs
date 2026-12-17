@@ -148,11 +148,16 @@ pub async fn verify_bundle(
     };
     // Verification always requires trust, even on a demo-mode server. This
     // read-only path never installs an upload or opens the rollback state store.
-    let (trust_status, trust_error, signer_sha256) =
+    let (trust_status, trust_error, signer_sha256, seal_algorithm) =
         match hoike_core::admission::authenticate_bundle(&bundle, &state.admin.config.storage, now)
         {
-            Ok(seal) => ("authenticated", None, Some(seal.signer_sha256)),
-            Err(e) => ("failed", Some(e.to_string()), None),
+            Ok(seal) => (
+                "authenticated",
+                None,
+                Some(seal.signer_sha256),
+                Some(seal.signature_algorithm),
+            ),
+            Err(e) => ("failed", Some(e.to_string()), None, None),
         };
     Json(serde_json::json!({
         "header_ok": result.header_ok,
@@ -167,6 +172,7 @@ pub async fn verify_bundle(
         "trust_status": trust_status,
         "trust_error": trust_error,
         "signer_sha256": signer_sha256,
+        "seal_algorithm": seal_algorithm,
         "overall_ok": trust_status == "authenticated" && result.header_ok && result.manifest_ok && result.index_digest_ok && result.data_digest_ok && result.sort_order_ok && result.entry_bounds_ok && result.entry_count_matches,
     }))
     .into_response()

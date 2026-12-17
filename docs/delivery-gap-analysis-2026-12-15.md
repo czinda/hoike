@@ -569,6 +569,13 @@ produce an ML-DSA CMS seal — seal-key loading is P-256 only — so a `pqc-only
 deployment still seals with ECDSA. The RHCS 11.0 demonstration itself remains
 unattempted: it needs an RHCS instance.
 
+*Update 2026-12-17 (later).* Seal keys may now be ML-DSA-44/65/87 or RSA as
+well as P-256, from `seal_key`, `hoike sign --seal-key` and
+`ahu apply --seal-key`, and `[crypto] policy` governs the seal key — a
+`pqc-only` or `cnsa-2.0` signer refuses a classical seal. Verified both ways
+against `openssl cms` (ML-DSA with OpenSSL 3.5). Not built: PKCS#11 seal
+keys. See `docs/delivery-plans/Q-ml-dsa-seal-configuration.md`.
+
 ---
 
 ## 4. Delivery plan

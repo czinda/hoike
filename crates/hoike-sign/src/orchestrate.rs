@@ -444,7 +444,7 @@ pub fn sign_ca_scope(
         crate::live::load_live_material_with_policy(ca_config, &policy)?;
     }
     let responder_cert_der = load_responder_cert(ca_config)?;
-    let (seal_key, seal_cert_der) = load_seal_materials(ca_config)?;
+    let (seal_key, seal_cert_der) = load_seal_materials_with_policy(ca_config, &policy)?;
 
     let bundle_bytes = produce_scope_bundle(
         ca_config,
@@ -904,17 +904,32 @@ pub fn load_responder_cert(ca: &CaConfig) -> std::result::Result<Option<Vec<u8>>
 /// label. Implicit OCSP-signing-key reuse and non-demo ephemeral fallback are
 /// removed. The OCSP/seal key-separation proof runs in the loaded-signer
 /// branches that consume this material.
+///
+/// This form applies the default `compatibility` policy; the signer uses
+/// [`load_seal_materials_with_policy`] with the configured `[crypto]` policy.
 pub fn load_seal_materials(
     ca_config: &CaConfig,
+) -> std::result::Result<(SealKey, Vec<u8>), String> {
+    load_seal_materials_with_policy(ca_config, &crate::crypto::CryptoPolicy::compatibility())
+}
+
+/// [`load_seal_materials`] under an explicit cryptographic policy: the seal
+/// key (ECDSA P-256, ML-DSA or RSA, bound to `seal_alg` when one is set) must
+/// satisfy `policy` exactly as the OCSP signing key must.
+pub fn load_seal_materials_with_policy(
+    ca_config: &CaConfig,
+    policy: &crate::crypto::CryptoPolicy,
 ) -> std::result::Result<(SealKey, Vec<u8>), String> {
     let demo = matches!(
         &ca_config.signing_key,
         Some(hoike_core::config::SigningKeyConfig::Demo)
     );
-    crate::load_or_generate_seal_material(
+    crate::load_or_generate_seal_material_with_policy(
         ca_config.seal_key.as_deref(),
         ca_config.seal_cert.as_deref(),
+        ca_config.seal_alg.as_deref(),
         demo,
+        policy,
     )
     .map_err(|e| format!("CA '{}': {e}", ca_config.label))
 }

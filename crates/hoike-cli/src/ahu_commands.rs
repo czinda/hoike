@@ -105,6 +105,27 @@ pub fn inspect(path: &Path) -> Result<()> {
         }
     }
 
+    // The seal names its own signer, so this is a description, not a trust
+    // decision: `ahu verify --config` (or the edge's admission) decides that.
+    println!("\n── Seal ──");
+    if bundle.seal_bytes.is_empty() {
+        println!("  none");
+    } else {
+        match ahu::verify_seal(&bundle.manifest_bytes, &bundle.seal_bytes) {
+            Ok(seal) => {
+                println!("  algorithm:      {}", seal.signature_algorithm);
+                println!("  signer key:     {}", seal.signer_key);
+                println!("  manifest digest: {}", seal.digest_algorithm);
+                println!("  signer:         {}", seal.signer_subject);
+                println!("  signer SHA-256: {}", seal.signer_sha256);
+                println!(
+                    "  signature:      consistent with the embedded certificate (trust NOT checked)"
+                );
+            }
+            Err(e) => println!("  INVALID — {e}"),
+        }
+    }
+
     println!("\n── Layout ──");
     println!("  header:   0..{}", ahu::header::HEADER_SIZE);
     println!(
@@ -228,6 +249,10 @@ pub fn verify(
         let seal = hoike_core::admission::authenticate_bundle(&bundle, &config.storage, now)
             .map_err(|e| format!("bundle authentication failed: {e}"))?;
         println!("  CMS seal:         authenticated");
+        println!(
+            "  Seal algorithm:   {} (signer key {}, manifest digest {})",
+            seal.signature_algorithm, seal.signer_key, seal.digest_algorithm
+        );
         println!("  Signer SHA-256:   {}", seal.signer_sha256);
     }
 
@@ -407,6 +432,7 @@ pub fn apply(
     output_path: &Path,
     seal_key_path: Option<&Path>,
     seal_cert_path: Option<&Path>,
+    seal_alg: Option<&str>,
     input_signer_pins: &[std::path::PathBuf],
 ) -> Result<()> {
     if seal_key_path.is_some() != seal_cert_path.is_some() {
@@ -440,7 +466,14 @@ pub fn apply(
         for bundle in std::iter::once(&base).chain(deltas.iter()) {
             ahu::verify_seal_with_pins(&bundle.manifest_bytes, &bundle.seal_bytes, &pins, now)?;
         }
-        let key = hoike_sign::SealKey::EcdsaP256(hoike_sign::load_ecdsa_p256_key(key_path)?);
+        // `ahu` reads no configuration, so the seal key is held to the
+        // default policy; a signer's `[crypto] policy` applies where the
+        // bundle is produced.
+        let key = hoike_sign::load_seal_key(
+            key_path,
+            seal_alg,
+            &hoike_sign::crypto::CryptoPolicy::compatibility(),
+        )?;
         let cert = read_certificate(cert_path)?;
         let applied = ahu::ops::apply_sealed(&base, &deltas, |manifest| {
             hoike_sign::create_cms_seal(manifest, &key, &cert)
@@ -451,7 +484,8 @@ pub fn apply(
         // before publishing any bytes to the destination.
         ahu::verify_seal_with_pins(&output.manifest_bytes, &output.seal_bytes, &[cert], now)?;
         println!(
-            "Output status: CMS sealed; configure the signer in the destination trust policy."
+            "Output status: CMS sealed ({}); configure the signer in the destination trust policy.",
+            key.algorithm_name()
         );
         applied
     } else {

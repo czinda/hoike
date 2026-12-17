@@ -469,9 +469,10 @@ jobs:
         run: |
           cargo test -p hoike-sign --locked --features pkcs11 \
             --test crypto_agility --test pkcs11_kryoptic -- --color never 2>&1 | tee pqc.txt
-          # Fail if any of the three was renamed, filtered out or not run.
+          # Fail if any of the four was renamed, filtered out or not run.
           for t in ml_dsa_interoperates_with_openssl \
                    authenticates_openssl_issued_ml_dsa_crls \
+                   ml_dsa_seals_interoperate_with_openssl_cms \
                    kryoptic_token_signs_ml_dsa_and_classical_algorithms; do
             grep -qE "^test ${t} \.\.\. ok$" pqc.txt
           done

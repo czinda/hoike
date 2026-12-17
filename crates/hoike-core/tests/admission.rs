@@ -213,6 +213,7 @@ fn configured_trust_never_downgrades_to_demo() {
         admit_bundle(&valid, &storage, now).unwrap(),
         AdmissionTrust::Authenticated {
             signer_sha256: hex::encode(Sha256::digest(&cert)),
+            seal_algorithm: "ecdsa-p256".into(),
         }
     );
     let verification = authenticate_bundle(&valid, &storage, now).unwrap();
@@ -332,7 +333,8 @@ fn directly_issued_anchor_and_alternative_pin_policies_are_preserved() {
     assert_eq!(
         admit_bundle(&bundle, &storage, now).unwrap(),
         AdmissionTrust::Authenticated {
-            signer_sha256: expected_signer
+            signer_sha256: expected_signer,
+            seal_algorithm: "ecdsa-p256".into(),
         }
     );
     let untrusted = signed_bundle(&wrong, &wrong_cert, now, CertIdCompat::Sha256Only);

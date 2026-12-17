@@ -49,7 +49,7 @@ Each plan has a build path and a retire path. "L / S" is build / retire.
 | Q4 | Power-loss durability | [Q-power-loss-durability.md](Q-power-loss-durability.md) | [czinda/hoike#27](https://github.com/czinda/hoike/issues/27) | M | — |
 | Q5 | Client interoperability matrix | [Q-client-interop-matrix.md](Q-client-interop-matrix.md) | [czinda/hoike#28](https://github.com/czinda/hoike/issues/28) | L | — |
 | Q6 | PQC interop beyond OpenSSL and Kryoptic | [Q-pqc-interop.md](Q-pqc-interop.md) | [czinda/hoike#29](https://github.com/czinda/hoike/issues/29) | M + lab | RHCS 11 access |
-| Q7 | ML-DSA bundle seals | [Q-ml-dsa-seal-configuration.md](Q-ml-dsa-seal-configuration.md) | [czinda/hoike#30](https://github.com/czinda/hoike/issues/30) | M | PKCS#11 seal keys in or out |
+| Q7 | ML-DSA and RSA bundle seals | [Q-ml-dsa-seal-configuration.md](Q-ml-dsa-seal-configuration.md) | [czinda/hoike#30](https://github.com/czinda/hoike/issues/30) | file keys done; +M for HSM-held seal keys | PKCS#11 seal keys: when |
 | Q8 | Performance at scale | [Q-performance-at-scale.md](Q-performance-at-scale.md) | [czinda/hoike#31](https://github.com/czinda/hoike/issues/31) | L | mmap on the serving path, after data |
 | Q9 | Web UI tests | [Q-webui-tests.md](Q-webui-tests.md) | [czinda/hoike#32](https://github.com/czinda/hoike/issues/32) | M | — |
 | Q10 | Certification | [Q-certification-roadmap.md](Q-certification-roadmap.md) | [czinda/hoike#33](https://github.com/czinda/hoike/issues/33) | programme | Which to pursue, who sponsors |

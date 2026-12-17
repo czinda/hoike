@@ -4,7 +4,8 @@
 **Status:** Working draft for review. §2–§3 and §7–§8 document the
 **as-implemented 0.1 wire profile** — the emitted bytes and reader
 enforcement are frozen as described; future incompatible changes require a
-new explicit profile version.
+new explicit profile version. The set of seal signature algorithms is the
+one part of the profile that grows additively (§2.3.2).
 **Editor:** Chris Zinda
 **Companion implementation:** `hoike` (see `hoike-design.md`)
 
@@ -240,23 +241,82 @@ is already worthless, without walking every entry.
 ### 2.3 Seal
 
 The seal is a **detached CMS `SignedData`** (RFC 5652) over the manifest
-octets exactly as they appear in the file. The 0.1 profile, frozen as
-implemented:
+octets exactly as they appear in the file. The 0.1 profile:
 
 - `encapContentInfo.eContentType` MUST be `id-data`
   (1.2.840.113549.1.7.1), and `eContent` MUST be absent — the content is
   detached, and the reader supplies the manifest octets out of band.
 - There MUST be exactly one `SignerInfo`, and the `digestAlgorithms` set
-  MUST contain exactly that one algorithm: SHA-256.
+  MUST contain exactly that signer's `digestAlgorithm`.
 - The `SignerInfo` MUST include exactly one `content-type` signed attribute
   whose value is `id-data` (matching `eContentType`), and exactly one
-  `message-digest` signed attribute whose value is SHA-256 over the manifest
-  octets. The signature is computed over the DER encoding of the signed
-  attributes with the SET OF tag, per RFC 5652 §5.4.
+  `message-digest` signed attribute whose value is the signer's digest over
+  the manifest octets. The signature is computed over the DER encoding of the
+  signed attributes with the SET OF tag, per RFC 5652 §5.4. Other signed
+  attributes (for example `signing-time`) MAY be present and are covered by
+  the signature; the reader gives them no meaning.
 - The seal certificate SHOULD be carried in `certificates`, matched by
   issuer-and-serialNumber or subjectKeyIdentifier.
 - The seal key MUST be distinct from any OCSP response signing key. They have
   different lifetimes, different threat exposure, and different rotation cadence.
+
+#### 2.3.1 Seal algorithms
+
+A seal is signed with one of the algorithms below. The names are the ones
+`hoike` uses in configuration (`seal_alg`) and reports (`ahu inspect`,
+`hoike check`).
+
+| Seal algorithm | Signer key | `SignerInfo.signatureAlgorithm` | `digestAlgorithm` |
+|---|---|---|---|
+| `ecdsa-p256` | EC P-256 | `ecdsa-with-SHA256`, parameters absent | SHA-256 |
+| `rsa-pkcs1-sha256` / `-sha384` / `-sha512` | RSA | `sha256WithRSAEncryption` / `sha384…` / `sha512…` with NULL parameters, or `rsaEncryption` (RFC 5754 §3.2) | the SHA-2 digest named |
+| `rsa-pss-sha256` / `-sha384` / `-sha512` | RSA | `id-RSASSA-PSS` with explicit parameters (below) | the SHA-2 digest named |
+| `ml-dsa-44` / `-65` / `-87` | ML-DSA, same parameter set | `id-ml-dsa-44` / `-65` / `-87`, parameters absent (RFC 9882) | SHA-512 |
+
+Rules a reader MUST enforce, before any public-key operation:
+
+- **The digest is bound to the algorithm.** ECDSA and RSA seals use the one
+  digest their algorithm names for both the manifest (`message-digest`) and
+  the signed attributes. An `rsaEncryption` signature identifier means
+  RSASSA-PKCS1-v1_5 with the `SignerInfo`'s `digestAlgorithm`. Any other
+  pairing — SHA-384 content under `ecdsa-with-SHA256`, SHA-256 content under
+  `sha512WithRSAEncryption` — is invalid.
+- **ML-DSA** signs the DER signed attributes directly (pure ML-DSA, empty
+  context string). Writers MUST use SHA-512 as the `digestAlgorithm`, the
+  digest RFC 9882 requires every implementation to support. Readers MUST also
+  accept SHA-256, which the first 0.1 writers (`hoike` 0.3.1 and earlier)
+  emitted, and MUST reject every other digest.
+- **RSASSA-PSS parameters** MUST be present and MUST state: `hashAlgorithm`
+  = the seal's SHA-2 digest, `maskGenAlgorithm` = MGF1 with that same digest,
+  `saltLength` = that digest's output length in octets, and `trailerField`
+  absent or 1. Absent fields (the SHA-1 defaults) are invalid.
+- **RSA keys** MUST be 2048 to 8192 bits with a public exponent of at least
+  65537, carried in a `rsaEncryption` SubjectPublicKeyInfo. An
+  `id-RSASSA-PSS` SubjectPublicKeyInfo is not accepted.
+- **The signature algorithm MUST fit the certified key**: an ML-DSA-65
+  signature under an ML-DSA-87 certificate, or an RSA signature under an EC
+  certificate, is invalid.
+- SHA-1, SHA-224, SHA-3 digests, ECDSA on other curves, EdDSA, SLH-DSA, and
+  every algorithm not in the table are invalid. A reader never guesses.
+
+Certificates in the trust-anchor profile (§3) may themselves be signed with
+any algorithm in the table, independently of the signer's own: a classical
+CA can certify an ML-DSA seal signer and the reverse.
+
+#### 2.3.2 Compatibility of the seal algorithm set
+
+The first 0.1 readers (`hoike` 0.3.1 and earlier) verify `ecdsa-p256` seals,
+and `ml-dsa-*` seals carrying a SHA-256 digest; they reject everything else,
+including the RSA algorithms and ML-DSA seals with the SHA-512 digest that
+this revision makes the writer's form. The extension is deliberately
+**additive under the same `format_minor`**: a seal is either one a reader
+can verify or one it refuses, no reader misreads one as another, and a
+bundle's seal algorithm is a property of the deployment's seal key rather
+than of the container layout. The operational consequence is an ordering:
+**readers are upgraded before the seal algorithm is changed** (and a
+deployment that must keep older readers working keeps an `ecdsa-p256`
+seal). Any further addition to the table follows the same rule; a change to
+the meaning of an existing row would be a new profile.
 
 No content OID is allocated for the ahu manifest in this profile: the
 manifest is authenticated as ordinary CMS data. An ahu-specific content OID,
@@ -265,12 +325,11 @@ profile and requires a new explicit `format_minor` (or major) plus reader
 support — never a reinterpretation of 0.1 bytes.
 
 The reference reader (`ahu`, `seal-verify` feature) enforces every rule
-above and accepts ECDSA P-256 and ML-DSA-44/65/87 signer keys; other
-signature algorithms are outside the frozen profile.
+above in pure Rust.
 
 CMS is chosen over COSE because the deploying audience already operates X.509
 chain validation, PKCS#11 signing, and CMS tooling, and because ML-DSA in CMS
-is being standardized on the same track as ML-DSA in certificates. A COSE
+is standardized on the same track as ML-DSA in certificates. A COSE
 profile MAY be defined later as an alternative seal encoding; if so it gets a
 distinct `format_minor` and a distinct media type parameter.
 
@@ -607,19 +666,27 @@ Golden wire vectors for the frozen 0.1 profile are committed under
    discriminator 4 records in the documented `(entry_key, discriminator)`
    order.
 
-Both are hand-assembled independently of the reference writer and sealed
-with a recorded synthetic P-256 seal certificate; the fixture README
-publishes SHA-256 checksums, decoded field values, and generation
-instructions. Because they are immutable vectors, verification against them
-uses a fixed test time inside the recorded seal-certificate window;
-production clocks stay real. The consuming tests live in
-`crates/ahu/tests/wire_profile.rs`.
+3. `rsa-pss-sealed.ahu` — one entry, sealed `rsa-pss-sha384` with an
+   RSA-3072 key.
+4. `rsa-pkcs1-sealed.ahu` — the same shape, sealed `rsa-pkcs1-sha256` with
+   the `rsaEncryption` signature identifier.
+5. `ml-dsa-sealed.ahu` — the same shape, sealed `ml-dsa-87` with the SHA-512
+   digest.
+
+Vectors 1 and 2 are hand-assembled independently of the reference writer and
+sealed with a recorded synthetic P-256 seal certificate. Vectors 3 to 5 use
+the same hand-assembled container around a seal made by OpenSSL
+(`openssl cms -sign`), so the reader's RSA and ML-DSA verification is held
+to a second implementation's bytes. The fixture README publishes SHA-256
+checksums, decoded field values, and generation instructions. Because they
+are immutable vectors, verification against them uses a fixed test time
+inside the recorded seal-certificate window; production clocks stay real.
+The consuming tests live in `crates/ahu/tests/wire_profile.rs`.
 
 Vectors still to be supplied: multi-CA with divergent epochs; delta with
 add, replace, and tombstone; rollback attempt (epoch below high-water);
 fork attempt (mismatched `prev_manifest_digest`, or equal epoch with a
-different manifest digest); truncated data section; post-quantum-sealed
-bundle.
+different manifest digest); truncated data section.
 
 ---
 

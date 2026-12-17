@@ -464,6 +464,82 @@ label = "test-ca"
     assert!(config.validate_for_mode().is_ok());
 }
 
+/// `seal_alg` names the seal algorithm of a configured seal key: every
+/// algorithm the bundle reader verifies is accepted, anything else — an OCSP
+/// signing algorithm the reader cannot verify a seal with, a typo — is a
+/// refused config, and so is the setting without a key to apply it to.
+#[test]
+fn seal_alg_accepts_the_seal_algorithms_and_needs_a_seal_key() {
+    let ca = |signing: &str, seal: &str| {
+        format!(
+            r#"
+[server]
+mode = "signer"
+
+[storage]
+bundle_dir = "/tmp/bundles"
+
+[[ca]]
+label = "test-ca"
+{seal}
+
+[ca.source]
+type = "crl"
+path = "/tmp/test.crl"
+
+[ca.signing_key]
+{signing}
+"#
+        )
+    };
+    let file_key = "type = \"file\"\npath = \"/tmp/ocsp.p8\"";
+    let pair = "seal_key = \"/etc/hoike/seal-key.p8\"\nseal_cert = \"/etc/hoike/seal.pem\"\n";
+
+    // Absent: the key file decides (P-256 and ML-DSA have one algorithm each,
+    // RSA takes the default).
+    let config = parse_config(&ca(file_key, pair));
+    assert_eq!(config.ca[0].seal_alg, None);
+    config.validate_for_mode().unwrap();
+
+    for seal_alg in hoike_core::config::SEAL_ALGORITHMS {
+        let config = parse_config(&ca(file_key, &format!("{pair}seal_alg = \"{seal_alg}\"\n")));
+        assert_eq!(config.ca[0].seal_alg.as_deref(), Some(*seal_alg));
+        config
+            .validate_for_mode()
+            .unwrap_or_else(|e| panic!("{seal_alg}: {e}"));
+    }
+    assert_eq!(
+        hoike_core::config::SEAL_ALGORITHMS.len(),
+        10,
+        "P-256, six RSA forms and three ML-DSA parameter sets"
+    );
+
+    // Valid OCSP signing algorithms that are not seal algorithms, and typos.
+    for seal_alg in [
+        "ecdsa-p384",
+        "ecdsa-p521",
+        "rsa-pss",
+        "ml-dsa",
+        "ed25519",
+        "",
+    ] {
+        let config = parse_config(&ca(file_key, &format!("{pair}seal_alg = \"{seal_alg}\"\n")));
+        let msg = config.validate_for_mode().unwrap_err().to_string();
+        assert!(
+            msg.contains("invalid seal_alg") && msg.contains("rsa-pss-sha256"),
+            "'{seal_alg}': the error must list the accepted names: {msg}"
+        );
+    }
+
+    // No seal key to apply it to: the demo seal is generated, not selected.
+    let config = parse_config(&ca("type = \"demo\"", "seal_alg = \"ml-dsa-65\"\n"));
+    let msg = config.validate_for_mode().unwrap_err().to_string();
+    assert!(
+        msg.contains("seal_alg") && msg.contains("seal_key"),
+        "{msg}"
+    );
+}
+
 /// A build without the `metrics` feature compiles the recorder to no-ops, so
 /// `metrics_listen` would bind a port answering every scrape with 503. That
 /// must be a refused config, not a silently dead listener.

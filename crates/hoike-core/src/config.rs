@@ -76,6 +76,23 @@ pub const SIGNATURE_ALGORITHMS: &[&str] = &[
     "ml-dsa-87",
 ];
 
+/// Every `seal_alg` value a CA may configure: the algorithms the `ahu`
+/// reader verifies a bundle seal with. Mirrors
+/// `hoike_sign::seal_algorithm_names()` (hoike-core cannot depend on it; a
+/// test in hoike-sign holds the two together).
+pub const SEAL_ALGORITHMS: &[&str] = &[
+    "ecdsa-p256",
+    "rsa-pkcs1-sha256",
+    "rsa-pkcs1-sha384",
+    "rsa-pkcs1-sha512",
+    "rsa-pss-sha256",
+    "rsa-pss-sha384",
+    "rsa-pss-sha512",
+    "ml-dsa-44",
+    "ml-dsa-65",
+    "ml-dsa-87",
+];
+
 #[derive(Debug, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct GossipConfigSection {
@@ -309,7 +326,8 @@ pub struct CaConfig {
     pub responder_cert: Option<PathBuf>,
     /// Key rotation monitoring configuration.
     pub key_rotation: Option<KeyRotationConfigToml>,
-    /// Path to PKCS#8 PEM/DER key for bundle seal signing.
+    /// Path to PKCS#8 PEM/DER key for bundle seal signing: ECDSA P-256,
+    /// ML-DSA-44/65/87 or RSA, detected from the file.
     /// Required together with `seal_cert` for production signing keys
     /// (file/PKCS#11); must hold a key distinct from the OCSP signing key.
     /// Demo signing may omit both (a distinct ephemeral pair is generated),
@@ -319,6 +337,11 @@ pub struct CaConfig {
     /// Required together with `seal_key` for production signing keys;
     /// a half-configured pair is always an error.
     pub seal_cert: Option<PathBuf>,
+    /// Seal signature algorithm, one of [`SEAL_ALGORITHMS`]. Optional: an
+    /// ECDSA P-256 or ML-DSA seal key has exactly one algorithm, and an RSA
+    /// seal key defaults to `rsa-pss-sha256`. Set it to choose another RSA
+    /// padding or digest; it must fit the key in `seal_key`.
+    pub seal_alg: Option<String>,
 }
 
 impl CaConfig {
@@ -823,6 +846,23 @@ impl Config {
                 // pair. Demo signing may generate a distinct ephemeral seal
                 // pair only when neither seal input is supplied; a
                 // half-configured pair is always an error.
+                if let Some(seal_alg) = &ca.seal_alg {
+                    if !SEAL_ALGORITHMS.contains(&seal_alg.as_str()) {
+                        return Err(crate::error::CoreError::Config(format!(
+                            "CA '{}' has invalid seal_alg '{}' — expected one of: {}",
+                            ca.label,
+                            seal_alg,
+                            SEAL_ALGORITHMS.join(", ")
+                        )));
+                    }
+                    if ca.seal_key.is_none() {
+                        return Err(crate::error::CoreError::Config(format!(
+                            "CA '{}': seal_alg is set but no seal_key is configured — it \
+                             selects the algorithm of a configured seal key",
+                            ca.label
+                        )));
+                    }
+                }
                 match (&ca.seal_key, &ca.seal_cert) {
                     (None, None) => {
                         if !matches!(&ca.signing_key, Some(SigningKeyConfig::Demo)) {
