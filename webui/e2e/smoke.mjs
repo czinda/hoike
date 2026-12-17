@@ -32,7 +32,14 @@ function watch(page, who) {
     if (m.type() === 'error') problems.push(`${who}: console error: ${m.text()}`);
   });
   page.on('pageerror', e => problems.push(`${who}: page error: ${e.message}`));
-  page.on('requestfailed', r => problems.push(`${who}: request failed: ${r.url()}`));
+  page.on('requestfailed', r => {
+    // Logout navigates away as soon as the DELETE's headers arrive, so the
+    // browser may report that one request as aborted. The test asserts the
+    // session really ended; nothing else is excused.
+    const logout = r.method() === 'DELETE' && r.url().endsWith('/api/admin/session');
+    if (logout && r.failure()?.errorText === 'net::ERR_ABORTED') return;
+    problems.push(`${who}: request failed: ${r.method()} ${r.url()} (${r.failure()?.errorText})`);
+  });
   page.on('response', r => {
     if (r.status() >= 500) problems.push(`${who}: ${r.status()} from ${r.url()}`);
   });
