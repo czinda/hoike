@@ -308,10 +308,10 @@ id = "admin.webui"
 area = "Management"
 title = "Web UI"
 implemented = "0.3.0"
-qualified = "no"
-evidence = ["CI: check (type-check and build only)"]
+qualified = "partial"
+evidence = ["webui/src/App.test.tsx", "webui/e2e/smoke.mjs", "crates/hoike-server/tests/admin_headers.rs", "CI: check", "CI: webui"]
 tracking = 32
-notes = "No automated tests."
+notes = "Unit tests for the API client, session and role gating and three pages; a Chromium smoke of login, every page, a signing pass and viewer refusal. No accessibility audit, no upload-page tests, one browser."
 
 [[capability]]
 id = "obs.metrics"

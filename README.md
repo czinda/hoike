@@ -862,7 +862,7 @@ are in [`docs/delivery-plans/`](docs/delivery-plans/README.md).
 | Fleet | Gossip membership, signed generation announcements, fleet view | 0.2.0 | **No** | Loopback tests. An announcement is recorded; nothing is fetched. Channel not encrypted. Evidence: `crates/hoike-server/tests/gossip_announcements.rs`; `crates/hoike-cli/tests/gossip_startup.rs`. | [#21](https://github.com/czinda/hoike/issues/21) |
 | Fleet | Signer exclusion and failover | 0.2.0 | **No** | A single-host file lock. No election, no fencing; failover is manual and has no written procedure. Evidence: `crates/hoike-core/tests/state_lock.rs`. | [#20](https://github.com/czinda/hoike/issues/20) |
 | Management | Admin API: status, on-demand signing, bundle tooling, serials queries | 0.3.0 | **No** | In-process tests only. No external tool has driven it in any gate. Evidence: `crates/hoike-server/tests/serials_api.rs`; `crates/hoike-server/tests/e2e.rs`. |  |
-| Management | Web UI | 0.3.0 | **No** | No automated tests. Evidence: CI: check (type-check and build only). | [#32](https://github.com/czinda/hoike/issues/32) |
+| Management | Web UI | 0.3.0 | **Partly** | Unit tests for the API client, session and role gating and three pages; a Chromium smoke of login, every page, a signing pass and viewer refusal. No accessibility audit, no upload-page tests, one browser. Evidence: `webui/src/App.test.tsx`; `webui/e2e/smoke.mjs`; `crates/hoike-server/tests/admin_headers.rs`; CI: check; CI: webui. | [#32](https://github.com/czinda/hoike/issues/32) |
 | Management | Prometheus metrics, alert rules, audit log | 0.3.0 | **Partly** | Alert rules are unit-tested with promtool. No Prometheus has scraped a deployment in any gate. Evidence: `deploy/prometheus/tests/hoike.rules.test.yml`; CI: deploy-assets. |  |
 | Delivery | Release archives (glibc x86_64/aarch64, musl, macOS) | 0.3.0 | **Yes** | glibc 2.38 floor. The musl archive cannot load a PKCS#11 module. Evidence: CI: build; `scripts/check-glibc-floor.sh`; docs/delivery-gap-analysis-2026-12-15.md (C14–C16: the published archives were run). |  |
 | Delivery | Container image | 0.3.0 | **Yes** | Started, queried and vulnerability-scanned on every push. Evidence: `scripts/container-smoke.sh`; CI: container. |  |
@@ -870,7 +870,7 @@ are in [`docs/delivery-plans/`](docs/delivery-plans/README.md).
 | Delivery | RPM spec | 0.3.0 | **No** | Never built or installed. | [#15](https://github.com/czinda/hoike/issues/15) |
 | Delivery | NIAP, FIPS 140-3, STIG | — | **No** | Engineering self-assessments. hoike holds no certification or validation. Evidence: docs/security-target/ (self-assessment); `docs/niap-ppca-gap-matrix.md`. | [#33](https://github.com/czinda/hoike/issues/33) |
 
-35 capabilities: 2 qualified, 17 partly, 16 not.
+35 capabilities: 2 qualified, 18 partly, 15 not.
 
 <!-- status:end -->
 

@@ -133,6 +133,17 @@ Open against 0.3.1 and not fixed in this release:
 - `ahu`'s `seal-verify` feature now pulls in the `rsa` crate (0.10, pure
   Rust). `--no-default-features` builds are unaffected.
 
+### Security
+
+- **The web UI and admin API now send security headers.** UI documents carry
+  a Content-Security-Policy (scripts, styles and API calls from the same
+  origin only; no framing), `X-Content-Type-Options: nosniff`,
+  `X-Frame-Options: DENY` and `Referrer-Policy: no-referrer`. Admin API
+  responses — which include session tokens — are `Cache-Control: no-store`.
+  Until now neither sent any of these. A `static_dir` UI gets the same
+  headers; a customised UI that loads scripts or fonts from another origin
+  will be blocked by the policy.
+
 ### Fixed
 
 - **ML-DSA signing keys written by OpenSSL load.** `openssl genpkey
@@ -148,6 +159,13 @@ Open against 0.3.1 and not fixed in this release:
   (`expandedKey`, OpenSSL's `priv-only`) is still refused, because no seed can
   be recovered from it, and the error now says so and names the forms that
   work.
+- **A CA appeared twice on the dashboard and Bundles page** under the default
+  `certid_compat = "dual"`: `GET /api/admin/bundles` returned one row per
+  CertID scope. It now returns one row per loaded bundle.
+- **The console header was unreadable** — white text on a light background.
+- A request for a UI asset that does not exist is answered 404, not with the
+  application shell. The shell is served `no-cache` and content-hashed assets
+  `immutable`, so an upgraded server is not masked by a cached old console.
 
 ### Qualification
 
@@ -160,6 +178,9 @@ Open against 0.3.1 and not fixed in this release:
   CertIDs; Go's and Python's OCSP libraries cannot verify `rsa-pss-*`
   responses; and Python `cryptography`'s single-response properties raise on
   the two-entry answers `certid_compat = "dual"` produces.
+- **Web UI tests.** The console had none, and its lint script had never run.
+  It now has 55 unit and component tests and a Chromium smoke test against a
+  real node (`scripts/webui-smoke.sh`), both in CI.
 - **Status table.** `docs/status.toml` records, per capability, what is
   implemented and what is qualified, with evidence; the README table is
   generated from it and CI fails when the two disagree.

@@ -16,7 +16,10 @@
   --pf-t--global--text--color--on-brand--clicked: #e6f7ef;
 }
 
-.pf-v6-c-masthead {
+/* `:root` raises this above PatternFly's own `.pf-v6-c-masthead` rule, which
+   is bundled after this file and otherwise wins at equal specificity, leaving
+   white text on the default light background. */
+:root .pf-v6-c-masthead {
   --pf-v6-c-masthead--BackgroundColor: var(--hoike-teal);
   --pf-v6-c-masthead--m-display-inline--FlexBasis: auto;
   color: #ffffff;
