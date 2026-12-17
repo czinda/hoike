@@ -127,11 +127,20 @@ try {
   const epochAfter = Number(await caRow.getByRole('gridcell').nth(1).innerText());
   check(epochAfter > epochBefore, `a signing pass advances the epoch (${epochBefore} → ${epochAfter})`);
 
+  // Logout clears the session (a client-side redirect) and then reloads the
+  // login page; wait for that reload before navigating again.
+  const oldToken = await admin.evaluate(() => JSON.parse(sessionStorage.getItem('hoike_auth')).token);
+  const reloaded = admin.waitForEvent('load');
   await admin.getByRole('button', { name: 'Logout' }).click();
+  await reloaded;
   await admin.waitForURL(/\/ui\/login$/);
   await admin.goto(`${base}/ui/config`);
   await admin.waitForURL(/\/ui\/login$/);
-  check(true, 'logout ends the session');
+  check(true, 'logout returns to the login page and protected routes stay closed');
+  const afterLogout = await fetch(`${base}/api/admin/status`, {
+    headers: { Authorization: `Bearer ${oldToken}` },
+  });
+  check(afterLogout.status === 401, `the server no longer accepts the old session token (${afterLogout.status})`);
   await admin.close();
 
   // ── Viewer ─────────────────────────────────────────────────────────────
