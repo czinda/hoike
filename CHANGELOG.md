@@ -13,11 +13,11 @@ for what is built versus what is qualified.
 
 ## [0.3.2] — 2026-12-17
 
-Bundle seals in ML-DSA and RSA, and ML-DSA signing keys in the encoding
-OpenSSL writes. The container layout and `format_minor` are unchanged; the
-set of seal signature algorithms grows, which older edges refuse rather than
-misread — **upgrade every edge before changing a seal key's algorithm**
-(`ahu-format-spec.md` §2.3.2).
+Bundle seals in ML-DSA and RSA, ML-DSA signing keys in the encoding OpenSSL
+writes, and a client interoperability matrix run in CI. The container layout
+and `format_minor` are unchanged; the set of seal signature algorithms grows,
+which older edges refuse rather than misread — **upgrade every edge before
+changing a seal key's algorithm** (`ahu-format-spec.md` §2.3.2).
 
 One change can stop a signer that ran on 0.3.1: `[crypto] policy` now applies
 to the seal key and refuses one outside the profile (see Changed). A
@@ -148,6 +148,21 @@ Open against 0.3.1 and not fixed in this release:
   (`expandedKey`, OpenSSL's `priv-only`) is still refused, because no seed can
   be recovered from it, and the error now says so and names the forms that
   work.
+
+### Qualification
+
+- **Client interoperability matrix.** `tests/interop/run.sh` starts hoike in
+  seven configurations and has OpenSSL, NSS, Go, Java and Python clients query
+  it and verify the answers; the `interop` CI job requires all five. Results
+  and findings are in `docs/interop-matrix.md`. Three things an operator
+  should know: `certid_compat = "sha256"` is answered `unauthorized` by
+  default-configured OpenSSL, NSS, Go and Java clients, which send SHA-1
+  CertIDs; Go's and Python's OCSP libraries cannot verify `rsa-pss-*`
+  responses; and Python `cryptography`'s single-response properties raise on
+  the two-entry answers `certid_compat = "dual"` produces.
+- **Status table.** `docs/status.toml` records, per capability, what is
+  implemented and what is qualified, with evidence; the README table is
+  generated from it and CI fails when the two disagree.
 
 ## [0.3.1] — 2026-12-17
 
