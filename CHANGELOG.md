@@ -9,19 +9,13 @@ qualification or any certification. See
 [`docs/delivery-gap-analysis-2026-12-15.md`](docs/delivery-gap-analysis-2026-12-15.md)
 for what is built versus what is qualified.
 
-## [Unreleased] — 0.3.1
+## [0.3.1] — 2026-12-17
 
-Version 0.3.0 was prepared but never tagged; everything below ships as 0.3.1.
-Crates, the web UI package, the RPM spec and the security targets declare
-0.3.1.
-
-Release-readiness and operability work (phases 1 and 2 of the delivery gap
-analysis). The OCSP data plane's decisions are unchanged: request parsing,
-routing, bundle admission and status selection answer exactly as before. Both
-test suites pass — 373 on default features and 427 with
-`tls,metrics,pkcs11,dogtag-sync`, up from 333 and 382 by the regression tests
-added below — alongside a clean `cargo clippy --all-features -D warnings`,
-`cargo audit` and `cargo deny`.
+Cryptographic agility: more signature algorithms, on file keys and on HSMs.
+The ahu bundle format is unchanged and existing configurations parse
+unchanged. Both test suites pass — 373 on default features and 427 with
+`tls,metrics,pkcs11,dogtag-sync` (the PKCS#11 test against SoftHSM2).
+Hardware ML-DSA and vendor HSMs are not exercised by these tests.
 
 ### Added
 
@@ -83,6 +77,16 @@ added below — alongside a clean `cargo clippy --all-features -D warnings`,
   verify.
 - OCSP response verification checks the responder certificate's key type and
   curve against the signature algorithm instead of assuming P-256.
+
+## [0.3.0] — 2026-12-16
+
+Release-readiness and operability work (phases 1 and 2 of the delivery gap
+analysis). The OCSP data plane's decisions are unchanged: request parsing,
+routing, bundle admission and status selection answer exactly as before. Both
+test suites pass — 342 on default features and 391 with
+`tls,metrics,pkcs11,dogtag-sync`, up from 333 and 382 by the regression tests
+added below — alongside a clean `cargo clippy --all-features -D warnings`,
+`cargo audit` and `cargo deny`.
 
 ### Security
 
