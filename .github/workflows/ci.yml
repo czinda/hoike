@@ -85,6 +85,11 @@ jobs:
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       - name: cargo fmt
         run: cargo fmt --all -- --check
+      # The README status table is generated from docs/status.toml. This fails
+      # when the two disagree, when a record is malformed, or when a record
+      # claims qualification without naming evidence that exists.
+      - name: Status table is current
+        run: python3 scripts/status-table.py --check
 
   # ──────────────────────────────────────────────
   # 1b. Platform evidence: state machine, anti-rollback, installation
@@ -478,6 +483,55 @@ jobs:
           done
 
   # ──────────────────────────────────────────────
+  # 3b-2. Third-party OCSP clients
+  # ──────────────────────────────────────────────
+  # OpenSSL, NSS, Go, Java and Python clients query a running hoike and verify
+  # the answers themselves (tests/interop/). Every client is required here; a
+  # result that differs from tests/interop/known-differences.tsv fails the job,
+  # as does a listed difference that stopped happening. The published matrix is
+  # docs/interop-matrix.md.
+  interop:
+    name: Client interop (OpenSSL, NSS, Go, Java, Python)
+    runs-on: ubuntu-24.04
+    needs: check
+    env:
+      RUSTUP_TOOLCHAIN: "1.97"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.97"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: interop
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: tests/interop/clients/go/go.mod
+          cache-dependency-path: tests/interop/clients/go/go.sum
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Install NSS tools and Python cryptography
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libnss3-tools python3-venv
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install cryptography==50.0.1
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+      - name: Build hoike
+        run: cargo build --release --locked --bin hoike
+      - name: Run the client matrix
+        env:
+          HOIKE_REQUIRE_INTEROP: "1"
+          HOIKE_INTEROP_REPORT: interop-matrix.md
+        run: tests/interop/run.sh "$RUNNER_TEMP/interop"
+      - name: Publish the matrix
+        if: always()
+        run: |
+          [ -f interop-matrix.md ] && cat interop-matrix.md >> "$GITHUB_STEP_SUMMARY" || true
+
+  # ──────────────────────────────────────────────
   # 3c. Deployment assets
   # ──────────────────────────────────────────────
   # The units and alert rules in deploy/ are shipped artifacts, so they are
@@ -654,7 +708,7 @@ jobs:
   publish-image:
     name: Publish tested image
     runs-on: ubuntu-latest
-    needs: [check, test, build, enclave, sql-mirrors, pqc, deploy-assets, platform, audit, container]
+    needs: [check, test, build, enclave, sql-mirrors, pqc, interop, deploy-assets, platform, audit, container]
     if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
     permissions:
       contents: read

@@ -1,0 +1,51 @@
+# Differences between what a client reported and what the scenario should
+# produce, that are understood and tolerated. Tab-separated:
+#   scenario  client  certificate  observed  reason
+# `observed` is the first word of the client's output (good, revoked, unknown,
+# unauthorized, error). tests/interop/run.sh fails on any difference not listed
+# here, and on any line here that no longer happens.
+#
+# Three causes account for every line:
+#   dual-certid  The default `certid_compat = "dual"` puts two SingleResponses
+#                (SHA-256 and SHA-1 CertIDs) in each answer. RFC 6960 allows it.
+#                Python `cryptography`'s single-response properties raise on it;
+#                code that walks `responses` is unaffected (client python-iterate).
+#   sha1-certid  A `certid_compat = "sha256"` bundle has no SHA-1 entries, and
+#                OpenSSL, NSS, Go and Java all build SHA-1 CertIDs by default, so
+#                they are answered `unauthorized`.
+#   rsa-pss      golang.org/x/crypto/ocsp and Python `cryptography` do not
+#                implement RSASSA-PSS for OCSP response signatures.
+
+ec-direct	python	good	error	dual-certid: the client's single-response API refuses an answer with two SingleResponses
+ec-direct	python	revoked	error	dual-certid: the client's single-response API refuses an answer with two SingleResponses
+ec-direct-sha256-certid	openssl-sha1	good	unauthorized	sha1-certid: the client sends a SHA-1 CertID and the bundle holds SHA-256 entries only
+ec-direct-sha256-certid	openssl-sha1	revoked	unauthorized	sha1-certid: the client sends a SHA-1 CertID and the bundle holds SHA-256 entries only
+ec-direct-sha256-certid	openssl-nonce	good	unauthorized	sha1-certid: the client sends a SHA-1 CertID and the bundle holds SHA-256 entries only
+ec-direct-sha256-certid	openssl-nonce	revoked	unauthorized	sha1-certid: the client sends a SHA-1 CertID and the bundle holds SHA-256 entries only
+ec-direct-sha256-certid	openssl-get	good	unauthorized	sha1-certid: the client sends a SHA-1 CertID and the bundle holds SHA-256 entries only
+ec-direct-sha256-certid	openssl-get	revoked	unauthorized	sha1-certid: the client sends a SHA-1 CertID and the bundle holds SHA-256 entries only
+ec-direct-sha256-certid	nss	good	unauthorized	sha1-certid: the client sends a SHA-1 CertID and the bundle holds SHA-256 entries only
+ec-direct-sha256-certid	nss	revoked	unauthorized	sha1-certid: the client sends a SHA-1 CertID and the bundle holds SHA-256 entries only
+ec-direct-sha256-certid	go-sha1	good	unauthorized	sha1-certid: the client sends a SHA-1 CertID and the bundle holds SHA-256 entries only
+ec-direct-sha256-certid	go-sha1	revoked	unauthorized	sha1-certid: the client sends a SHA-1 CertID and the bundle holds SHA-256 entries only
+ec-direct-sha256-certid	go-get	good	unauthorized	sha1-certid: the client sends a SHA-1 CertID and the bundle holds SHA-256 entries only
+ec-direct-sha256-certid	go-get	revoked	unauthorized	sha1-certid: the client sends a SHA-1 CertID and the bundle holds SHA-256 entries only
+ec-direct-sha256-certid	java	good	unauthorized	sha1-certid: the client sends a SHA-1 CertID and the bundle holds SHA-256 entries only
+ec-direct-sha256-certid	java	revoked	unauthorized	sha1-certid: the client sends a SHA-1 CertID and the bundle holds SHA-256 entries only
+ec-direct-sha256-certid	java-nonce	good	unauthorized	sha1-certid: the client sends a SHA-1 CertID and the bundle holds SHA-256 entries only
+ec-direct-sha256-certid	java-nonce	revoked	unauthorized	sha1-certid: the client sends a SHA-1 CertID and the bundle holds SHA-256 entries only
+rsa-direct	python	good	error	dual-certid: the client's single-response API refuses an answer with two SingleResponses
+rsa-direct	python	revoked	error	dual-certid: the client's single-response API refuses an answer with two SingleResponses
+rsa-pss-direct	go-sha1	good	error	rsa-pss: the client library does not implement RSASSA-PSS for OCSP signatures
+rsa-pss-direct	go-sha1	revoked	error	rsa-pss: the client library does not implement RSASSA-PSS for OCSP signatures
+rsa-pss-direct	go-sha256	good	error	rsa-pss: the client library does not implement RSASSA-PSS for OCSP signatures
+rsa-pss-direct	go-sha256	revoked	error	rsa-pss: the client library does not implement RSASSA-PSS for OCSP signatures
+rsa-pss-direct	go-get	good	error	rsa-pss: the client library does not implement RSASSA-PSS for OCSP signatures
+rsa-pss-direct	go-get	revoked	error	rsa-pss: the client library does not implement RSASSA-PSS for OCSP signatures
+rsa-pss-direct	python	good	error	rsa-pss: the client library does not implement RSASSA-PSS for OCSP signatures
+rsa-pss-direct	python	revoked	error	rsa-pss: the client library does not implement RSASSA-PSS for OCSP signatures
+rsa-pss-direct	python-iterate	good	error	rsa-pss: the client library does not implement RSASSA-PSS for OCSP signatures
+rsa-pss-direct	python-iterate	revoked	error	rsa-pss: the client library does not implement RSASSA-PSS for OCSP signatures
+ec-delegated	python	revoked	error	dual-certid: the client's single-response API refuses an answer with two SingleResponses
+rsa-delegated	python	revoked	error	dual-certid: the client's single-response API refuses an answer with two SingleResponses
+ec-delegated-live-nonce	python	revoked	error	dual-certid: the client's single-response API refuses an answer with two SingleResponses

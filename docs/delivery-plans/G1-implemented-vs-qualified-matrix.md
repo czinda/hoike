@@ -4,6 +4,9 @@
 - **Class:** documentation / qualification · **Phase:** 3.1 · **Size:** S (1–2 days), then maintained
 - **Decision needed:** none
 - **Verified at:** `d7dd932`
+- **Progress (2026-12-17):** tasks 1, 2, 4 and 5 are done — `docs/status.toml`,
+  `scripts/status-table.py`, the generated README table, the CI check and the
+  contributing rule. Task 3 (the site renders the same file) is open.
 
 ## What exists
 
