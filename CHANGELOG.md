@@ -11,15 +11,6 @@ for what is built versus what is qualified.
 
 ## [Unreleased]
 
-### Changed
-
-- **Red Hat Enterprise Linux is supported from RHEL 10.** RHEL 9 is not a
-  supported platform. This settles what the glibc 2.38 floor of the `-gnu`
-  archives left open: they start on RHEL 10 (glibc 2.39; measured on
-  AlmaLinux 10) and do not start on RHEL 9. PKCS#11 signing from that archive
-  is measured against SoftHSM2, not yet on a RHEL 10 host. The RPM spec
-  targets RHEL 10 and is still unbuilt there. No artifact changes.
-
 ## [0.3.2] — 2026-12-17
 
 Bundle seals in ML-DSA and RSA, ML-DSA signing keys in the encoding OpenSSL
@@ -33,7 +24,7 @@ to the seal key and refuses one outside the profile (see Changed). A
 deployment on the default `compatibility` policy, or on `enterprise`, with a
 P-256 seal is unaffected.
 
-Both test suites pass — 403 on default features and 458 with
+Both test suites pass — 407 on default features and 462 with
 `tls,metrics,pkcs11,dogtag-sync` (the PKCS#11 tests against SoftHSM2 and
 Kryoptic). ML-DSA on a token is exercised on Kryoptic, a software token;
 vendor HSMs are not exercised by these tests.
@@ -141,6 +132,13 @@ Open against 0.3.1 and not fixed in this release:
   exhaustively matching them need the new fields.
 - `ahu`'s `seal-verify` feature now pulls in the `rsa` crate (0.10, pure
   Rust). `--no-default-features` builds are unaffected.
+- **Red Hat Enterprise Linux is supported from RHEL 10.** RHEL 9 is not a
+  supported platform. This settles what the glibc 2.38 floor of the `-gnu`
+  archives left open: they start on RHEL 10 (glibc 2.39; measured on
+  AlmaLinux 10) and do not start on RHEL 9. PKCS#11 signing from that archive
+  is measured against SoftHSM2, not yet on a RHEL 10 host. The RPM spec
+  targets RHEL 10 and is still unbuilt there. The archives are built as
+  before; this is a statement of support.
 
 ### Security
 
