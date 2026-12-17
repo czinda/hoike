@@ -906,7 +906,10 @@ Collected from the sections above, for the person reading this at 3 a.m.:
 - `[crypto]` policy is signer-side. It does not filter what an edge admits or
   serves.
 - `certid_compat = "sha256"` answers `unauthorized` to SHA-1 CertID requests,
-  which is what `openssl ocsp` sends by default.
+  which is what OpenSSL, NSS, Go and Java send by default
+  (`docs/interop-matrix.md`).
+- `rsa-pss-*` responses are not verifiable by Go's `x/crypto/ocsp` or Python
+  `cryptography`. Use `rsa-pkcs1-sha256` or ECDSA where those clients exist.
 - `.writer.lock` must never be deleted, and bounds writers on one host only.
   Never share a state directory between hosts.
 - `state.json` and `generations/` are one backup unit, restored to the same

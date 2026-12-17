@@ -51,6 +51,8 @@ requiring HSM access on every serving node. hoike separates signing from serving
 | RFC 5652 | CMS SignedData (bundle seal) |
 
 Validated by a 20-check conformance test suite in `crates/hoike-server/tests/conformance.rs`.
+What OpenSSL, NSS, Go, Java and Python clients make of a running server is in
+[`docs/interop-matrix.md`](docs/interop-matrix.md).
 
 For the Common Criteria view — how hoike maps to the **NIAP Protection Profile
 for Certification Authorities v2.1 (PP 420)** and the TLS Functional Package
@@ -832,7 +834,7 @@ are in [`docs/delivery-plans/`](docs/delivery-plans/README.md).
 
 | Area | Capability | Implemented | Qualified | Evidence and limits | Tracking |
 |---|---|---|---|---|---|
-| Serving | Pre-signed OCSP over GET and POST with RFC 9919 caching headers | 0.2.0 | **Partly** | OpenSSL verifies response files offline. No external client has queried a running server in any gate. Evidence: `crates/hoike-server/tests/conformance.rs`; CI: test; CI: enclave. | [#28](https://github.com/czinda/hoike/issues/28) |
+| Serving | Pre-signed OCSP over GET and POST with RFC 9919 caching headers | 0.2.0 | **Partly** | OpenSSL, NSS, Go, Java and Python clients query a running server on Linux in CI. Windows, macOS, .NET, GnuTLS, browsers and stapling servers are untested. Evidence: `crates/hoike-server/tests/conformance.rs`; `docs/interop-matrix.md`; CI: test; CI: enclave; CI: interop. | [#28](https://github.com/czinda/hoike/issues/28) |
 | Serving | Multi-CA routing, dual CertID (SHA-256 and SHA-1) | 0.2.0 | **No** | In-process tests only. Evidence: `crates/hoike-server/tests/e2e.rs`. | [#28](https://github.com/czinda/hoike/issues/28) |
 | Serving | Live nonce signing (`nonce_policy = "live"`) | 0.2.0 | **Partly** | OpenSSL verifies live-signed responses. No client matrix. Evidence: `crates/hoike-sign/tests/crypto_agility.rs`; CI: test; CI: pqc. | [#28](https://github.com/czinda/hoike/issues/28) |
 | Serving | Forwarding to an upstream responder (`nonce_policy = "forward"`) | 0.2.0 | **No** | Tested against an in-process upstream only. Evidence: `crates/hoike-server/tests/forward_tls.rs`. |  |
@@ -846,7 +848,7 @@ are in [`docs/delivery-plans/`](docs/delivery-plans/README.md).
 | Signing | File keys: ML-DSA-44/65/87 | 0.2.0 | **Partly** | Verified by OpenSSL 3.5 only. Key files in OpenSSL's default encoding load on `main`, not in 0.3.1. Evidence: `crates/hoike-sign/tests/crypto_agility.rs`; CI: pqc. | [#29](https://github.com/czinda/hoike/issues/29) |
 | Signing | PKCS#11 keys: ECDSA and RSA | 0.3.1 | **Partly** | SoftHSM2 and Kryoptic — software tokens. No hardware HSM. Evidence: `crates/hoike-sign/tests/pkcs11_softhsm.rs`; `crates/hoike-sign/tests/pkcs11_kryoptic.rs`; CI: test; CI: pqc. | [#26](https://github.com/czinda/hoike/issues/26) |
 | Signing | PKCS#11 keys: ML-DSA | 0.3.1 | **Partly** | Kryoptic only (`main`). No vendor HSM with ML-DSA. Evidence: `crates/hoike-sign/tests/pkcs11_kryoptic.rs`; CI: pqc. | [#26](https://github.com/czinda/hoike/issues/26) |
-| Signing | Delegated responder certificate, key-rotation monitoring | 0.2.0 | **No** | No relying-party client has validated a delegated chain in any gate. Evidence: `crates/hoike-server/tests/e2e.rs`. | [#28](https://github.com/czinda/hoike/issues/28) |
+| Signing | Delegated responder certificate, key-rotation monitoring | 0.2.0 | **Partly** | Five Linux client families validate EC and RSA delegated chains in CI. Windows CryptoAPI, the client most sensitive to this, is untested. Rotation is not exercised against a real CA. Evidence: `crates/hoike-server/tests/e2e.rs`; `docs/interop-matrix.md`; CI: interop. | [#28](https://github.com/czinda/hoike/issues/28) |
 | Signing | `[crypto]` policy profiles | 0.3.1 | **No** | `hoike check` does not apply the policy to file signing keys. Evidence: `crates/hoike-sign/tests/crypto_agility.rs`. | [#14](https://github.com/czinda/hoike/issues/14) |
 | Signing | Response batching (`bucket_size`) | 0.2.0 | **No** | Library support only: no configuration key, and no published size curve. Evidence: `crates/hoike-sign/examples/bench_batching.rs`. | [#22](https://github.com/czinda/hoike/issues/22) |
 | Sources | CRL file source | 0.2.0 | **Partly** | Authenticates CRLs issued by OpenSSL. Reads a local file; does not fetch a URL. Evidence: `crates/hoike-sign/tests/crypto_agility.rs`; CI: test; CI: pqc. | [#19](https://github.com/czinda/hoike/issues/19) |
@@ -868,7 +870,7 @@ are in [`docs/delivery-plans/`](docs/delivery-plans/README.md).
 | Delivery | RPM spec | 0.3.0 | **No** | Never built or installed. | [#15](https://github.com/czinda/hoike/issues/15) |
 | Delivery | NIAP, FIPS 140-3, STIG | — | **No** | Engineering self-assessments. hoike holds no certification or validation. Evidence: docs/security-target/ (self-assessment); `docs/niap-ppca-gap-matrix.md`. | [#33](https://github.com/czinda/hoike/issues/33) |
 
-35 capabilities: 2 qualified, 16 partly, 17 not.
+35 capabilities: 2 qualified, 17 partly, 16 not.
 
 <!-- status:end -->
 

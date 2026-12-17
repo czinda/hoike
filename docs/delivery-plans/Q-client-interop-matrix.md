@@ -5,6 +5,22 @@
 - **Decision needed:** none
 - **Verified at:** `d7dd932`
 
+## Progress
+
+Landed (2026-12-17): the harness in `tests/interop/` (fresh PKI per scenario,
+launcher, tab-separated results, `known-differences.tsv` as the expectations
+file — tasks 1 and 4), five Linux client families (OpenSSL, NSS, Go, Java,
+Python — part of task 2), the `interop` CI job that requires all five and
+gates image publication, and the published
+[`docs/interop-matrix.md`](../interop-matrix.md) with its findings (task 5).
+
+Still open: GnuTLS, .NET, Firefox, stapling servers and curl (rest of task
+2); Windows and macOS jobs (task 3); P-384/P-521 and ML-DSA columns, clock
+skew, near-expiry, batched bundles and a caching proxy; a `good` answer under
+a delegated certificate (needs a source that reports issuance); RHCS and
+`certmonger` (task 7). The "What exists" section below describes the state
+before this work.
+
 ## What exists
 
 No test or script runs an external OCSP **client** against a running hoike.

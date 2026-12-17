@@ -24,9 +24,9 @@ area = "Serving"
 title = "Pre-signed OCSP over GET and POST with RFC 9919 caching headers"
 implemented = "0.2.0"
 qualified = "partial"
-evidence = ["crates/hoike-server/tests/conformance.rs", "CI: test", "CI: enclave"]
+evidence = ["crates/hoike-server/tests/conformance.rs", "docs/interop-matrix.md", "CI: test", "CI: enclave", "CI: interop"]
 tracking = 28
-notes = "OpenSSL verifies response files offline. No external client has queried a running server in any gate."
+notes = "OpenSSL, NSS, Go, Java and Python clients query a running server on Linux in CI. Windows, macOS, .NET, GnuTLS, browsers and stapling servers are untested."
 
 [[capability]]
 id = "serve.multi-ca"
@@ -163,10 +163,10 @@ id = "sign.delegated"
 area = "Signing"
 title = "Delegated responder certificate, key-rotation monitoring"
 implemented = "0.2.0"
-qualified = "no"
-evidence = ["crates/hoike-server/tests/e2e.rs"]
+qualified = "partial"
+evidence = ["crates/hoike-server/tests/e2e.rs", "docs/interop-matrix.md", "CI: interop"]
 tracking = 28
-notes = "No relying-party client has validated a delegated chain in any gate."
+notes = "Five Linux client families validate EC and RSA delegated chains in CI. Windows CryptoAPI, the client most sensitive to this, is untested. Rotation is not exercised against a real CA."
 
 [[capability]]
 id = "sign.crypto-policy"

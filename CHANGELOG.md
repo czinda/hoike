@@ -87,6 +87,21 @@ key's algorithm** (`ahu-format-spec.md` §2.3.2).
 - `ahu`'s `seal-verify` feature now pulls in the `rsa` crate (0.10, pure
   Rust). `--no-default-features` builds are unaffected.
 
+### Qualification
+
+- **Client interoperability matrix.** `tests/interop/run.sh` starts hoike in
+  seven configurations and has OpenSSL, NSS, Go, Java and Python clients query
+  it and verify the answers; the `interop` CI job requires all five. Results
+  and findings are in `docs/interop-matrix.md`. Three things an operator
+  should know: `certid_compat = "sha256"` is answered `unauthorized` by
+  default-configured OpenSSL, NSS, Go and Java clients, which send SHA-1
+  CertIDs; Go's and Python's OCSP libraries cannot verify `rsa-pss-*`
+  responses; and Python `cryptography`'s single-response properties raise on
+  the two-entry answers `certid_compat = "dual"` produces.
+- **Status table.** `docs/status.toml` records, per capability, what is
+  implemented and what is qualified, with evidence; the README table is
+  generated from it and CI fails when the two disagree.
+
 ## [0.3.1] — 2026-12-17
 
 Cryptographic agility: more signature algorithms, on file keys and on HSMs.
