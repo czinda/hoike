@@ -95,6 +95,19 @@ Hardware ML-DSA and vendor HSMs are not exercised by these tests.
 
 ### Fixed
 
+- **ML-DSA signing keys written by OpenSSL load.** `openssl genpkey
+  -algorithm ML-DSA-65` writes the private key in the `both` form of RFC 9881
+  §6 — the 32-byte seed and the expanded key together — and Hoike read only
+  the bare `seed` form, so the file an operator is most likely to have was
+  refused with `PKCS#8 key malformed: key invalid`. Both forms now load, for
+  ML-DSA-44, -65 and -87, in batch signing, live nonce signing and the
+  `hoike sign --pq-signing-key` path.
+  With the `both` form the seed must derive the expanded key stored beside
+  it, or the key is refused. A file holding only the expanded key
+  (`expandedKey`, OpenSSL's `priv-only`) is still refused, because no seed can
+  be recovered from it, and the error now says so and names the forms that
+  work.
+
 - **Release archives and the container image carry the licence texts.** The
   0.3.0 archives held `hoike` and `ahu` and nothing else, and the image held
   no licence text at all — though GPL-3.0 §4 and §6 convey the licence with

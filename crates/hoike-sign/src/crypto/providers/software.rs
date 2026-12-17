@@ -198,22 +198,22 @@ impl SoftwareProvider {
                 Self::handle(KeyAlgorithm::Ec(curve), public, SoftwareKey::AwsEcdsa(key))
             }
             other => {
-                use ml_dsa::pkcs8::DecodePrivateKey;
+                use crate::crypto::ml_dsa_key::signing_key;
                 let set = MlDsaParameterSet::from_oid(other).ok_or_else(|| {
                     CryptoError::UnknownAlgorithm(format!("private key type {other}"))
                 })?;
                 let bad = |e| invalid("ML-DSA private key", e);
                 let (public, key) = match set {
                     MlDsaParameterSet::MlDsa44 => {
-                        let key = ml_dsa::SigningKey::from_pkcs8_der(der_bytes).map_err(bad)?;
+                        let key = signing_key(der_bytes).map_err(bad)?;
                         (ml_dsa_public(&key), SoftwareKey::MlDsa44(key))
                     }
                     MlDsaParameterSet::MlDsa65 => {
-                        let key = ml_dsa::SigningKey::from_pkcs8_der(der_bytes).map_err(bad)?;
+                        let key = signing_key(der_bytes).map_err(bad)?;
                         (ml_dsa_public(&key), SoftwareKey::MlDsa65(key))
                     }
                     MlDsaParameterSet::MlDsa87 => {
-                        let key = ml_dsa::SigningKey::from_pkcs8_der(der_bytes).map_err(bad)?;
+                        let key = signing_key(der_bytes).map_err(bad)?;
                         (ml_dsa_public(&key), SoftwareKey::MlDsa87(key))
                     }
                 };

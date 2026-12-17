@@ -496,8 +496,10 @@ mode additionally requires a successful complete source refresh; see the migrati
 guide for source-bound snapshot/cookie checkpoints and full-refresh requirements.
 
 The live/seal backend matrix is deliberately narrow: configured bundle seals
-are P-256 software keys (`seal_key` PKCS#8 file; ML-DSA seals remain available
-through the library and `ahu apply --seal-key` path), batch OCSP signing
+are P-256 software keys (`seal_key` PKCS#8 file, and the same for
+`hoike sign --seal-key` and `ahu apply --seal-key`; an ML-DSA seal can be
+produced only through the library API, and the `ahu` verifier admits one),
+batch OCSP signing
 covers the algorithms in the table below, and live nonce signing
 (`nonce_policy = "live"`) uses the same key and `sig_alg` as batch signing for
 file and PKCS#11 keys — the demo key signs live responses with ECDSA P-256

@@ -408,7 +408,7 @@ jobs:
           test "${PIPESTATUS[0]}" -eq 0
           # Ten live tests, five per backend; fail if any was skipped or filtered.
           test "$(grep -cE '^test mirror::(postgres|mariadb)::tests::live_.* \.\.\. ok$' sql-mirrors.txt)" -eq 10
-          ! grep -q 'SKIPPED' sql-mirrors.txt
+          if grep -q 'SKIPPED' sql-mirrors.txt; then exit 1; fi
 
   # ──────────────────────────────────────────────
   # 3c. Deployment assets

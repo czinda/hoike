@@ -97,7 +97,11 @@ cargo run --bin hoike -- query --url http://localhost:2560 --serial 0A --issuer-
 - **ML-DSA post-quantum signing**: ML-DSA-44/65/87 via PKCS#8 key loading with
   auto-detection (`MlDsaSignerVariant`). Dual-algorithm bundles with RFC 6960
   §4.4.7.1 PreferredSignatureAlgorithms negotiation. PKCS#11 ML-DSA via
-  CKM_ML_DSA. ML-DSA CMS seals. Bridged via `hoike-sign/src/ml_dsa_bridge.rs`.
+  CKM_ML_DSA. ML-DSA CMS seals through the library API only (`SealKey::MlDsa*`;
+  every configured and CLI seal-key loader reads P-256). Private keys load in the
+  RFC 9881 `seed` and `both` encodings via `crypto/ml_dsa_key.rs` (OpenSSL writes
+  `both`); `expandedKey`-only files are refused. Bridged via
+  `hoike-sign/src/ml_dsa_bridge.rs`.
 - **Crypto provider layer**: `crates/hoike-sign/src/crypto/` — algorithm/OID
   registry (`registry.rs`, the only place `sig_alg` names resolve), strict
   `AlgorithmIdentifier` encode/parse incl. RSASSA-PSS params (`encoding.rs`),
