@@ -13,9 +13,10 @@ for what is built versus what is qualified.
 
 Cryptographic agility: more signature algorithms, on file keys and on HSMs.
 The ahu bundle format is unchanged and existing configurations parse
-unchanged. Both test suites pass — 373 on default features and 427 with
-`tls,metrics,pkcs11,dogtag-sync` (the PKCS#11 test against SoftHSM2).
-Hardware ML-DSA and vendor HSMs are not exercised by these tests.
+unchanged. Both test suites pass — 377 on default features and 432 with
+`tls,metrics,pkcs11,dogtag-sync` (the PKCS#11 tests against SoftHSM2 and
+Kryoptic). ML-DSA on a token is exercised on Kryoptic, a software token;
+vendor HSMs are not exercised by these tests.
 
 ### Added
 
@@ -77,6 +78,26 @@ Hardware ML-DSA and vendor HSMs are not exercised by these tests.
   it, and the Security Audit job fails a dependency change that does not.
 - README **Which release artifact**: which archive runs on which distribution,
   and that the musl build cannot sign through PKCS#11.
+- **ML-DSA is tested against independent implementations.** Until now ML-DSA
+  responses were checked only by Hoike's own verifier, and no test put an
+  ML-DSA key on a token. A new CI job (`pqc`, Debian 13) does both. Against
+  OpenSSL 3.5: OpenSSL generates ML-DSA-44/65/87 keys and certificates,
+  Hoike signs with them, and `openssl ocsp` verifies every response, batch
+  and live nonce; Hoike authenticates ML-DSA CRLs OpenSSL signed and rejects
+  an altered one. Against Kryoptic 1.5.5, a PKCS#11 token with `CKM_ML_DSA`:
+  keys are generated on the token and taken through mechanism discovery, the
+  startup probe, batch and live nonce signing and `[crypto] policy`, with
+  P-256, P-384 and RSA keys repeated there as a second PKCS#11
+  implementation beside SoftHSM2.
+- **The PostgreSQL and MariaDB mirror tests run.** The ten live-database
+  tests were `#[ignore]`d and no CI job enabled their features, so they had
+  never run in CI. A new job (`sql-mirrors`) runs the mirror suite against
+  PostgreSQL 14 and 17 and MariaDB 10.11 and 11.4 service containers and
+  fails if any of the ten is skipped. Locally they run whenever
+  `HOIKE_TEST_PG_DSN` / `HOIKE_TEST_MY_DSN` are set.
+- README **Running tests** lists the tests that need outside software, what
+  each needs, and the `HOIKE_REQUIRE_*` variable that makes a skip a failure.
+  Both new jobs gate image publication.
 
 ### Changed
 

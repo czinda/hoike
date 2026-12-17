@@ -539,10 +539,32 @@ interoperability matrix — NSS, Go, Java `PKIXRevocationChecker`, Windows
 CryptoAPI, `certmonger`, .NET. Only OpenSSL was exercised here, and only at the
 parse layer.
 
+*Update 2026-12-17.* Two of these are now exercised on every pull request. The
+PostgreSQL and MariaDB mirror tests were `#[ignore]`d and no job enabled their
+features; they now run against live servers (PostgreSQL 14 and 17, MariaDB
+10.11 and 11.4) in the `sql-mirrors` job, which fails if any of the ten is
+skipped. PKCS#11 signing has a second token implementation: the `pqc` job
+runs the provider against Kryoptic as well as SoftHSM2. Still unqualified: a
+live 389 DS, a vendor HSM (Luna, nShield), power-loss durability, the SQL
+backends over TLS (no connector exists), and every client in the §11 matrix
+other than OpenSSL.
+
 **G3 — PQC interop is unattempted.** Design §4.5 closes with "a PQC
 interoperability demonstration between [RHCS 11.0] and hoike is within reach and
 would be the most compelling thing you could show." ML-DSA signing works
 locally; nothing has been tested against another implementation.
+
+*Update 2026-12-17.* Tested against OpenSSL 3.5 and Kryoptic, in the `pqc` CI
+job. OpenSSL generates ML-DSA-44/65/87 keys and certificates and verifies
+every response Hoike signs with them, batch and live nonce; Hoike
+authenticates ML-DSA CRLs OpenSSL signed and rejects an altered one. Kryoptic
+holds ML-DSA keys on a PKCS#11 token and Hoike signs through `CKM_ML_DSA` on
+the same provider path an HSM uses. The first run found a defect: Hoike could
+not load the ML-DSA key file OpenSSL writes by default (RFC 9881 `both`
+form), fixed in 0.3.1. It also showed that no command or configuration can
+produce an ML-DSA CMS seal — seal-key loading is P-256 only — so a `pqc-only`
+deployment still seals with ECDSA. The RHCS 11.0 demonstration itself remains
+unattempted: it needs an RHCS instance.
 
 ---
 

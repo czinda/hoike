@@ -128,8 +128,19 @@ cargo test --workspace
 cargo test --workspace --features tls,metrics,pkcs11,dogtag-sync
 ```
 
-These are overlapping configurations, not two independent suites. Supply-chain
-checks run the same way CI runs them:
+These are overlapping configurations, not two independent suites. Some tests
+need software that is not always present, and skip with a note when it is
+missing. Each has a variable that turns the skip into a failure, which CI
+sets:
+
+| Tests | Need | Must-run variable |
+|---|---|---|
+| PKCS#11 against SoftHSM2 (`pkcs11_softhsm`) | `softhsm2`, `opensc`, `openssl` | `HOIKE_REQUIRE_SOFTHSM` |
+| PKCS#11 with ML-DSA against Kryoptic (`pkcs11_kryoptic`) | the Kryoptic module (`HOIKE_KRYOPTIC_MODULE` or a standard path) | `HOIKE_REQUIRE_KRYOPTIC` |
+| ML-DSA against OpenSSL (`crypto_agility`) | `openssl` 3.5 or later | `HOIKE_REQUIRE_OPENSSL_MLDSA` |
+| PostgreSQL and MariaDB mirrors (`mirror::`, features `mirror-postgres,mirror-mariadb`) | servers reachable at `HOIKE_TEST_PG_DSN` and `HOIKE_TEST_MY_DSN` | `HOIKE_REQUIRE_SQL_MIRRORS` |
+
+Supply-chain checks run the same way CI runs them:
 
 ```bash
 cargo audit --deny unsound --deny yanked

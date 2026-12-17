@@ -118,7 +118,10 @@ cargo run --bin hoike -- query --url http://localhost:2560 --serial 0A --issuer-
   for `hoike check` and `hoike serve` startup. Live nonce signing (`live.rs::load_live_material_with_policy`)
   uses `LiveSignerKey::Provider` for every PKCS#11 key and every non-P-256 file
   key, with the same algorithm and policy as batch signing; `tests/pkcs11_softhsm.rs` runs it against SoftHSM2 and
-  skips when SoftHSM2 is absent unless `HOIKE_REQUIRE_SOFTHSM` is set (CI). New signature algorithms get a
+  skips when SoftHSM2 is absent unless `HOIKE_REQUIRE_SOFTHSM` is set (CI). `tests/pkcs11_kryoptic.rs`
+  does the same against Kryoptic, with ML-DSA keys on the token (`HOIKE_REQUIRE_KRYOPTIC`); the two
+  share `tests/pkcs11_support/`. Tests that need outside software follow this pattern — skip with a
+  note, fail when the matching `HOIKE_REQUIRE_*` variable is set — never `#[ignore]`. New signature algorithms get a
   registry row and provider support — do not add per-algorithm wrapper types or
   OID string matches elsewhere.
 - **MmapBundle**: Zero-copy `MAP_PRIVATE` bundle reader in `ahu/src/mmap_bundle.rs`
@@ -227,9 +230,10 @@ cargo run --bin hoike -- query --url http://localhost:2560 --serial 0A --issuer-
   still P-256/ML-DSA only via the original bridges (`ecdsa_bridge.rs`,
   `ml_dsa_bridge.rs`); the demo live key is P-256 only; config validation
   refuses other algorithms there. The legacy `Pkcs11Signer` bridges in
-  `pkcs11.rs` are no longer used by the signer or live paths. Hardware ML-DSA and vendor HSMs are
-  not exercised by tests (SoftHSM2 has no ML-DSA). CMS seals are P-256 or ML-DSA (the `ahu` verifier knows
-  only those). No OpenSSL provider, no FIPS mode (`FipsStatus` is always
+  `pkcs11.rs` are no longer used by the signer or live paths. Vendor HSMs are not
+  exercised by tests; token ML-DSA is exercised on Kryoptic only
+  (`tests/pkcs11_kryoptic.rs`, CI job `pqc`). CMS seals are P-256 or ML-DSA (the `ahu` verifier knows
+  only those), and only P-256 seal keys can be configured. No OpenSSL provider, no FIPS mode (`FipsStatus` is always
   `NotValidated`), no Ed25519/Ed448/SLH-DSA. See `docs/crypto-inventory-2026-12-16.md`.
 - **General PKIX path building**: Seal admission supports exact certificate pins or
   a bounded direct-issued CA profile, not arbitrary intermediate chains/policies.
