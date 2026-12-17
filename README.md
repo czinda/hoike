@@ -231,11 +231,15 @@ so:
 | `aarch64-apple-darwin` | macOS on Apple silicon. | Built and feature-checked in CI; not exercised against an HSM. |
 | Container image | Any `linux/amd64` container host (glibc 2.41 inside the image). | The vendor module must be present inside the container; not exercised in CI. |
 
-The 2.38 floor is deliberate: the `-gnu` archives target current
-distributions. For an HSM-backed signer on RHEL 9, Debian 12 or Ubuntu 22.04,
-use the container image with the vendor module mounted in, or build from source
-on that host — [`deploy/rpm/hoike.spec`](deploy/rpm/hoike.spec) does this, but
-has not yet been built on RHEL 9 (see [`deploy/README.md`](deploy/README.md)).
+The 2.38 floor is deliberate, and it is the platform floor: **Red Hat
+Enterprise Linux is supported from RHEL 10** (glibc 2.39). RHEL 9 is not a
+supported platform — the `-gnu` archives do not start there, and nothing in
+this project is built, packaged or tested for it.
+[`deploy/rpm/hoike.spec`](deploy/rpm/hoike.spec) targets RHEL 10 and has not
+yet been built there (see [`deploy/README.md`](deploy/README.md)). On Debian 12
+or Ubuntu 22.04, an HSM-backed signer needs the container image with the
+vendor module mounted in, or a build from source on that host; neither is
+tested.
 The floor is set by the build host's headers, not the code: AWS-LC's C sources
 bind `sscanf`/`strtol` to glibc 2.38's C23 variants. CI holds it at 2.38 with
 `scripts/check-glibc-floor.sh`, so it cannot move without someone choosing to.
@@ -867,7 +871,7 @@ are in [`docs/delivery-plans/`](docs/delivery-plans/README.md).
 | Delivery | Release archives (glibc x86_64/aarch64, musl, macOS) | 0.3.0 | **Yes** | glibc 2.38 floor. The musl archive cannot load a PKCS#11 module. Evidence: CI: build; `scripts/check-glibc-floor.sh`; docs/delivery-gap-analysis-2026-12-15.md (C14–C16: the published archives were run). |  |
 | Delivery | Container image | 0.3.0 | **Yes** | Started, queried and vulnerability-scanned on every push. Evidence: `scripts/container-smoke.sh`; CI: container. |  |
 | Delivery | systemd units | 0.3.0 | **Partly** | Verified statically. Not started from an installed package. Evidence: CI: deploy-assets (systemd-analyze verify and security). | [#15](https://github.com/czinda/hoike/issues/15) |
-| Delivery | RPM spec | 0.3.0 | **No** | Never built or installed. | [#15](https://github.com/czinda/hoike/issues/15) |
+| Delivery | RPM spec | 0.3.0 | **No** | Targets RHEL 10 and later; RHEL 9 is not supported. Never built or installed. | [#15](https://github.com/czinda/hoike/issues/15) |
 | Delivery | NIAP, FIPS 140-3, STIG | — | **No** | Engineering self-assessments. hoike holds no certification or validation. Evidence: docs/security-target/ (self-assessment); `docs/niap-ppca-gap-matrix.md`. | [#33](https://github.com/czinda/hoike/issues/33) |
 
 35 capabilities: 2 qualified, 17 partly, 16 not.

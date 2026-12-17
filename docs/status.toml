@@ -360,7 +360,7 @@ implemented = "0.3.0"
 qualified = "no"
 evidence = []
 tracking = 15
-notes = "Never built or installed."
+notes = "Targets RHEL 10 and later; RHEL 9 is not supported. Never built or installed."
 
 [[capability]]
 id = "compliance"

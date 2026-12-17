@@ -11,7 +11,8 @@
 # runner's glibc 2.39 headers, bind sscanf/strtol to the C23 __isoc23_*
 # variants — so those archives do not start on RHEL 9 (2.34), Debian 12 (2.36)
 # or Ubuntu 22.04 (2.35). This check makes that number a decision, not a
-# side effect of a runner image update.
+# side effect of a runner image update. The decision: Red Hat Enterprise Linux
+# is supported from RHEL 10 (glibc 2.39), so 2.38 leaves RHEL 9 out on purpose.
 #
 # Only strong (GLOBAL) undefined references count. Weak references, such as
 # std's pidfd_spawnp@GLIBC_2.39, resolve to null on an older glibc and are
