@@ -676,4 +676,4 @@ classical one to demonstrate both.
    creep now, but designing the source adapters so it stays possible costs
    nothing today.
 5. **Seal encoding** — CMS as specified, or COSE. Carried over from the format
-   spec. **Resolved:** CMS `SignedData` is the implemented seal format, supporting both ECDSA P-256 and ML-DSA.
+   spec. **Resolved:** CMS `SignedData` is the implemented seal format, with ECDSA P-256, RSA (PSS and PKCS#1 v1.5) and ML-DSA seal keys.

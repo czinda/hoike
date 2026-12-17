@@ -52,6 +52,9 @@ cargo run --bin hoike -- query --url http://localhost:2560 --serial 0A --issuer-
   PKCS#11 bridge encoding).
 - `cms` 0.3.0-pre.2 uses `der` 0.8. CMS seal creation in `hoike-sign/src/seal.rs`
   bridges: signs with the `der` 0.7 key, embeds raw bytes into `der` 0.8 CMS structures.
+- `ahu`'s `seal-verify` feature verifies RSA seals with the pure-Rust `rsa` 0.10
+  crate (public-key operations only, `default-features = false`). `ahu` must stay
+  free of C dependencies — RSA *signing* lives in `hoike-sign` (AWS-LC), never in `ahu`.
 - `cryptoki` 0.12 is behind the `pkcs11` feature flag (links against C library).
 - The issuance mirror's SQLite backend (`rusqlite` 0.32, bundled SQLite) is an
   unconditional `hoike-sign` dependency — it builds in every feature combination,
@@ -75,7 +78,18 @@ cargo run --bin hoike -- query --url http://localhost:2560 --serial 0A --issuer-
 ## What is implemented
 
 - **CMS seal**: Real CMS `SignedData` seal. Produced by `hoike-sign/src/seal.rs`,
-  verified by `ahu/src/seal.rs` (behind `seal-verify` default feature). Verified
+  verified by `ahu/src/seal.rs` (behind `seal-verify` default feature). Seal keys are
+  PKCS#8 files — ECDSA P-256, ML-DSA-44/65/87 or RSA 2048–8192 — detected from the
+  file by `seal::load_seal_key`, the one loader behind `seal_key`, `hoike sign
+  --seal-key` and `ahu apply --seal-key`. `seal_alg` / `--seal-alg` picks the RSA
+  form (`rsa-pss-sha256` default; `rsa-pss-*`, `rsa-pkcs1-*` with SHA-256/384/512);
+  the list is `seal::seal_algorithm_names()` = `hoike_core::config::SEAL_ALGORITHMS`.
+  File keys seal through the provider layer (`SealKey::Provider`), and `[crypto]
+  policy` applies to the seal key (refuses, does not warn). The manifest digest is
+  bound to the algorithm: SHA-256 for P-256, the named digest for RSA, SHA-512 for
+  ML-DSA (the reader also accepts ML-DSA with SHA-256, the pre-0.3.2 form). Readers
+  from 0.3.1 and earlier verify P-256 seals only — edges upgrade before a seal
+  changes algorithm (`ahu-format-spec.md` §2.3, runbook §11). Verified
   on bundle load with `seal_signer_pins` (exact signer certificate matches) or
   `seal_trust_anchors` (bounded direct-issued CA profile). Use `seal_authorizations`
   for producer/CA scope restrictions. No configured trust means no authenticated
@@ -97,8 +111,7 @@ cargo run --bin hoike -- query --url http://localhost:2560 --serial 0A --issuer-
 - **ML-DSA post-quantum signing**: ML-DSA-44/65/87 via PKCS#8 key loading with
   auto-detection (`MlDsaSignerVariant`). Dual-algorithm bundles with RFC 6960
   §4.4.7.1 PreferredSignatureAlgorithms negotiation. PKCS#11 ML-DSA via
-  CKM_ML_DSA. ML-DSA CMS seals through the library API only (`SealKey::MlDsa*`;
-  every configured and CLI seal-key loader reads P-256). Private keys load in the
+  CKM_ML_DSA. ML-DSA CMS seals from a configured `seal_key` file. Private keys load in the
   RFC 9881 `seed` and `both` encodings via `crypto/ml_dsa_key.rs` (OpenSSL writes
   `both`); `expandedKey`-only files are refused. Bridged via
   `hoike-sign/src/ml_dsa_bridge.rs`.
@@ -232,8 +245,8 @@ cargo run --bin hoike -- query --url http://localhost:2560 --serial 0A --issuer-
   refuses other algorithms there. The legacy `Pkcs11Signer` bridges in
   `pkcs11.rs` are no longer used by the signer or live paths. Vendor HSMs are not
   exercised by tests; token ML-DSA is exercised on Kryoptic only
-  (`tests/pkcs11_kryoptic.rs`, CI job `pqc`). CMS seals are P-256 or ML-DSA (the `ahu` verifier knows
-  only those), and only P-256 seal keys can be configured. No OpenSSL provider, no FIPS mode (`FipsStatus` is always
+  (`tests/pkcs11_kryoptic.rs`, CI job `pqc`). Seal keys are files: no PKCS#11 seal keys, and no
+  P-384/P-521/EdDSA seals (the `ahu` verifier knows P-256, RSA and ML-DSA). No OpenSSL provider, no FIPS mode (`FipsStatus` is always
   `NotValidated`), no Ed25519/Ed448/SLH-DSA. See `docs/crypto-inventory-2026-12-16.md`.
 - **General PKIX path building**: Seal admission supports exact certificate pins or
   a bounded direct-issued CA profile, not arbitrary intermediate chains/policies.

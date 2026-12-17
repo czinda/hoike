@@ -137,7 +137,7 @@ sets:
 |---|---|---|
 | PKCS#11 against SoftHSM2 (`pkcs11_softhsm`) | `softhsm2`, `opensc`, `openssl` | `HOIKE_REQUIRE_SOFTHSM` |
 | PKCS#11 with ML-DSA against Kryoptic (`pkcs11_kryoptic`) | the Kryoptic module (`HOIKE_KRYOPTIC_MODULE` or a standard path) | `HOIKE_REQUIRE_KRYOPTIC` |
-| ML-DSA against OpenSSL (`crypto_agility`) | `openssl` 3.5 or later | `HOIKE_REQUIRE_OPENSSL_MLDSA` |
+| ML-DSA against OpenSSL — responses, CRLs and bundle seals (`crypto_agility`) | `openssl` 3.5 or later | `HOIKE_REQUIRE_OPENSSL_MLDSA` |
 | PostgreSQL and MariaDB mirrors (`mirror::`, features `mirror-postgres,mirror-mariadb`) | servers reachable at `HOIKE_TEST_PG_DSN` and `HOIKE_TEST_MY_DSN` | `HOIKE_REQUIRE_SQL_MIRRORS` |
 
 Supply-chain checks run the same way CI runs them:
@@ -265,8 +265,9 @@ backup and restore, and what to do when an alert fires — is
 - `--issuer-name-b64`: base64-encoded DER issuer name (for correct CertID hashes)
 - `--issuer-key-b64`: base64-encoded issuer public key bytes
 - `--issuer PATH`: issuer certificate (DER) for CertID computation
-- `--seal-key PATH`: PKCS#8 PEM or DER P-256 seal key file — required together with `--seal-cert` for file-key signing (any algorithm); must hold a key distinct from the OCSP signing key
+- `--seal-key PATH`: PKCS#8 PEM or DER seal key file — ECDSA P-256, ML-DSA-44/65/87 or RSA, detected from the file. Required together with `--seal-cert` for file-key signing (any algorithm); must hold a key distinct from the OCSP signing key
 - `--seal-cert PATH`: PEM or DER seal certificate matching the seal key
+- `--seal-alg ALG`: seal algorithm for an RSA `--seal-key` — `rsa-pss-sha256` (default), `rsa-pss-sha384`, `rsa-pss-sha512`, `rsa-pkcs1-sha256`, `rsa-pkcs1-sha384`, `rsa-pkcs1-sha512`. P-256 and ML-DSA keys have one seal algorithm each and need no setting; a value that does not fit the key is an error
 - `--dual-alg ALG`: produce a dual-algorithm bundle (e.g. `ml-dsa-87`) alongside the classical `--sig-alg`
 - `--pq-signing-key PATH`: PKCS#8 PEM or DER PQ signing key file (for `--dual-alg`)
 
@@ -291,18 +292,19 @@ File-key signing requires a complete persistent seal pair: provide both
 error, the signing key is never implicitly reused for sealing, and a seal key
 whose public key equals the OCSP signing key is rejected even when configured
 under a different file name. `--demo-key` (with no seal inputs) generates a
-distinct ephemeral seal pair for testing only.
+distinct ephemeral seal pair for testing only. See
+[Seal keys and algorithms](#seal-keys-and-algorithms) for the key types.
 
 ### ahu
 
 | Command | Description |
 |---------|-------------|
-| `ahu inspect FILE` | Display manifest, scopes, epochs, counts |
+| `ahu inspect FILE` | Display manifest, scopes, epochs, counts, and the seal's algorithm and signer (described, not trusted) |
 | `ahu verify FILE --config PATH [--entries]` | Authenticate the CMS seal and scope authorization; check structure and optionally OCSP signatures |
 | `ahu verify FILE --structure-only` | Check structure and digests without authenticating the bundle |
 | `ahu extract FILE --certid HEX` | Extract a single response by entry key |
 | `ahu diff A B` | Show differences between two generations |
-| `ahu apply BASE DELTAS... -o OUT` | Apply delta bundles to a base, producing a materialized full bundle |
+| `ahu apply BASE DELTAS... -o OUT` | Apply delta bundles to a base, producing a materialized full bundle (`--seal-key`/`--seal-cert`/`--seal-alg` with `--input-signer-pin` to seal it) |
 
 Verification requires an explicit mode. Bare `ahu verify FILE` fails; it does not
 discover configuration. `--structure-only` conflicts with `--config` and
@@ -314,6 +316,8 @@ and supported profile, plus any configured `seal_authorizations`. The demo
 admission flag never bypasses these checks for `ahu verify --config`.
 Successful output states `Installation eligibility not checked.`: verification
 does not establish freshness or rollback eligibility and does not install a bundle.
+It also prints the seal algorithm, signer key type and manifest digest of the
+authenticated seal.
 
 `--entries` checks signatures using embedded responder keys, not general
 responder-chain PKIX validation. Successful OCSP responses without embedded
@@ -329,9 +333,11 @@ The admin `POST /api/admin/bundles/verify` route uses the running server's trust
 policy. A structurally valid but untrusted upload returns HTTP 200 with
 `overall_ok: false`, `trust_status: "failed"`, a `trust_error`, and a null
 `signer_sha256`. Authenticated results report `trust_status: "authenticated"`,
-a null `trust_error`, and the signer's DER certificate SHA-256 fingerprint.
+a null `trust_error`, the signer's DER certificate SHA-256 fingerprint, and
+the `seal_algorithm` (for example `ml-dsa-87`).
 `overall_ok` also requires all structural checks to pass. Malformed input returns
-HTTP 400. Inspection only reports seal presence; it does not authenticate a seal.
+HTTP 400. The admin inspection route only reports seal presence; like
+`ahu inspect`, it does not authenticate a seal.
 
 ## Configuration
 
@@ -468,8 +474,8 @@ replacement certificate fails closed and leaves the previous generation in
 place. The OCSP signing key and the seal key must be distinct: an ECDSA
 signer whose signature over the domain-separated separation message verifies
 under the seal public key is rejected before production, even when the same
-key material is configured under different file names. (An ML-DSA OCSP signer
-is algorithm-distinct from the configured P-256 seal key.) CRL sources
+key material is configured under different file names; for every key type
+the two public keys are also compared directly. CRL sources
 require an independently authorized issuer certificate;
 its identity is used when explicit issuer-name/key bytes are not configured:
 
@@ -478,6 +484,7 @@ its identity is used when explicit issuer-name/key bytes are not configured:
 responder_cert = "/etc/hoike/responder-01.pem"
 seal_key = "/etc/hoike/seal-key.p8"
 seal_cert = "/etc/hoike/seal-signer.pem"
+# seal_alg = "rsa-pss-sha384"   # RSA seal keys only; see "Seal keys and algorithms"
 
 [ca.source]
 type = "crl"
@@ -506,19 +513,76 @@ cannot establish authoritative completeness. Dogtag's `authoritative-complete`
 mode additionally requires a successful complete source refresh; see the migration
 guide for source-bound snapshot/cookie checkpoints and full-refresh requirements.
 
-The live/seal backend matrix is deliberately narrow: configured bundle seals
-are P-256 software keys (`seal_key` PKCS#8 file, and the same for
-`hoike sign --seal-key` and `ahu apply --seal-key`; an ML-DSA seal can be
-produced only through the library API, and the `ahu` verifier admits one),
-batch OCSP signing
+Bundle seals are software keys in a PKCS#8 file — ECDSA P-256, ML-DSA or RSA,
+see [Seal keys and algorithms](#seal-keys-and-algorithms). Batch OCSP signing
 covers the algorithms in the table below, and live nonce signing
 (`nonce_policy = "live"`) uses the same key and `sig_alg` as batch signing for
 file and PKCS#11 keys — the demo key signs live responses with ECDSA P-256
 only. The live key must be the one `responder_cert` (or, for CA-direct
 signing, the configured issuer key) certifies, and `[crypto] policy` applies
 to it. Live requests for one CA are signed one at a time, so an HSM's signing
-latency bounds that CA's nonce throughput. HSM-backed seal keys are a separate
-extension, not implied by the signing key's backend.
+latency bounds that CA's nonce throughput.
+
+### Seal keys and algorithms
+
+The seal is what an edge authenticates a bundle by, so its key is a
+deployment decision of its own, separate from the OCSP signing key. `seal_key`
+(and `hoike sign --seal-key`, `ahu apply --seal-key`) takes a PKCS#8 PEM or
+DER file of any of these types; the type is read from the file:
+
+| Seal key | `seal_alg` | Manifest digest | Notes |
+|---|---|---|---|
+| ECDSA P-256 | `ecdsa-p256` | SHA-256 | The only seal 0.3.1 and earlier edges verify besides the original ML-DSA form |
+| ML-DSA-44 / 65 / 87 | `ml-dsa-44` / `ml-dsa-65` / `ml-dsa-87` | SHA-512 | RFC 9881 `seed` or `both` key encodings (OpenSSL 3.5 writes `both`); `expandedKey`-only files are refused |
+| RSA, 2048–8192 bits | `rsa-pss-sha256` (default), `rsa-pss-sha384`, `rsa-pss-sha512`, `rsa-pkcs1-sha256`, `rsa-pkcs1-sha384`, `rsa-pkcs1-sha512` | the digest named | Public exponent at least 65537; `rsaEncryption` keys (an `id-RSASSA-PSS` key file is not accepted) |
+
+`seal_alg` is optional. A P-256 or ML-DSA key has exactly one seal algorithm;
+an RSA key seals with RSASSA-PSS and SHA-256 unless `seal_alg` names another
+padding or digest. A value that does not fit the key, or that is not a seal
+algorithm (P-384, P-521 and Ed25519 keys cannot seal — no reader verifies
+such a seal), fails configuration validation or the first key load.
+
+```toml
+[[ca]]
+label = "enterprise"
+sig_alg = "ml-dsa-87"
+seal_key = "/etc/hoike/seal-ml-dsa-87.p8"      # openssl genpkey -algorithm ML-DSA-87
+seal_cert = "/etc/hoike/seal-ml-dsa-87.pem"
+```
+
+```toml
+seal_key = "/etc/hoike/seal-rsa-3072.p8"       # openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072
+seal_cert = "/etc/hoike/seal-rsa-3072.pem"
+seal_alg = "rsa-pss-sha384"
+```
+
+`[crypto] policy` applies to the seal key exactly as it does to the signing
+key, and refuses rather than warns: `cnsa-2.0` needs an ML-DSA-87 seal,
+`pqc-only` any ML-DSA seal, `cnsa-1.0` an RSA seal of at least 3072 bits with
+SHA-384 (`seal_alg = "rsa-pss-sha384"`), and `high-assurance` an RSA-4096
+seal with SHA-384 or SHA-512, or an ML-DSA seal. Demo signing without a seal pair generates an ephemeral seal
+inside the policy (P-256 where allowed, otherwise ML-DSA-87). One-shot
+`hoike sign` and `ahu apply` read no `[crypto]` section and hold the seal key
+to the `compatibility` profile.
+
+`hoike check` loads each configured seal key the way a signing pass will,
+makes a real seal, verifies it against `seal_cert`, and reports the
+algorithm, key size, signer fingerprint and policy verdict; a failure exits
+non-zero. It warns when `sig_alg` is ML-DSA but the seal is classical — the
+responses would be post-quantum while the bundle that carries them is
+authenticated classically. `ahu inspect` and `hoike check` show the seal
+algorithm of an existing bundle.
+
+Edges verify every algorithm above with no configuration: trust is still
+`seal_signer_pins` or `seal_trust_anchors`, and a seal CA of one algorithm may
+certify a signer of another (a classical CA can issue an ML-DSA seal
+certificate). **Edges from 0.3.1 and earlier verify only P-256 seals** (and
+the ML-DSA form the library API produced then), so upgrade every edge before
+changing the seal algorithm, then follow the pin-both, switch, drop-old
+sequence in [`docs/operations.md`](docs/operations.md#changing-the-seal-key-or-algorithm).
+
+HSM-backed (PKCS#11) seal keys are not implemented; the seal key is a file
+whatever the signing key's backend.
 
 ### Signature algorithms and cryptographic policy
 
@@ -589,7 +653,8 @@ key is used. SHA-1 signatures are never generated under any profile; SHA-1
 CertIDs are a separate switch (`cnsa-1.0` and `cnsa-2.0` turn them off). A
 profile restricts algorithms — it does not make a deployment CNSA or FIPS 140-3
 compliant, and no provider in this build is a validated module. The policy
-does not yet govern CMS seals (P-256 or ML-DSA) or CRL verification.
+governs the seal key as well (see above); it does not yet govern CRL
+verification.
 See [`docs/crypto-inventory-2026-12-16.md`](docs/crypto-inventory-2026-12-16.md)
 for the full inventory and what is not yet built.
 
@@ -798,6 +863,8 @@ changes, regression evidence, migration requirements, and remaining release gate
 - **Bounded CMS trust profile** — explicit certificate pins or direct-issued
   seal certificates under configured CA anchors. General intermediate-chain PKIX
   validation is unsupported. Configure producer/CA authorizations where needed.
+- **Seal keys are files** — ECDSA P-256, ML-DSA or RSA in PKCS#8. PKCS#11 seal
+  keys, and P-384/P-521/EdDSA seals, are not implemented.
 - **CRL profile** — authenticated direct complete CRLs only; unsupported algorithms,
   delta/indirect CRLs and unsupported critical extensions reject explicitly.
 - **SQL mirror TLS connectors** — the PostgreSQL and MariaDB mirror backends connect

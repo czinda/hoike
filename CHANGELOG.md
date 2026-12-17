@@ -9,6 +9,84 @@ qualification or any certification. See
 [`docs/delivery-gap-analysis-2026-12-15.md`](docs/delivery-gap-analysis-2026-12-15.md)
 for what is built versus what is qualified.
 
+## [Unreleased]
+
+Bundle seals in ML-DSA and RSA. The container layout and `format_minor` are
+unchanged; the set of seal signature algorithms grows, which older edges
+refuse rather than misread — **upgrade every edge before changing a seal
+key's algorithm** (`ahu-format-spec.md` §2.3.2).
+
+### Added
+
+- **ML-DSA and RSA seal keys.** `seal_key`, `hoike sign --seal-key` and
+  `ahu apply --seal-key` now take an ECDSA P-256, ML-DSA-44/65/87 or RSA
+  (2048–8192 bit) PKCS#8 key, detected from the file — including the
+  encodings OpenSSL writes. Until now every loader read P-256 only, so a
+  deployment signing responses with ML-DSA still authenticated each bundle to
+  its edges with ECDSA. ML-DSA seals follow RFC 9882; RSA seals are
+  RSASSA-PSS or PKCS#1 v1.5 with SHA-256, SHA-384 or SHA-512.
+- **`seal_alg`** (per CA) and **`--seal-alg`** (`hoike sign`, `ahu apply`)
+  choose the seal algorithm of an RSA key: `rsa-pss-sha256` (the default),
+  `rsa-pss-sha384`, `rsa-pss-sha512`, `rsa-pkcs1-sha256`, `rsa-pkcs1-sha384`,
+  `rsa-pkcs1-sha512`. P-256 and ML-DSA keys have one algorithm each and need
+  no setting. A value that does not fit the key, or names an algorithm no
+  reader verifies a seal with (`ecdsa-p384`, for instance), is refused.
+- **The `ahu` reader verifies RSA seals**, in pure Rust (`rsa` crate, public-key
+  operations only — the crate still links no C). It accepts
+  `sha*WithRSAEncryption`, the bare `rsaEncryption` identifier other CMS
+  producers write, and `id-RSASSA-PSS` with one parameter shape (the seal's
+  digest, MGF1 with the same digest, salt as long as the digest); RSA keys
+  must be 2048–8192 bits with a public exponent of at least 65537. The
+  manifest digest is bound to the signature algorithm before any public-key
+  operation.
+- **Mixed-algorithm seal trust.** `seal_trust_anchors` admits a signer
+  certificate of one algorithm issued by a CA of another — a classical CA can
+  certify an ML-DSA seal signer during a migration, and the reverse.
+  `seal_signer_pins` and `seal_authorizations` work with every key type.
+- **`hoike check` validates seal keys.** For each CA with a seal pair it
+  loads the key as a signing pass will, makes a seal and verifies it against
+  `seal_cert`, applies `[crypto]` policy, and prints the algorithm, key size
+  and signer fingerprint; a failure exits 1. It warns when `sig_alg` is
+  ML-DSA and the seal is classical.
+- **The seal algorithm is reported**: `ahu inspect` has a Seal section
+  (algorithm, signer key, manifest digest, signer and fingerprint — described,
+  not trusted), `ahu verify --config` and `hoike check` print the algorithm
+  of an authenticated seal, the admin verify route returns `seal_algorithm`,
+  and the admission audit event carries `seal_alg`.
+- **Tests.** Every seal algorithm by pin and by anchor (25 issuer/signer
+  pairings); an edge migrating its seal from P-256 to ML-DSA and to RSA
+  through `install_bundle`, with replay of the old generation refused; the
+  CLI paths; and both directions against `openssl cms` — OpenSSL verifies
+  every seal Hoike makes, and the reader verifies seals OpenSSL makes (ML-DSA
+  in the `pqc` CI job, which has OpenSSL 3.5). Three new golden vectors under
+  `testdata/wire-profile-0.1/` are RSA-PSS, RSA PKCS#1 and ML-DSA-87 seals
+  made by OpenSSL around the hand-assembled container.
+- Runbook: **Changing the seal key or algorithm** (`docs/operations.md` §11).
+
+### Changed
+
+- **`[crypto] policy` now applies to the seal key, and refuses.** A signer
+  whose policy excludes its seal key's algorithm no longer signs: `cnsa-2.0`
+  requires an ML-DSA-87 seal, `pqc-only` an ML-DSA seal, `cnsa-1.0` an RSA
+  seal of at least 3072 bits with SHA-384 (`seal_alg = "rsa-pss-sha384"`),
+  `high-assurance` RSA-4096 with SHA-384/512 or ML-DSA. Previously the policy
+  ignored the seal, so those profiles ran with a P-256 seal. **A deployment
+  on one of those profiles with a P-256 seal key must provision a conforming
+  seal key before upgrading its signer** — `hoike check` on the new version
+  says so before anything is signed. The default `compatibility` profile and
+  `enterprise` accept a P-256 seal as before. Demo signing without a seal
+  pair generates its ephemeral seal inside the policy.
+- **ML-DSA seals carry SHA-512** as the manifest digest, the digest RFC 9882
+  requires every implementation to support, instead of SHA-256. The reader
+  accepts both. ML-DSA seals could be made only through the library API
+  before this release; a 0.3.1 or earlier reader does not verify the new form.
+- `AdmissionTrust::Authenticated` and `ahu::SealVerification` gained fields
+  for the seal algorithm (`seal_algorithm`; `signature_algorithm`,
+  `digest_algorithm`, `signer_key`). Library callers constructing or
+  exhaustively matching them need the new fields.
+- `ahu`'s `seal-verify` feature now pulls in the `rsa` crate (0.10, pure
+  Rust). `--no-default-features` builds are unaffected.
+
 ## [0.3.1] — 2026-12-17
 
 Cryptographic agility: more signature algorithms, on file keys and on HSMs.
