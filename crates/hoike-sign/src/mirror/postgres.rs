@@ -727,16 +727,18 @@ mod tests {
 
     // ---- Live integration tests ------------------------------------------
     //
-    // Repo rule: feature-enabled tests do not establish live-database
-    // qualification. These run only against a real PostgreSQL on explicit
-    // request (the DSN's sslmode must be explicit — `disable` for a local
+    // These run against a real PostgreSQL when `HOIKE_TEST_PG_DSN` is set
+    // (the DSN's sslmode must be explicit — `disable` for a local
     // lab database):
     //
     //   HOIKE_TEST_PG_DSN='postgres://user:pass@host:5432/db?sslmode=disable' \
-    //     cargo test -p hoike-sign --features mirror-postgres \
-    //     mirror::postgres -- --ignored --nocapture
+    //     cargo test -p hoike-sign --features mirror-postgres mirror::postgres
     //
-    // Without the variable they skip. All CA scopes share one database, so
+    // CI runs them against a service container and sets
+    // `HOIKE_REQUIRE_SQL_MIRRORS`, which turns a missing DSN into a failure.
+    // Without either variable they skip with a note on stderr. Passing here
+    // exercises the store against one server version; it does not qualify a
+    // production database deployment. All CA scopes share one database, so
     // every test uses its own `ca_binding` and clears it first; the shared
     // store serializes operations through the `Store` lock.
 
@@ -745,7 +747,15 @@ mod tests {
     fn live_store() -> Option<&'static Store> {
         static LIVE: OnceLock<Option<Store>> = OnceLock::new();
         LIVE.get_or_init(|| {
-            let dsn = std::env::var("HOIKE_TEST_PG_DSN").ok()?;
+            let Ok(dsn) = std::env::var("HOIKE_TEST_PG_DSN") else {
+                // CI sets HOIKE_REQUIRE_SQL_MIRRORS so a missing database is
+                // a failure there, not a silent skip.
+                assert!(
+                    std::env::var_os("HOIKE_REQUIRE_SQL_MIRRORS").is_none(),
+                    "HOIKE_REQUIRE_SQL_MIRRORS is set but HOIKE_TEST_PG_DSN is not"
+                );
+                return None;
+            };
             match Store::open_postgres(&dsn) {
                 Ok(store) => Some(store),
                 Err(e) => panic!("HOIKE_TEST_PG_DSN is set but the store failed to open: {e}"),
@@ -770,10 +780,9 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "live database: set HOIKE_TEST_PG_DSN to activate"]
     fn live_roundtrip_upsert_lookup_replace() {
         let Some(store) = live_store() else {
-            eprintln!("skipping: HOIKE_TEST_PG_DSN not set");
+            eprintln!("SKIPPED: HOIKE_TEST_PG_DSN not set");
             return;
         };
         let binding = "live-roundtrip";
@@ -867,10 +876,9 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "live database: set HOIKE_TEST_PG_DSN to activate"]
     fn live_value_diffing_upsert() {
         let Some(store) = live_store() else {
-            eprintln!("skipping: HOIKE_TEST_PG_DSN not set");
+            eprintln!("SKIPPED: HOIKE_TEST_PG_DSN not set");
             return;
         };
         let binding = "live-value-diff";
@@ -924,10 +932,9 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "live database: set HOIKE_TEST_PG_DSN to activate"]
     fn live_pagination_and_changes_keyset() {
         let Some(store) = live_store() else {
-            eprintln!("skipping: HOIKE_TEST_PG_DSN not set");
+            eprintln!("SKIPPED: HOIKE_TEST_PG_DSN not set");
             return;
         };
         let binding = "live-pagination";
@@ -982,10 +989,9 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "live database: set HOIKE_TEST_PG_DSN to activate"]
     fn live_meta_roundtrip() {
         let Some(store) = live_store() else {
-            eprintln!("skipping: HOIKE_TEST_PG_DSN not set");
+            eprintln!("SKIPPED: HOIKE_TEST_PG_DSN not set");
             return;
         };
         let binding = "live-meta";
@@ -1017,10 +1023,9 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "live database: set HOIKE_TEST_PG_DSN to activate"]
     fn live_retain_and_delete_by() {
         let Some(store) = live_store() else {
-            eprintln!("skipping: HOIKE_TEST_PG_DSN not set");
+            eprintln!("SKIPPED: HOIKE_TEST_PG_DSN not set");
             return;
         };
         let binding = "live-retain";
