@@ -116,84 +116,28 @@ impl CrlSource {
             .signature
             .as_bytes()
             .ok_or_else(|| SignError::Verify("invalid CRL signature bit string".into()))?;
-        let spki = &tbs.subject_public_key_info;
-        match crl.signature_algorithm.oid.to_string().as_str() {
-            "1.2.840.10045.4.3.2" => {
-                if crl.signature_algorithm.parameters.is_some() {
-                    return Err(SignError::Verify(
-                        "ECDSA signature parameters must be absent".into(),
-                    ));
-                }
-                use p256::pkcs8::DecodePublicKey;
-                // ecdsa 0.17 verifies via signature v3 (p256's re-export).
-                use p256::ecdsa::signature::Verifier;
-                let key = p256::ecdsa::VerifyingKey::from_public_key_der(&spki.to_der()?)
-                    .map_err(|e| SignError::Verify(format!("CRL P-256 key: {e}")))?;
-                let sig = p256::ecdsa::Signature::from_der(signature)
-                    .map_err(|e| SignError::Verify(format!("CRL signature: {e}")))?;
-                key.verify(&bytes, &sig)
-                    .map_err(|_| SignError::Verify("CRL signature verification failed".into()))
+        // Algorithm identifiers, key/algorithm compatibility and parameter
+        // rules are enforced by the crypto layer: ECDSA P-256/P-384/P-521,
+        // RSA PKCS#1 v1.5 and RSASSA-PSS (2048..8192 bits), ML-DSA-44/65/87.
+        crate::crypto::verify_with_spki(
+            &crate::crypto::SoftwareProvider::new(),
+            &crate::crypto::CryptoPolicy::compatibility(),
+            &tbs.subject_public_key_info,
+            &crl.signature_algorithm,
+            &bytes,
+            signature,
+        )
+        .map(|_| ())
+        .map_err(|e| match e {
+            crate::crypto::CryptoError::VerificationFailed => {
+                SignError::Verify("CRL signature verification failed".into())
             }
-            oid @ ("1.2.840.113549.1.1.11" | "1.2.840.113549.1.1.12" | "1.2.840.113549.1.1.13") => {
-                use aws_lc_rs::signature as aws;
-                if spki.algorithm.oid.to_string() != "1.2.840.113549.1.1.1" {
-                    return Err(SignError::Verify(
-                        "CRL signature requires RSA public key".into(),
-                    ));
-                }
-                for parameters in [
-                    &spki.algorithm.parameters,
-                    &crl.signature_algorithm.parameters,
-                ]
-                .into_iter()
-                .flatten()
-                {
-                    if parameters.to_der()? != [5, 0] {
-                        return Err(SignError::Verify("invalid RSA algorithm parameters".into()));
-                    }
-                }
-                let algorithm = match oid {
-                    "1.2.840.113549.1.1.11" => &aws::RSA_PKCS1_2048_8192_SHA256,
-                    "1.2.840.113549.1.1.12" => &aws::RSA_PKCS1_2048_8192_SHA384,
-                    _ => &aws::RSA_PKCS1_2048_8192_SHA512,
-                };
-                let key = spki
-                    .subject_public_key
-                    .as_bytes()
-                    .ok_or_else(|| SignError::Verify("invalid RSA key bit string".into()))?;
-                aws::UnparsedPublicKey::new(algorithm, key).verify(&bytes, signature)
-                    .map_err(|_| SignError::Verify("CRL RSA signature verification failed (supported keys: 2048..8192 bits)".into()))
-            }
-
-            oid @ ("2.16.840.1.101.3.4.3.17"
-            | "2.16.840.1.101.3.4.3.18"
-            | "2.16.840.1.101.3.4.3.19") => {
-                if spki.algorithm.oid.to_string() != oid
-                    || spki.algorithm.parameters.is_some()
-                    || crl.signature_algorithm.parameters.is_some()
-                {
-                    return Err(SignError::Verify(
-                        "ML-DSA CRL algorithm/key mismatch".into(),
-                    ));
-                }
-                let key = spki
-                    .subject_public_key
-                    .as_bytes()
-                    .ok_or_else(|| SignError::Verify("invalid public key bits".into()))?;
-                match oid {
-                    "2.16.840.1.101.3.4.3.17" => {
-                        verify_ml_crl::<ml_dsa::MlDsa44>(&bytes, signature, key)
-                    }
-                    "2.16.840.1.101.3.4.3.18" => {
-                        verify_ml_crl::<ml_dsa::MlDsa65>(&bytes, signature, key)
-                    }
-                    _ => verify_ml_crl::<ml_dsa::MlDsa87>(&bytes, signature, key),
-                }
-            }
-            other => Err(SignError::Verify(format!(
-                "unsupported CRL signature algorithm: {other}; supported: ECDSA P-256/SHA-256, RSA PKCS1v1.5/SHA-256/384/512, ML-DSA"
-            ))),
-        }
+            crate::crypto::CryptoError::UnknownAlgorithm(what) => SignError::Verify(format!(
+                "unsupported CRL signature algorithm: {what}; supported: ECDSA \
+                 P-256/P-384/P-521, RSA PKCS#1 v1.5 and RSASSA-PSS with SHA-256/384/512, ML-DSA"
+            )),
+            other => SignError::Verify(format!("CRL signature: {other}")),
+        })
     }
 
     pub fn from_pem(pem_text: &str) -> Result<Self> {
@@ -280,17 +224,6 @@ impl RevocationSource for CrlSource {
     fn supports_streaming(&self) -> bool {
         false
     }
-}
-
-fn verify_ml_crl<P: ml_dsa::MlDsaParams>(data: &[u8], sig: &[u8], key: &[u8]) -> Result<()> {
-    use ml_dsa::Verifier;
-    let encoded = ml_dsa::EncodedVerifyingKey::<P>::try_from(key)
-        .map_err(|_| SignError::Verify("invalid ML-DSA key".into()))?;
-    let key = ml_dsa::VerifyingKey::<P>::decode(&encoded);
-    let sig = ml_dsa::Signature::<P>::try_from(sig)
-        .map_err(|_| SignError::Verify("invalid ML-DSA signature".into()))?;
-    key.verify(data, &sig)
-        .map_err(|_| SignError::Verify("CRL signature verification failed".into()))
 }
 
 fn time_to_epoch(time: x509_cert::time::Time) -> u64 {

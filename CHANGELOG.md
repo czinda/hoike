@@ -9,15 +9,80 @@ qualification or any certification. See
 [`docs/delivery-gap-analysis-2026-12-15.md`](docs/delivery-gap-analysis-2026-12-15.md)
 for what is built versus what is qualified.
 
-## [Unreleased] — 0.3.0
+## [Unreleased] — 0.3.1
+
+Version 0.3.0 was prepared but never tagged; everything below ships as 0.3.1.
+Crates, the web UI package, the RPM spec and the security targets declare
+0.3.1.
 
 Release-readiness and operability work (phases 1 and 2 of the delivery gap
 analysis). The OCSP data plane's decisions are unchanged: request parsing,
 routing, bundle admission and status selection answer exactly as before. Both
-test suites pass — 342 on default features and 391 with
+test suites pass — 373 on default features and 427 with
 `tls,metrics,pkcs11,dogtag-sync`, up from 333 and 382 by the regression tests
 added below — alongside a clean `cargo clippy --all-features -D warnings`,
 `cargo audit` and `cargo deny`.
+
+### Added
+
+- **RSA and larger-curve OCSP signing.** `sig_alg` (and `hoike sign
+  --sig-alg`) now accepts `ecdsa-p384`, `ecdsa-p521`,
+  `rsa-pkcs1-sha256|384|512` and `rsa-pss-sha256|384|512` for file-based
+  signing keys, alongside `ecdsa-p256` and ML-DSA. RSA keys from 2048 to 8192
+  bits are accepted. RSASSA-PSS identifiers carry full RFC 4055 parameters.
+  Demo keys remain P-256/ML-DSA only and are refused, not substituted, for
+  the new algorithms.
+- **`hoike check` and `hoike serve` probe PKCS#11 tokens.** For each signing
+  CA with a PKCS#11 key, `hoike check` opens the token, reports the mechanism
+  `sig_alg` will use, locates the key, verifies an on-token self-test
+  signature, applies `[crypto]` policy and confirms `responder_cert`
+  certifies the key; any failure exits 1. `hoike serve` runs the same probe
+  at startup and refuses to start on failure. Mechanism discovery now asks
+  the token only about the mechanisms Hoike can use.
+- **Live nonce signing for every algorithm.** `nonce_policy = "live"` now
+  works with every `sig_alg` on file and PKCS#11 keys (previously ECDSA P-256
+  only), using the same provider path, mechanisms and `[crypto]` policy as
+  batch signing. The demo key stays P-256 only.
+- **PKCS#11 signing for every algorithm.** HSM keys now sign `ecdsa-p384`,
+  `ecdsa-p521`, RSA PKCS#1 v1.5 and RSASSA-PSS as well as `ecdsa-p256` and
+  ML-DSA, through a `pkcs11` crypto provider: signing mechanisms are
+  discovered from the token (combined mechanisms preferred, raw mechanisms
+  with in-process hashing otherwise, an error if neither exists — never a
+  software fallback), keys are found by `key_label` and/or `key_id` with
+  ambiguity rejected, sessions are pooled (`session_pool_size`, default 4)
+  and recovered once after a lost session or stale key handle, and provider
+  open, key load and session recovery are audit-logged. A SoftHSM2-backed
+  test covers ECDSA on three curves and both RSA paddings end to end and
+  runs in CI.
+- **Cryptographic provider layer** (`hoike_sign::crypto`): a central
+  algorithm/OID registry, a `CryptoProvider` trait with opaque key handles
+  and capability reporting, and a software provider. File-key signing for
+  every algorithm, OCSP response verification and CRL authentication now go
+  through it. P-256 signing still uses the same deterministic implementation.
+- **`[crypto]` policy.** Profiles `compatibility` (default), `enterprise`,
+  `high-assurance`, `cnsa-1.0`, `pqc-only`, `cnsa-2.0`, with
+  `minimum_rsa_bits`, `allowed_curves` and `allow_sha1_certid` overrides,
+  enforced on every signing pass before a key is used.
+- **Wider verification.** `ahu verify` and CRL sources accept ECDSA
+  P-384/P-521 and RSASSA-PSS issuers and responders.
+- Interoperability tests against the OpenSSL command line
+  (`crates/hoike-sign/tests/crypto_agility.rs`), and a cryptographic
+  inventory and gap analysis (`docs/crypto-inventory-2026-12-16.md`).
+
+### Changed
+
+- **PKCS#11 batch signing now establishes the key's public half at load.**
+  The token signs a self-test message and Hoike binds the public key that
+  verifies it (token public-key object, `responder_cert`, or the CA key).
+  A token that exposes no public key for a delegated responder key now needs
+  `responder_cert` configured; previously such a key was used unverified.
+- A file-based signing key whose type does not match `sig_alg`, or a
+  configured `responder_cert` that does not certify the file-based signing
+  key, now fails the signing pass. Previously a mismatched responder
+  certificate was embedded and produced responses relying parties could not
+  verify.
+- OCSP response verification checks the responder certificate's key type and
+  curve against the signature algorithm instead of assuming P-256.
 
 ### Security
 

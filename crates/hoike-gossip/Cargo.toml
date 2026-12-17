@@ -1,6 +1,6 @@
 [package]
 name = "hoike-gossip"
-version = "0.3.0"
+version = "0.3.1"
 description = "SWIM membership and generation announcements for hoike"
 license = "GPL-3.0-or-later"
 edition.workspace = true

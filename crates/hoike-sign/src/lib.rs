@@ -1,4 +1,5 @@
 pub mod crl;
+pub mod crypto;
 #[cfg(feature = "dogtag-sync")]
 pub mod dogtag_sync;
 pub mod ecdsa_bridge;
@@ -46,11 +47,11 @@ pub use rotation::{
 };
 pub use seal::{
     SealKey, create_cms_seal, demo_ephemeral_seal_key, ensure_distinct_ecdsa_seal_key,
-    generate_seal_cert, generate_seal_cert_for_key, load_or_generate_seal_material,
-    load_seal_certificate, validate_seal_materials,
+    ensure_distinct_from_seal_key, generate_seal_cert, generate_seal_cert_for_key,
+    load_or_generate_seal_material, load_seal_certificate, validate_seal_materials,
 };
 pub use source::{
     CaIdentity, CertificateStatus, CompletenessProof, Epoch, RevocationSource, StatusChange,
     StatusSnapshot,
 };
-pub use verify::verify_ocsp_response_signature;
+pub use verify::{verify_ocsp_response_signature, verify_ocsp_response_signature_with_policy};

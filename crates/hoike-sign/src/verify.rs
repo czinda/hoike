@@ -8,22 +8,35 @@
 use der::{Decode, Encode};
 use x509_ocsp::{BasicOcspResponse, OcspResponse, OcspResponseStatus};
 
+use crate::crypto::{CryptoPolicy, SignatureAlgorithm, SoftwareProvider, verify_with_spki};
 use crate::error::{Result, SignError};
-use crate::ml_dsa_bridge::{ML_DSA_44_OID, ML_DSA_65_OID, ML_DSA_87_OID};
 
-const ECDSA_WITH_SHA256_OID: &str = "1.2.840.10045.4.3.2";
-
-/// Verify the signature on a DER-encoded `OcspResponse`.
+/// Verify the signature on a DER-encoded `OcspResponse` under the default
+/// (`compatibility`) cryptographic policy.
 ///
 /// Extracts the `BasicOcspResponse`, re-encodes the `tbsResponseData` to DER,
 /// and verifies the signature using the public key from the first embedded
 /// certificate. Returns `Ok(())` if the signature is valid.
 pub fn verify_ocsp_response_signature(response_der: &[u8]) -> Result<()> {
+    verify_ocsp_response_signature_with_policy(response_der, &CryptoPolicy::compatibility())
+        .map(|_| ())
+}
+
+/// Verify the signature on a DER-encoded `OcspResponse` under `policy`.
+///
+/// Supports every algorithm the software provider verifies: ECDSA over
+/// P-256/P-384/P-521, RSA PKCS#1 v1.5 and RSASSA-PSS, and ML-DSA-44/65/87.
+/// Returns the algorithm that verified, or `None` for an unsigned error
+/// response (which carries nothing to verify).
+pub fn verify_ocsp_response_signature_with_policy(
+    response_der: &[u8],
+    policy: &CryptoPolicy,
+) -> Result<Option<SignatureAlgorithm>> {
     let ocsp_resp = OcspResponse::from_der(response_der)
         .map_err(|e| SignError::Verify(format!("parse OcspResponse: {e}")))?;
 
     if ocsp_resp.response_status != OcspResponseStatus::Successful {
-        return Ok(());
+        return Ok(None);
     }
 
     let response_bytes = ocsp_resp
@@ -38,74 +51,26 @@ pub fn verify_ocsp_response_signature(response_der: &[u8]) -> Result<()> {
         .to_der()
         .map_err(|e| SignError::Verify(format!("re-encode tbsResponseData: {e}")))?;
 
-    let sig_bytes = basic.signature.raw_bytes();
+    let signature = basic
+        .signature
+        .as_bytes()
+        .ok_or_else(|| SignError::Verify("signature bit string has unused bits".into()))?;
 
-    let sig_alg_oid = basic.signature_algorithm.oid.to_string();
-
-    let pub_key_bytes = extract_public_key(&basic)?;
-
-    match sig_alg_oid.as_str() {
-        ECDSA_WITH_SHA256_OID => verify_ecdsa_p256(&tbs_der, sig_bytes, &pub_key_bytes),
-        ML_DSA_44_OID => verify_ml_dsa::<ml_dsa::MlDsa44>(&tbs_der, sig_bytes, &pub_key_bytes),
-        ML_DSA_65_OID => verify_ml_dsa::<ml_dsa::MlDsa65>(&tbs_der, sig_bytes, &pub_key_bytes),
-        ML_DSA_87_OID => verify_ml_dsa::<ml_dsa::MlDsa87>(&tbs_der, sig_bytes, &pub_key_bytes),
-        other => Err(SignError::Verify(format!(
-            "unsupported signature algorithm: {other}"
-        ))),
-    }
-}
-
-fn extract_public_key(basic: &BasicOcspResponse) -> Result<Vec<u8>> {
     let cert = basic
         .certs
         .as_ref()
         .and_then(|c| c.first())
         .ok_or(SignError::NoCert)?;
 
-    let raw = cert
-        .tbs_certificate
-        .subject_public_key_info
-        .subject_public_key
-        .raw_bytes();
-
-    Ok(raw.to_vec())
-}
-
-fn verify_ecdsa_p256(tbs_der: &[u8], sig_bytes: &[u8], pub_key_bytes: &[u8]) -> Result<()> {
-    use p256::ecdsa::{DerSignature, VerifyingKey};
-    // ecdsa 0.17 verifies via signature v3 (p256's re-export).
-    use p256::ecdsa::signature::Verifier;
-
-    let vk = VerifyingKey::from_sec1_bytes(pub_key_bytes)
-        .map_err(|e| SignError::Verify(format!("invalid P-256 public key: {e}")))?;
-
-    let sig = DerSignature::try_from(sig_bytes)
-        .map_err(|e| SignError::Verify(format!("invalid ECDSA DER signature: {e}")))?;
-
-    vk.verify(tbs_der, &sig)
-        .map_err(|_| SignError::Verify("ECDSA-P256 signature verification failed".into()))
-}
-
-fn verify_ml_dsa<P>(tbs_der: &[u8], sig_bytes: &[u8], pub_key_bytes: &[u8]) -> Result<()>
-where
-    P: ml_dsa::MlDsaParams,
-{
-    use ml_dsa::Verifier;
-
-    let encoded = ml_dsa::EncodedVerifyingKey::<P>::try_from(pub_key_bytes).map_err(|_| {
-        SignError::Verify(format!(
-            "invalid ML-DSA public key (expected {} bytes)",
-            std::mem::size_of::<ml_dsa::EncodedVerifyingKey<P>>()
-        ))
-    })?;
-
-    let vk = ml_dsa::VerifyingKey::<P>::decode(&encoded);
-
-    let sig = ml_dsa::Signature::<P>::try_from(sig_bytes)
-        .map_err(|_| SignError::Verify("invalid ML-DSA signature".into()))?;
-
-    vk.verify(tbs_der, &sig)
-        .map_err(|_| SignError::Verify("ML-DSA signature verification failed".into()))
+    let algorithm = verify_with_spki(
+        &SoftwareProvider::new(),
+        policy,
+        &cert.tbs_certificate.subject_public_key_info,
+        &basic.signature_algorithm,
+        &tbs_der,
+        signature,
+    )?;
+    Ok(Some(algorithm))
 }
 
 #[cfg(test)]
@@ -168,52 +133,6 @@ mod tests {
             }
         }
         assert!(count >= 2);
-    }
-
-    #[test]
-    fn verify_ml_dsa_signature_direct() {
-        use ml_dsa::{Keypair, MlDsa87, Signer as Signer3, SigningKey};
-
-        let sk = SigningKey::<MlDsa87>::from_seed((&[42u8; 32]).into());
-        let vk = sk.verifying_key();
-        let msg = b"test message for ML-DSA verification";
-
-        let sig = sk.sign(msg);
-        let sig_bytes = sig.encode();
-        let vk_encoded = vk.encode();
-
-        verify_ml_dsa::<MlDsa87>(msg, sig_bytes.as_ref(), vk_encoded.as_ref()).unwrap();
-    }
-
-    #[test]
-    fn verify_ml_dsa_44_signature_direct() {
-        use ml_dsa::{Keypair, MlDsa44, Signer as Signer3, SigningKey};
-
-        let sk = SigningKey::<MlDsa44>::from_seed((&[1u8; 32]).into());
-        let vk = sk.verifying_key();
-        let msg = b"ML-DSA-44 verification test";
-
-        let sig = sk.sign(msg);
-        let sig_bytes = sig.encode();
-        let vk_encoded = vk.encode();
-
-        verify_ml_dsa::<MlDsa44>(msg, sig_bytes.as_ref(), vk_encoded.as_ref()).unwrap();
-    }
-
-    #[test]
-    fn verify_wrong_message_fails() {
-        use ml_dsa::{Keypair, MlDsa65, Signer as Signer3, SigningKey};
-
-        let sk = SigningKey::<MlDsa65>::from_seed((&[5u8; 32]).into());
-        let vk = sk.verifying_key();
-
-        let sig = sk.sign(b"correct message");
-        let sig_bytes = sig.encode();
-        let vk_encoded = vk.encode();
-
-        let result =
-            verify_ml_dsa::<MlDsa65>(b"wrong message", sig_bytes.as_ref(), vk_encoded.as_ref());
-        assert!(result.is_err());
     }
 
     #[test]

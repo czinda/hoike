@@ -9,7 +9,72 @@ pub struct Config {
     #[serde(default)]
     pub ca: Vec<CaConfig>,
     pub gossip: Option<GossipConfigSection>,
+    /// Cryptographic policy. Omitted means the `compatibility` profile.
+    #[serde(default)]
+    pub crypto: CryptoConfig,
 }
+
+/// `[crypto]` — administrator cryptographic policy, enforced by the signer
+/// independently of where keys live.
+#[derive(Debug, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct CryptoConfig {
+    /// Built-in profile: `compatibility` (default), `enterprise`,
+    /// `high-assurance`, `cnsa-1.0`, `pqc-only`, `cnsa-2.0`. A profile
+    /// restricts the algorithms Hoike will sign with; it does not by itself
+    /// establish CNSA or FIPS 140-3 compliance.
+    #[serde(default = "default_crypto_policy")]
+    pub policy: String,
+    /// Override the profile's minimum RSA modulus size in bits. Cannot
+    /// re-enable RSA in a profile that disables it.
+    pub minimum_rsa_bits: Option<usize>,
+    /// Override the profile's permitted curves (`p256`, `p384`, `p521`).
+    pub allowed_curves: Option<Vec<String>>,
+    /// Override whether SHA-1 CertIDs may be produced. Independent of
+    /// signature digests: SHA-1 signatures are never generated.
+    pub allow_sha1_certid: Option<bool>,
+}
+
+impl Default for CryptoConfig {
+    fn default() -> Self {
+        CryptoConfig {
+            policy: default_crypto_policy(),
+            minimum_rsa_bits: None,
+            allowed_curves: None,
+            allow_sha1_certid: None,
+        }
+    }
+}
+
+fn default_crypto_policy() -> String {
+    "compatibility".into()
+}
+
+/// Built-in `[crypto] policy` profile names.
+pub const CRYPTO_POLICY_PROFILES: &[&str] = &[
+    "compatibility",
+    "enterprise",
+    "high-assurance",
+    "cnsa-1.0",
+    "pqc-only",
+    "cnsa-2.0",
+];
+
+/// Every `sig_alg` value a CA may configure.
+pub const SIGNATURE_ALGORITHMS: &[&str] = &[
+    "ecdsa-p256",
+    "ecdsa-p384",
+    "ecdsa-p521",
+    "rsa-pkcs1-sha256",
+    "rsa-pkcs1-sha384",
+    "rsa-pkcs1-sha512",
+    "rsa-pss-sha256",
+    "rsa-pss-sha384",
+    "rsa-pss-sha512",
+    "ml-dsa-44",
+    "ml-dsa-65",
+    "ml-dsa-87",
+];
 
 #[derive(Debug, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
@@ -257,6 +322,12 @@ pub struct CaConfig {
 }
 
 impl CaConfig {
+    /// Returns true for the algorithms every key backend (file, PKCS#11,
+    /// demo) has always supported: ECDSA P-256 and ML-DSA.
+    pub fn is_legacy_sig_alg(&self) -> bool {
+        self.sig_alg == "ecdsa-p256" || self.is_ml_dsa()
+    }
+
     /// Returns true if the configured sig_alg is an ML-DSA variant.
     pub fn is_ml_dsa(&self) -> bool {
         matches!(
@@ -376,6 +447,9 @@ pub enum SigningKeyConfig {
         key_label: Option<String>,
         /// Find key by CKA_ID (hex-encoded).
         key_id: Option<String>,
+        /// Maximum concurrent PKCS#11 sessions kept open on the token for
+        /// this key (default 4). Signing blocks when all are in use.
+        session_pool_size: Option<usize>,
     },
 
     /// Ephemeral demo key for testing only. Produces a warning on every use.
@@ -653,8 +727,45 @@ impl Config {
                 }
             }
         }
-        let valid_sig_algs = ["ecdsa-p256", "ml-dsa-44", "ml-dsa-65", "ml-dsa-87"];
+        if !CRYPTO_POLICY_PROFILES.contains(&self.crypto.policy.as_str()) {
+            return Err(crate::error::CoreError::Config(format!(
+                "[crypto] policy '{}' is not a known profile — expected one of: {}",
+                self.crypto.policy,
+                CRYPTO_POLICY_PROFILES.join(", ")
+            )));
+        }
+        if let Some(curves) = &self.crypto.allowed_curves {
+            for curve in curves {
+                if !["p256", "p384", "p521"].contains(&curve.as_str()) {
+                    return Err(crate::error::CoreError::Config(format!(
+                        "[crypto] allowed_curves: unknown curve '{curve}' — expected p256, p384 or p521"
+                    )));
+                }
+            }
+        }
+        let valid_sig_algs = SIGNATURE_ALGORITHMS;
         for ca in &self.ca {
+            if let Some(SigningKeyConfig::Pkcs11 {
+                session_pool_size: Some(0),
+                ..
+            }) = &ca.signing_key
+            {
+                return Err(crate::error::CoreError::Config(format!(
+                    "CA '{}': session_pool_size must be at least 1",
+                    ca.label
+                )));
+            }
+            if !ca.is_legacy_sig_alg() && valid_sig_algs.contains(&ca.sig_alg.as_str()) {
+                // Demo keys exist only for ECDSA P-256 and ML-DSA. Refuse,
+                // rather than substitute, anything else.
+                if matches!(&ca.signing_key, Some(SigningKeyConfig::Demo)) {
+                    return Err(crate::error::CoreError::Config(format!(
+                        "CA '{}': sig_alg '{}' requires a file-based or PKCS#11 signing key \
+                         (demo keys support ecdsa-p256 and ML-DSA only)",
+                        ca.label, ca.sig_alg
+                    )));
+                }
+            }
             if !valid_sig_algs.contains(&ca.sig_alg.as_str()) {
                 return Err(crate::error::CoreError::Config(format!(
                     "CA '{}' has invalid sig_alg '{}' — expected one of: {}",
@@ -663,9 +774,15 @@ impl Config {
                     valid_sig_algs.join(", ")
                 )));
             }
-            if ca.is_ml_dsa() && ca.nonce_policy == "live" {
+            // Live nonce signing follows the batch matrix: any algorithm
+            // with a file or PKCS#11 key; the demo key is P-256 only.
+            if ca.is_ml_dsa()
+                && ca.nonce_policy == "live"
+                && matches!(&ca.signing_key, Some(SigningKeyConfig::Demo))
+            {
                 return Err(crate::error::CoreError::Config(format!(
-                    "CA '{}': nonce_policy=live is not yet supported with {} signing",
+                    "CA '{}': nonce_policy=live with {} requires a file-based or PKCS#11 \
+                     signing key (the demo live key is ecdsa-p256 only)",
                     ca.label, ca.sig_alg
                 )));
             }
