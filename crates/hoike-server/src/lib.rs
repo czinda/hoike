@@ -129,7 +129,7 @@ pub fn build_router(state: AppState) -> Router {
     // Legacy layout: admin + UI ride the OCSP port only when no dedicated admin
     // listener is configured.
     if state.admin.config.server.admin_listen.is_none() {
-        let admin_router = admin::build_admin_router(state.clone());
+        let admin_router = admin_api(&state);
         app = app.nest("/api/admin", admin_router);
         app = mount_webui(app, &state);
     }
@@ -143,9 +143,82 @@ pub fn build_router(state: AppState) -> Router {
 pub fn build_admin_router_standalone(state: AppState) -> Router {
     // `admin::build_admin_router` already applies `.with_state`, yielding a
     // fully-stated `Router<()>`; nesting it needs no further state.
-    let admin_router = admin::build_admin_router(state.clone());
+    let admin_router = admin_api(&state);
     let app = Router::new().nest("/api/admin", admin_router);
     mount_webui(app, &state)
+}
+
+/// The admin API router with its response headers. Admin responses carry
+/// session tokens, configuration and certificate inventory: they are marked
+/// uncacheable and not to be content-sniffed, whichever listener serves them.
+fn admin_api(state: &AppState) -> Router {
+    admin::build_admin_router(state.clone()).layer(axum::middleware::map_response(
+        |mut resp: axum::response::Response| async move {
+            ui_headers::apply_api(resp.headers_mut());
+            resp
+        },
+    ))
+}
+
+/// Response headers for the web UI and the admin API behind it.
+///
+/// The UI is a script-driven single-page application that holds an admin
+/// session token in the page, so what the page may load and where it may be
+/// framed is restricted here, in the server, for the embedded build and a
+/// `static_dir` alike.
+mod ui_headers {
+    use axum::http::{HeaderMap, HeaderName, HeaderValue, header};
+
+    /// Scripts, styles, fonts, images and API calls from this origin only.
+    /// `style-src` allows inline styles because the component library sets
+    /// `style` attributes; no inline script is allowed. `frame-ancestors`
+    /// forbids embedding the console in another page.
+    pub const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self'; \
+        style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; \
+        connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; \
+        frame-ancestors 'none'";
+
+    fn common(headers: &mut HeaderMap) {
+        headers.insert(
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        );
+        headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+        headers.insert(
+            header::REFERRER_POLICY,
+            HeaderValue::from_static("no-referrer"),
+        );
+    }
+
+    /// Headers for a UI document or asset served at `path` (with or without
+    /// the `/ui/` prefix).
+    pub fn apply(headers: &mut HeaderMap, path: &str) {
+        common(headers);
+        headers.insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static(CONTENT_SECURITY_POLICY),
+        );
+        headers.insert(
+            HeaderName::from_static("cross-origin-opener-policy"),
+            HeaderValue::from_static("same-origin"),
+        );
+        // Vite names everything under assets/ by content hash, so those may be
+        // cached for good. The shell that points at them must be revalidated,
+        // or an upgraded server keeps serving the old application.
+        let relative = path.trim_start_matches("/ui/").trim_start_matches('/');
+        let cache = if relative.starts_with("assets/") {
+            "public, max-age=31536000, immutable"
+        } else {
+            "no-cache"
+        };
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache));
+    }
+
+    /// Headers for an admin API response.
+    pub fn apply_api(headers: &mut HeaderMap) {
+        common(headers);
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
 }
 
 /// Mount the web UI (disk-served `static_dir`, or the embedded SPA) onto a
@@ -159,7 +232,16 @@ fn mount_webui(mut app: Router, state: &AppState) -> Router {
                     std::path::Path::new(static_dir).join("index.html"),
                 ),
             );
-            app = app.nest_service("/ui", serve);
+            let ui = Router::new().nest_service("/ui", serve).layer(
+                axum::middleware::map_response_with_state(
+                    (),
+                    |uri: axum::http::Uri, mut resp: axum::response::Response| async move {
+                        ui_headers::apply(resp.headers_mut(), uri.path());
+                        resp
+                    },
+                ),
+            );
+            app = app.merge(ui);
         }
     }
 
@@ -221,26 +303,43 @@ mod embedded_ui {
         match WEBUI_DIR.get_file(path) {
             Some(file) => {
                 let mime = mime_from_path(path);
-                (
+                let mut resp = (
                     StatusCode::OK,
                     [(header::CONTENT_TYPE, mime)],
                     file.contents().to_vec(),
                 )
-                    .into_response()
+                    .into_response();
+                super::ui_headers::apply(resp.headers_mut(), path);
+                resp
             }
+            // A missing asset is a 404, not the application shell: an HTML
+            // body under a script or stylesheet URL is refused by the browser
+            // (`nosniff`) and would be cached as that asset.
+            None if path.starts_with("assets/") => StatusCode::NOT_FOUND.into_response(),
             None => {
                 if let Some(index) = WEBUI_DIR.get_file("index.html") {
-                    (
+                    let mut resp = (
                         StatusCode::OK,
                         [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
                         index.contents().to_vec(),
                     )
-                        .into_response()
+                        .into_response();
+                    super::ui_headers::apply(resp.headers_mut(), "index.html");
+                    resp
                 } else {
                     StatusCode::NOT_FOUND.into_response()
                 }
             }
         }
+    }
+
+    /// The built application shell, for tests that follow its asset links.
+    #[cfg(test)]
+    pub fn index_html() -> &'static str {
+        WEBUI_DIR
+            .get_file("index.html")
+            .and_then(|f| f.contents_utf8())
+            .unwrap_or("")
     }
 
     fn mime_from_path(path: &str) -> &'static str {
@@ -323,5 +422,64 @@ mod embedded_ui_tests {
         assert_eq!(resp.status(), StatusCode::OK);
         let body = axum::body::to_bytes(resp.into_body(), 64).await.unwrap();
         assert_eq!(body.len(), 5, "OCSP-over-GET path must still be served");
+    }
+
+    fn header<'a>(resp: &'a axum::response::Response, name: &str) -> &'a str {
+        resp.headers()
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+    }
+
+    async fn get_ui(path: &str) -> axum::response::Response {
+        test_router()
+            .oneshot(Request::get(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn shell_carries_the_security_headers_and_is_revalidated() {
+        // The shell is what a deep link returns too (`/ui/gossip`).
+        for path in ["/ui/", "/ui/gossip"] {
+            let resp = get_ui(path).await;
+            assert_eq!(resp.status(), StatusCode::OK, "{path}");
+            let csp = header(&resp, "content-security-policy");
+            assert!(csp.contains("default-src 'self'"), "{path}: {csp}");
+            assert!(csp.contains("script-src 'self';"), "{path}: {csp}");
+            assert!(csp.contains("frame-ancestors 'none'"), "{path}: {csp}");
+            assert!(
+                !csp.split(';')
+                    .any(|d| d.trim_start().starts_with("script-src") && d.contains("unsafe")),
+                "{path}: scripts must not be allowed inline or through eval: {csp}"
+            );
+            assert_eq!(header(&resp, "x-content-type-options"), "nosniff", "{path}");
+            assert_eq!(header(&resp, "x-frame-options"), "DENY", "{path}");
+            assert_eq!(header(&resp, "referrer-policy"), "no-referrer", "{path}");
+            assert_eq!(header(&resp, "cache-control"), "no-cache", "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn hashed_assets_are_cached_and_typed() {
+        let index = super::embedded_ui::index_html();
+        let asset = index
+            .split('"')
+            .find(|s| s.starts_with("/ui/assets/") && s.ends_with(".js"))
+            .expect("the built shell references a script under /ui/assets/");
+        let resp = get_ui(asset).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(header(&resp, "content-type").starts_with("application/javascript"));
+        assert_eq!(
+            header(&resp, "cache-control"),
+            "public, max-age=31536000, immutable"
+        );
+        assert_eq!(header(&resp, "x-content-type-options"), "nosniff");
+    }
+
+    #[tokio::test]
+    async fn a_missing_asset_is_not_answered_with_the_shell() {
+        let resp = get_ui("/ui/assets/index-00000000.js").await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     }
 }

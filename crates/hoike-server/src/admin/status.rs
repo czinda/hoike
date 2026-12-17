@@ -57,10 +57,16 @@ pub async fn get_bundles(State(state): State<AppState>, auth: Authenticated) -> 
     if let Err(e) = auth.require_role(OperatorRole::Viewer) {
         return e;
     }
+    // `bundle_scopes` yields one record per CertID scope, and a bundle signed
+    // with `certid_compat = "dual"` has two scopes for one CA (the SHA-1 and
+    // SHA-256 forms of the same issuer). This route lists bundles, so each
+    // loaded bundle appears once.
+    let mut seen = std::collections::HashSet::new();
     let bundles: Vec<BundleInfo> = state
         .responder
         .bundle_scopes()
         .into_iter()
+        .filter(|s| seen.insert((s.ca_label.clone(), s.bundle_id.clone())))
         .map(|s| BundleInfo {
             ca_label: s.ca_label,
             producer_id: s.producer_id,

@@ -5,7 +5,40 @@
 - **Decision needed:** none
 - **Verified at:** `d7dd932`
 
-## What exists
+## Progress
+
+Landed (2026-12-17):
+
+- **Lint (task 1).** `npm run lint` had never worked — there was no ESLint
+  configuration. `webui/eslint.config.js` added; lint runs in `check` with
+  warnings as errors.
+- **Unit and component tests (task 2, in part).** Vitest + Testing Library:
+  55 tests over the API client (bearer token, 401 handling, error mapping),
+  session lifetime, role gating in the shell, and the Dashboard, Gossip and
+  Signing pages' warning states. `fetch` is replaced by a route table that
+  fails on any unexpected request, in place of `msw`.
+- **Browser smoke (task 3).** `scripts/webui-smoke.sh` +
+  `webui/e2e/smoke.mjs` against a real combined node with the embedded UI;
+  CI job `webui`.
+- **Headers (task 5).** The UI and admin API sent no security headers at all.
+  Added: a Content-Security-Policy, `nosniff`, `X-Frame-Options: DENY`,
+  `Referrer-Policy`, `no-cache` for the shell, `immutable` for hashed assets,
+  `no-store` for the admin API. Tested in `tests/admin_headers.rs` and the
+  embedded-UI unit tests; the smoke fails on any CSP violation. Sessions are
+  bearer tokens in `sessionStorage`, not cookies, so the cookie checks in
+  task 5 do not apply.
+- **Defects the smoke found, fixed:** the dashboard listed a CA twice under
+  `certid_compat = "dual"` (`/api/admin/bundles` returned one row per CertID
+  scope); the header's white text sat on a light background (the theme rule
+  lost to PatternFly's at equal specificity); a missing asset was answered
+  with the HTML shell.
+
+Still open: tests for the Bundles (upload, inspect, verify, diff, apply),
+CAs, Query and Config pages; API contract fixtures generated from Rust; an
+accessibility audit (task 4); coverage reporting; Firefox/WebKit; GitLab;
+task 7 (PatternFly ranges, Dependabot). "What exists" below describes the
+state before this work.
+
 
 `webui/`: 31 TypeScript/TSX sources (`api/` 9, `auth/` 3, pages for Bundles,
 CAs, Config, Dashboard, Gossip, Query, Signing), React 19, react-router 7,
