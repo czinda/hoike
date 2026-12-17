@@ -236,7 +236,7 @@ pass "runs as $user"
 cid="$(docker create --entrypoint /usr/local/bin/hoike "$IMAGE")"
 docs="$(docker cp "$cid:/usr/share/doc/hoike" - 2>/dev/null | tar -tf - 2>/dev/null || true)"
 docker rm "$cid" >/dev/null
-for f in LICENSE LICENSE-APACHE LICENSE-MIT; do
+for f in LICENSE LICENSE-APACHE LICENSE-MIT THIRD-PARTY-LICENSES.md; do
     grep -qxF "hoike/$f" <<<"$docs" || fail "image does not carry /usr/share/doc/hoike/$f"
 done
 pass "licence texts present in /usr/share/doc/hoike"

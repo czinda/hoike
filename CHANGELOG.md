@@ -17,11 +17,11 @@ for what is built versus what is qualified.
   0.3.0 archives held `hoike` and `ahu` and nothing else, and the image held
   no licence text at all — though GPL-3.0 §4 and §6 convey the licence with
   the object code, and `ahu`'s Apache-2.0 OR MIT grant travels with it too.
-  Archives now add `LICENSE`, `LICENSE-APACHE`, `LICENSE-MIT`, `README.md` and
-  `CHANGELOG.md`, and the packaging step fails if any is missing. The image
-  carries the three licence files in `/usr/share/doc/hoike/`, which
-  `scripts/container-smoke.sh` now checks. GitLab's archive carries the same
-  files.
+  Archives now add `LICENSE`, `LICENSE-APACHE`, `LICENSE-MIT`,
+  `THIRD-PARTY-LICENSES.md`, `README.md` and `CHANGELOG.md`, and the packaging
+  step fails if any is missing. The image carries the licence files and the
+  notices in `/usr/share/doc/hoike/`, which `scripts/container-smoke.sh` now
+  checks. GitLab's archive carries the same files.
 
 ### Added
 
@@ -31,6 +31,13 @@ for what is built versus what is qualified.
   such as std's `pidfd_spawnp`, are probed at run time). The floor had been
   whatever the runner's headers made it. GitHub only: GitLab builds on Debian 13
   (glibc 2.41), whose floor has not been measured.
+- **`THIRD-PARTY-LICENSES.md`**: the licence texts of the 307 Rust crates the
+  binaries statically link (from `Cargo.lock` via `cargo about`, for the
+  shipped feature set on all four release targets, workspace crates excluded)
+  and the 24 npm packages the embedded web UI is built from (from
+  `webui/package-lock.json`; the minifier strips all but React's banner, so the
+  bundle did not carry them). `scripts/third-party-licenses.sh` regenerates
+  it, and the Security Audit job fails a dependency change that does not.
 - README **Which release artifact**: which archive runs on which distribution,
   and that the musl build cannot sign through PKCS#11.
 

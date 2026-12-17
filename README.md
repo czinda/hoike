@@ -205,8 +205,9 @@ between build and push, so an image that cannot start is caught on the build.
 ### Which release artifact
 
 Each release attaches four archives with a `.sha256` beside each. After 0.3.0
-every archive also carries the licence texts, this README and the changelog;
-0.3.0's held the two binaries only. The table records
+every archive also carries the licence texts, `THIRD-PARTY-LICENSES.md` (the
+notices of every statically linked crate and embedded npm package), this README
+and the changelog; 0.3.0's held the two binaries only. The table records
 what was run against the v0.3.0 artifacts; where a cell was not run, it says
 so:
 

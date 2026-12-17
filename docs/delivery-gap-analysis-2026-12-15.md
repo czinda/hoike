@@ -381,14 +381,17 @@ through an HSM on RHEL 9**; the container image can (glibc 2.41 inside), and so
 can a source build. Documented in the README; not otherwise changed.
 
 **C16 — Release artifacts carried no licence text.** 🟡 *(found 2026-12-16,
-fixed the same day)* The v0.3.0 archives held `hoike` and `ahu` only, and the
+fixed 2026-12-17)* The v0.3.0 archives held `hoike` and `ahu` only, and the
 image no licence file at all, though GPL-3.0 §4/§6 convey the licence with the
 object code. Archives now carry `LICENSE`, `LICENSE-APACHE`, `LICENSE-MIT`,
 `README.md` and `CHANGELOG.md` (the packaging step fails without them), and the
 image carries the licence files in `/usr/share/doc/hoike/` (checked by
-`scripts/container-smoke.sh`). Third-party licence notices for statically linked
-dependencies are not yet collected (e.g. with `cargo about`); that is the
-remaining part of this finding.
+`scripts/container-smoke.sh`). `THIRD-PARTY-LICENSES.md` now carries the notices
+for the 307 statically linked Rust crates (`cargo about`, shipped feature set,
+all four targets; cross-checked against `cargo tree` with no difference either
+way) and the 24 npm packages behind the embedded web UI, whose minified bundle
+keeps only React's banner. It ships in every archive and the image, and the
+Security Audit job fails a lockfile change that does not regenerate it.
 
 ### D. Operability — high
 

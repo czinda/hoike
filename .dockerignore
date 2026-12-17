@@ -6,6 +6,7 @@
 !LICENSE
 !LICENSE-APACHE
 !LICENSE-MIT
+!THIRD-PARTY-LICENSES.md
 !crates/
 !crates/**
 !webui/
