@@ -120,7 +120,8 @@ vendor HSMs are not exercised by these tests.
   -algorithm ML-DSA-65` writes the private key in the `both` form of RFC 9881
   §6 — the 32-byte seed and the expanded key together — and Hoike read only
   the bare `seed` form, so the file an operator is most likely to have was
-  refused with `PKCS#8 key malformed: key invalid`. Both forms now load, for
+  refused — on 0.3.0 with `key does not contain a valid ML-DSA-44, ML-DSA-65,
+  or ML-DSA-87 PKCS#8 private key`. Both forms now load, for
   ML-DSA-44, -65 and -87, in batch signing, live nonce signing and the
   `hoike sign --pq-signing-key` path.
   With the `both` form the seed must derive the expanded key stored beside
