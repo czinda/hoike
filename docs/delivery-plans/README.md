@@ -59,7 +59,7 @@ Each plan has a build path and a retire path. "L / S" is build / retire.
 
 | ID | Item | Plan | Issue | Size | Decision needed |
 |---|---|---|---|---|---|
-| R1 | Next release: the ML-DSA key-loading fix is on `main` only | [R-next-release.md](R-next-release.md) | [czinda/hoike#35](https://github.com/czinda/hoike/issues/35) | S | Scope and number; the tag is the owner's |
+| R1 | 0.3.2: the ML-DSA key-loading fix and ML-DSA/RSA seals; version prepared, tag and post-publish checks outstanding | [R-next-release.md](R-next-release.md) | [czinda/hoike#35](https://github.com/czinda/hoike/issues/35) | S | Scope and number; the tag is the owner's |
 
 ## The five open decisions
 

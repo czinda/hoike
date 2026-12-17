@@ -1,6 +1,6 @@
 [package]
 name = "hoike-core"
-version = "0.3.1"
+version = "0.3.2"
 description = "CertID routing, request parsing, and response assembly for hoike"
 license = "GPL-3.0-or-later"
 edition.workspace = true

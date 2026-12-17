@@ -564,7 +564,7 @@ authenticates ML-DSA CRLs OpenSSL signed and rejects an altered one. Kryoptic
 holds ML-DSA keys on a PKCS#11 token and Hoike signs through `CKM_ML_DSA` on
 the same provider path an HSM uses. The first run found a defect: Hoike could
 not load the ML-DSA key file OpenSSL writes by default (RFC 9881 `both`
-form), fixed in 0.3.1. It also showed that no command or configuration can
+form), fixed in 0.3.2. It also showed that no command or configuration can
 produce an ML-DSA CMS seal — seal-key loading is P-256 only — so a `pqc-only`
 deployment still seals with ECDSA. The RHCS 11.0 demonstration itself remains
 unattempted: it needs an RHCS instance.

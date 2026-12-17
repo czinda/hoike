@@ -56,7 +56,7 @@ each ST restates the boundary briefly and refers here for detail.
 | Field | Value |
 |-------|-------|
 | TOE name | **hoike** |
-| TOE version | **0.3.1** (per-crate; reported by `hoike --version` and `ahu --version`) |
+| TOE version | **0.3.2** (per-crate; reported by `hoike --version` and `ahu --version`) |
 | TOE type | OCSP responder (RFC 6960 / 9654 / 9919) with a pre-signed-bundle serving model |
 | Developer | hoike project |
 | Form factor | Rust workspace, 6 crates, two binaries (`hoike`, `ahu`); scale and test coverage change per release — see the CI suites rather than fixed counts |
@@ -64,7 +64,7 @@ each ST restates the boundary briefly and refers here for detail.
 
 > **FPT_IDV_EXT.1.** Closed in 0.3.0. Both binaries wire clap's `version`
 > attribute from `CARGO_PKG_VERSION`, so `hoike --version` and `ahu --version`
-> report `hoike 0.3.1` / `ahu 0.3.1`. Pinned by
+> report `hoike 0.3.2` / `ahu 0.3.2`. Pinned by
 > `crates/hoike-cli/tests/version.rs`, which also fails a partial release bump,
 > and asserted against the published container image by
 > `scripts/container-smoke.sh`.

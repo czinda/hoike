@@ -13,7 +13,7 @@ hoike signs (batch and live nonce); hoike authenticates ML-DSA CRLs OpenSSL
 issued and rejects an altered one; hoike signs through `CKM_ML_DSA` on a
 PKCS#11 token (`tests/crypto_agility.rs:538`, `:817`;
 `tests/pkcs11_kryoptic.rs:164`). The first run found a real defect (RFC 9881
-`both` key encoding), fixed on `main` after the 0.3.1 tag and not yet released
+`both` key encoding), fixed in 0.3.2
 ([R1](R-next-release.md)).
 
 Not established:
