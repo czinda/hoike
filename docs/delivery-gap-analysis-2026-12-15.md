@@ -380,6 +380,9 @@ newer; on RHEL 9, Debian 12 and Ubuntu 22.04 the supported routes are the
 container image or a source build. Lowering it later would mean building the
 `-gnu` targets against older headers (an EL9 build container, or
 `cargo zigbuild` with a `.2.34` target suffix) and editing the gate.
+*Decided 2026-12-17: Red Hat Enterprise Linux is supported from RHEL 10.*
+RHEL 9 is not a supported platform, so the floor needs no lowering for it and
+the RPM work (D2) targets RHEL 10 only.
 
 **C15 — The musl archive cannot sign through PKCS#11.** 🟡 *(found 2026-12-16)*
 It is built with the full feature set, but a static musl binary cannot

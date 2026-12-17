@@ -11,6 +11,15 @@ for what is built versus what is qualified.
 
 ## [Unreleased]
 
+### Changed
+
+- **Red Hat Enterprise Linux is supported from RHEL 10.** RHEL 9 is not a
+  supported platform. This settles what the glibc 2.38 floor of the `-gnu`
+  archives left open: they start on RHEL 10 (glibc 2.39; measured on
+  AlmaLinux 10) and do not start on RHEL 9. PKCS#11 signing from that archive
+  is measured against SoftHSM2, not yet on a RHEL 10 host. The RPM spec
+  targets RHEL 10 and is still unbuilt there. No artifact changes.
+
 ## [0.3.2] — 2026-12-17
 
 Bundle seals in ML-DSA and RSA, ML-DSA signing keys in the encoding OpenSSL

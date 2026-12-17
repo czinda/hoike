@@ -949,9 +949,10 @@ Collected from the sections above, for the person reading this at 3 a.m.:
   cleartext (with a loud warning and an explicit `sslmode=disable` /
   `ssl-mode=DISABLED` opt-out) or fail with a connector-not-implemented error.
   Use a TLS tunnel or a host-local socket until the rustls connector lands.
-- **RHEL 9 package qualification.** `deploy/rpm/hoike.spec` is a reference
-  spec; `deploy/README.md` records that it has not yet been built or installed
-  on a RHEL 9 host.
+- **RHEL package qualification.** Red Hat Enterprise Linux is supported from
+  RHEL 10; RHEL 9 is not a supported platform. `deploy/rpm/hoike.spec` is a
+  reference spec; `deploy/README.md` records that it has not yet been built or
+  installed on a RHEL 10 host.
 - **General PKIX path building.** Seal admission supports exact certificate
   pins or a bounded direct-issued CA profile, not arbitrary intermediate
   chains or policy processing.

@@ -77,8 +77,9 @@ tmpfiles fragments, the Prometheus rules, the Grafana dashboard and a
 configuration template, and splits `ahu` into its own subpackage under
 Apache-2.0 OR MIT.
 
-> **Not qualified.** This spec has not been built with `rpmbuild` or installed
-> on a RHEL 9 host — no RPM toolchain exists in this project's CI. Treat it as
+> **Not qualified.** The spec targets RHEL 10 and later; RHEL 9 is not a
+> supported platform. It has not been built with `rpmbuild` or installed on a
+> RHEL 10 host — no RPM toolchain exists in this project's CI. Treat it as
 > a reviewed starting point: expect to adjust `BuildRequires`, the vendored-
 > dependency policy (Fedora/RHEL packaging normally wants `cargo vendor` or
 > `%cargo_prep`, not a network build), and the `%license` paths. The
