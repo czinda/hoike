@@ -62,6 +62,21 @@ Hardware ML-DSA and vendor HSMs are not exercised by these tests.
 - Interoperability tests against the OpenSSL command line
   (`crates/hoike-sign/tests/crypto_agility.rs`), and a cryptographic
   inventory and gap analysis (`docs/crypto-inventory-2026-12-16.md`).
+- **A glibc floor for the `-gnu` archives, gated in CI.**
+  `scripts/check-glibc-floor.sh` fails a release build whose `hoike` or `ahu`
+  needs a newer glibc than 2.38, counting only strong references (weak ones,
+  such as std's `pidfd_spawnp`, are probed at run time). The floor had been
+  whatever the runner's headers made it. GitHub only: GitLab builds on Debian 13
+  (glibc 2.41), whose floor has not been measured.
+- **`THIRD-PARTY-LICENSES.md`**: the licence texts of the 307 Rust crates the
+  binaries statically link (from `Cargo.lock` via `cargo about`, for the
+  shipped feature set on all four release targets, workspace crates excluded)
+  and the 24 npm packages the embedded web UI is built from (from
+  `webui/package-lock.json`; the minifier strips all but React's banner, so the
+  bundle did not carry them). `scripts/third-party-licenses.sh` regenerates
+  it, and the Security Audit job fails a dependency change that does not.
+- README **Which release artifact**: which archive runs on which distribution,
+  and that the musl build cannot sign through PKCS#11.
 
 ### Changed
 
@@ -78,12 +93,63 @@ Hardware ML-DSA and vendor HSMs are not exercised by these tests.
 - OCSP response verification checks the responder certificate's key type and
   curve against the signature algorithm instead of assuming P-256.
 
+### Fixed
+
+- **Release archives and the container image carry the licence texts.** The
+  0.3.0 archives held `hoike` and `ahu` and nothing else, and the image held
+  no licence text at all — though GPL-3.0 §4 and §6 convey the licence with
+  the object code, and `ahu`'s Apache-2.0 OR MIT grant travels with it too.
+  Archives now add `LICENSE`, `LICENSE-APACHE`, `LICENSE-MIT`,
+  `THIRD-PARTY-LICENSES.md`, `README.md` and `CHANGELOG.md`, and the packaging
+  step fails if any is missing. The image carries the licence files and the
+  notices in `/usr/share/doc/hoike/`, which `scripts/container-smoke.sh` now
+  checks. GitLab's archive carries the same files.
+
+- **Documentation corrected against the running 0.3.0 binaries.** The runbook
+  said `rotation_command` receives the CA label and certificate path — it is
+  run as `sh -c <command>` with no arguments; that the all-CA signing route is
+  `POST /api/admin/sign` — it is `/api/admin/sign/all`; and that any serial in
+  both the CRL and `--good-serials` yields a duplicate entry key — only a
+  serial repeated with different zero-padding does, a byte-identical repeat
+  resolves to revoked. The README's shipped `hoike` size was ~16 MB; the
+  released x86-64 binary is 19.4 MB (default features: 12.9 MB). The runbook's
+  back-out advice now excepts the 0.2.0 release, whose binaries are not
+  qualified to read 0.3.0 state.
+
 ## [0.3.0] — 2026-12-16
+
+### Known issues in the 0.3.0 artifacts
+
+Found by running the published artifacts after release. The tag is immutable;
+what has changed since is under [0.3.1] — the licence gap is fixed, the
+glibc floor stays at 2.38 by decision and is now gated and documented, and the
+musl limitation is documented.
+
+- **The `-gnu` archives need glibc 2.38 or later.** They do not start on
+  RHEL 9, Debian 12 or Ubuntu 22.04 (`version 'GLIBC_2.38' not found`). AWS-LC's
+  C sources, compiled against the runner's glibc 2.39 headers, bind `sscanf`
+  and `strtol` to their C23 `__isoc23_*` variants. They run on RHEL 10,
+  Debian 13 and Ubuntu 24.04.
+- **The musl archive cannot sign through PKCS#11.** It runs anywhere, but a
+  static binary cannot load the vendor module, so a PKCS#11 signer stops at
+  its first pass with `Dynamic loading not supported`. It is fine for edge
+  nodes and file-key signers. There is therefore no 0.3.0 archive that can sign
+  through an HSM on RHEL 9; build from source there.
+- **No licence texts in the archives or the image.** See [0.3.1].
+- The container image is unaffected by the first two: it carries glibc 2.41,
+  and `ghcr.io/czinda/hoike:0.3.0` (also `:0.3` and `:latest`,
+  `sha256:62cd6f4f…`) passed the smoke test and a clean OS vulnerability scan
+  before it was pushed.
+- **An unrecognised `server.mode` is accepted.** Found on 2026-12-17 and not
+  specific to the artifacts: only `signer` and `combined` enable signing, and
+  any other string — a typo of either included — validates and runs
+  serving-only, so a misconfigured signer never produces a generation. Read the
+  `Mode:` line of `hoike check`. Still open (gap analysis C17).
 
 Release-readiness and operability work (phases 1 and 2 of the delivery gap
 analysis). The OCSP data plane's decisions are unchanged: request parsing,
 routing, bundle admission and status selection answer exactly as before. Both
-test suites pass — 342 on default features and 391 with
+test suites pass — 345 on default features and 394 with
 `tls,metrics,pkcs11,dogtag-sync`, up from 333 and 382 by the regression tests
 added below — alongside a clean `cargo clippy --all-features -D warnings`,
 `cargo audit` and `cargo deny`.
@@ -174,8 +240,8 @@ added below — alongside a clean `cargo clippy --all-features -D warnings`,
   process-down, internal errors, an `unauthorized` surge, p99 latency, SHA-1
   CertIDs still arriving, slow signer passes and fleet membership. Each one
   has a promtool unit test that drives the series and asserts it fires, which
-  is better evidence than watching a demo go stale. The 15-panel dashboard
-  uses only metrics `obs.rs` actually emits. Closes D3.
+  is better evidence than watching a demo go stale. The dashboard (twelve
+  graphs in three rows) uses only metrics `obs.rs` actually emits. Closes D3.
 - **`deploy-assets` CI job** (both pipelines): `promtool check rules`,
   `promtool test rules`, the dashboard's PromQL parsed as rules, and — on
   GitHub — `systemd-analyze verify` plus a sandbox-exposure threshold, so

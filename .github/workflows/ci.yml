@@ -262,6 +262,17 @@ jobs:
             exit 1
           fi
 
+      # The floor decides which distributions can run a -gnu archive, and it
+      # follows the build host's glibc headers rather than the code: v0.3.0
+      # shipped needing 2.38 without anyone choosing that. Changing it is a
+      # deliberate edit here and in README.md "Which release artifact".
+      - name: Check the glibc floor
+        if: endsWith(matrix.target, '-linux-gnu')
+        run: |
+          scripts/check-glibc-floor.sh 2.38 \
+            "target/${{ matrix.target }}/release/hoike" \
+            "target/${{ matrix.target }}/release/ahu"
+
       - name: Package
         run: |
           set -euo pipefail
@@ -271,7 +282,18 @@ jobs:
           mkdir -p dist
           cp "target/${{ matrix.target }}/release/hoike" dist/
           cp "target/${{ matrix.target }}/release/ahu" dist/
-          tar -C dist -czf "${ARCHIVE}" hoike ahu
+          # GPL-3.0 §4 and §6 convey the licence text with the object code,
+          # ahu's Apache-2.0 OR MIT grant travels with it too, and the
+          # statically linked crates' licences require their notices in binary
+          # distributions. The 0.3.0 archives carried the two binaries and
+          # nothing else.
+          DOCS="LICENSE LICENSE-APACHE LICENSE-MIT THIRD-PARTY-LICENSES.md README.md CHANGELOG.md"
+          cp $DOCS dist/
+          tar -C dist -czf "${ARCHIVE}" hoike ahu $DOCS
+          listed="$(tar -tzf "${ARCHIVE}")"
+          for f in hoike ahu $DOCS; do
+            grep -qxF -- "$f" <<<"$listed" || { echo "::error::${ARCHIVE} is missing $f"; exit 1; }
+          done
           if command -v sha256sum &>/dev/null; then
             sha256sum "${ARCHIVE}" > "${ARCHIVE}.sha256"
           else
@@ -560,3 +582,21 @@ jobs:
       # so drift there matters.
       - name: Run cargo-deny
         run: cargo deny check licenses bans sources
+      # THIRD-PARTY-LICENSES.md ships in every archive and the image. A
+      # dependency change that does not regenerate it fails here, not in a
+      # release. cargo-about is pinned: another version may render the same
+      # tree differently.
+      - name: Install cargo-about
+        run: cargo install cargo-about@0.9.3 --locked --features cli
+      # The notices also cover the web UI's npm packages, read from the
+      # installed tree, so the lockfile's packages must be installed.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: webui/package-lock.json
+      - name: Check third-party licence notices
+        run: |
+          cargo fetch --locked
+          (cd webui && npm ci --no-audit --no-fund --ignore-scripts)
+          scripts/third-party-licenses.sh --check

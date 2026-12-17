@@ -3,6 +3,10 @@
 !Cargo.toml
 !Cargo.lock
 !rust-toolchain.toml
+!LICENSE
+!LICENSE-APACHE
+!LICENSE-MIT
+!THIRD-PARTY-LICENSES.md
 !crates/
 !crates/**
 !webui/

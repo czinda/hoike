@@ -52,6 +52,11 @@ FROM gcr.io/distroless/cc-debian13:nonroot
 
 COPY --from=builder /build/target/release/hoike /usr/local/bin/hoike
 COPY --from=builder /build/target/release/ahu /usr/local/bin/ahu
+# Licence texts travel with the object code (GPL-3.0 §4/§6; ahu is
+# Apache-2.0 OR MIT), as do the statically linked crates' notices.
+# /usr/share/doc/<package> is where distroless keeps its own packages'
+# copyright files.
+COPY LICENSE LICENSE-APACHE LICENSE-MIT THIRD-PARTY-LICENSES.md /usr/share/doc/hoike/
 
 # 2560 OCSP data plane. Management listeners (server.admin_listen,
 # server.metrics_listen) are operator-chosen and deliberately not exposed
