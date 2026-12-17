@@ -420,7 +420,8 @@ jobs:
   # checksum — is a PKCS#11 token with ML-DSA. OpenSSL generates the keys and
   # verifies every response; Kryoptic holds ML-DSA-44/65/87 keys and signs
   # through the same provider path an HSM deployment uses. The REQUIRE
-  # variables turn a skip into a failure.
+  # variables turn a skip into a failure. Kryoptic links the system libcrypto
+  # and libsqlite3, hence their -dev packages below.
   pqc:
     name: ML-DSA interop (OpenSSL 3.5, Kryoptic)
     runs-on: ubuntu-latest
@@ -436,7 +437,7 @@ jobs:
           apt-get update
           apt-get install -y --no-install-recommends \
             ca-certificates curl git build-essential cmake pkg-config \
-            openssl libssl-dev clang libclang-dev
+            openssl libssl-dev libsqlite3-dev clang libclang-dev
           openssl version
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@master
