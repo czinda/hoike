@@ -407,12 +407,33 @@ pub fn sign_ca_scope(
         other => return Err(format!("unknown completeness: {other}")),
     };
 
+    // Cryptographic policy applies to every key backend, before any key is
+    // touched: an algorithm the administrator has ruled out is never used.
+    let policy =
+        crate::crypto::policy_from_config(&config.crypto).map_err(|e| format!("[crypto]: {e}"))?;
+    let algorithm = crate::crypto::signing_algorithm(&ca_config.sig_alg)
+        .map_err(|e| format!("CA '{}': {e}", ca_config.label))?;
+    policy
+        .check_signing_kind(algorithm.signature, algorithm.key)
+        .map_err(|e| format!("CA '{}': sig_alg {}: {e}", ca_config.label, algorithm.name))?;
+    let certid_compat = crate::CertIdCompat::parse(&ca_config.certid_compat)?;
+    if !matches!(certid_compat, crate::CertIdCompat::Sha256Only) {
+        policy
+            .check_certid_digest(crate::crypto::DigestAlgorithm::Sha1)
+            .map_err(|e| {
+                format!(
+                    "CA '{}': certid_compat = \"{}\": {e} (use certid_compat = \"sha256\")",
+                    ca_config.label, ca_config.certid_compat
+                )
+            })?;
+    }
+
     let gen_config = GenerationConfig {
         producer_id: COMBINED_PRODUCER_ID.into(),
         epoch,
         validity_secs: ca_config.validity_secs,
         jitter_secs: ca_config.jitter_secs,
-        certid_compat: crate::CertIdCompat::parse(&ca_config.certid_compat)?,
+        certid_compat,
         completeness,
         archive_cutoff_secs: ca_config.archive_cutoff_secs,
         ..Default::default()
@@ -420,7 +441,7 @@ pub fn sign_ca_scope(
 
     // Also protect on-demand generation against invalid live key/cert replacements.
     if ca_config.nonce_policy == "live" {
-        crate::live::load_live_material(ca_config)?;
+        crate::live::load_live_material_with_policy(ca_config, &policy)?;
     }
     let responder_cert_der = load_responder_cert(ca_config)?;
     let (seal_key, seal_cert_der) = load_seal_materials(ca_config)?;
@@ -433,6 +454,7 @@ pub fn sign_ca_scope(
         &seal_key,
         &seal_cert_der,
         responder_cert_der.as_deref(),
+        &policy,
     )?;
 
     let bundle_id = bundle_id_of(&bundle_bytes)?;
@@ -553,33 +575,128 @@ fn produce_scope_bundle(
     seal_key: &SealKey,
     seal_cert_der: &[u8],
     responder_cert_der: Option<&[u8]>,
+    policy: &crate::crypto::CryptoPolicy,
 ) -> std::result::Result<Vec<u8>, String> {
+    // File-based and PKCS#11 keys of every algorithm sign through the crypto
+    // provider layer: one path for ECDSA P-256/P-384/P-521, RSA PKCS#1 v1.5,
+    // RSASSA-PSS and ML-DSA. A provider never substitutes for another: a
+    // token without a mechanism for the algorithm fails here.
+    let responder_public = responder_cert_der
+        .map(|cert_der| {
+            use der::Decode;
+            let cert = x509_cert::Certificate::from_der(cert_der)
+                .map_err(|e| format!("CA '{}': responder cert: {e}", ca_config.label))?;
+            crate::crypto::PublicKey::from_spki(&cert.tbs_certificate.subject_public_key_info)
+                .map_err(|e| format!("CA '{}': responder cert: {e}", ca_config.label))
+        })
+        .transpose()?;
+    let provider_signer = match &ca_config.signing_key {
+        Some(hoike_core::config::SigningKeyConfig::File { path }) => {
+            let signer = crate::crypto::software_file_signer(path, &ca_config.sig_alg, policy)
+                .map_err(|e| format!("CA '{}': signing key: {e}", ca_config.label))?;
+            info!(
+                ca = ca_config.label,
+                key = %path.display(),
+                alg = %ca_config.sig_alg,
+                provider = signer.provider_name(),
+                policy = %policy.name,
+                "using file-based signing key"
+            );
+            Some(signer)
+        }
+        #[cfg(feature = "pkcs11")]
+        Some(hoike_core::config::SigningKeyConfig::Pkcs11 { .. }) => {
+            let pkcs11_config = resolve_pkcs11_config(ca_config)?;
+            // Public-key candidates beyond what the token exposes: the
+            // delegated responder certificate, or the CA's own key when the
+            // CA signs responses directly. Each is accepted only if a
+            // signature made by the token verifies under it.
+            let algorithm = crate::crypto::signing_algorithm(&ca_config.sig_alg)
+                .map_err(|e| format!("CA '{}': {e}", ca_config.label))?;
+            let mut candidates: Vec<crate::crypto::PublicKey> =
+                responder_public.iter().cloned().collect();
+            if let Ok(ca_key) =
+                crate::crypto::PublicKey::new(algorithm.key, ca.issuer_key_bytes.clone())
+            {
+                candidates.push(ca_key);
+            }
+            let signer = crate::crypto::pkcs11_signer(
+                &pkcs11_config,
+                &ca_config.sig_alg,
+                policy,
+                &candidates,
+            )
+            .map_err(|e| format!("CA '{}': PKCS#11 signing key: {e}", ca_config.label))?;
+            info!(
+                ca = ca_config.label,
+                alg = %ca_config.sig_alg,
+                provider = signer.provider_name(),
+                policy = %policy.name,
+                "using PKCS#11 signing key"
+            );
+            Some(signer)
+        }
+        #[cfg(not(feature = "pkcs11"))]
+        Some(hoike_core::config::SigningKeyConfig::Pkcs11 { .. }) => {
+            return Err(format!(
+                "CA '{}' requires PKCS#11 but hoike was built without 'pkcs11' feature",
+                ca_config.label
+            ));
+        }
+        _ => None,
+    };
+    if let Some(mut signer) = provider_signer {
+        // A delegated responder certificate must certify this very key;
+        // otherwise every response would be unverifiable by relying parties.
+        if responder_public
+            .as_ref()
+            .is_some_and(|certified| certified != signer.public_key())
+        {
+            return Err(format!(
+                "CA '{}': responder_cert does not certify the configured signing key",
+                ca_config.label
+            ));
+        }
+        // F07: prove the OCSP signing key is not the seal key before
+        // producing anything — the same key under different file names is
+        // still rejected.
+        crate::ensure_distinct_from_seal_key(signer.public_key(), seal_key)
+            .map_err(|e| format!("CA '{}': {e}", ca_config.label))?;
+        let sk = seal_key.clone();
+        let sc = seal_cert_der.to_vec();
+        return crate::produce_bundle::<_, crate::crypto::ProviderSignature>(
+            ca,
+            snapshot,
+            gen_config,
+            &mut signer,
+            move |m| crate::create_cms_seal(m, &sk, &sc),
+            responder_cert_der,
+        )
+        .map_err(|e| format!("bundle production failed for {}: {e}", ca_config.label));
+    }
+    if !ca_config.is_legacy_sig_alg() {
+        // No silent substitution: demo keys only implement ECDSA P-256 and
+        // ML-DSA.
+        return Err(format!(
+            "CA '{}': sig_alg '{}' requires a file-based or PKCS#11 signing key",
+            ca_config.label, ca_config.sig_alg
+        ));
+    }
+    const PROVIDER_HANDLED: &str = "file and PKCS#11 keys are handled by the provider path above";
+
     let bundle_bytes = if ca_config.is_ml_dsa() {
         match &ca_config.signing_key {
-            Some(hoike_core::config::SigningKeyConfig::File { path }) => {
-                let mut v =
-                    crate::load_ml_dsa_key(path).map_err(|e| format!("signing key: {e}"))?;
-                if v.algorithm_name() != ca_config.sig_alg {
-                    return Err(format!(
-                        "CA '{}': key is {} but sig_alg is {}",
-                        ca_config.label,
-                        v.algorithm_name(),
-                        ca_config.sig_alg
-                    ));
-                }
-                info!(ca = ca_config.label, key = %path.display(), alg = v.algorithm_name(), "using file-based ML-DSA signing key");
-                let sk = seal_key.clone();
-                let sc = seal_cert_der.to_vec();
-                v.sign_bundle(
-                    ca,
-                    snapshot,
-                    gen_config,
-                    move |m| crate::create_cms_seal(m, &sk, &sc),
-                    responder_cert_der,
-                )
+            Some(
+                hoike_core::config::SigningKeyConfig::File { .. }
+                | hoike_core::config::SigningKeyConfig::Pkcs11 { .. },
+            ) => {
+                unreachable!("{PROVIDER_HANDLED}")
             }
             Some(hoike_core::config::SigningKeyConfig::Demo) => {
-                warn!(ca = ca_config.label, "using demo ML-DSA key — NOT FOR PRODUCTION");
+                warn!(
+                    ca = ca_config.label,
+                    "using demo ML-DSA key — NOT FOR PRODUCTION"
+                );
                 let mut v = crate::MlDsaSignerVariant::demo(&ca_config.sig_alg)
                     .map_err(|e| format!("CA '{}': {e}", ca_config.label))?;
                 let sk = seal_key.clone();
@@ -592,103 +709,27 @@ fn produce_scope_bundle(
                     responder_cert_der,
                 )
             }
-            #[cfg(feature = "pkcs11")]
-            Some(hoike_core::config::SigningKeyConfig::Pkcs11 { .. }) => {
-                let pkcs11_config = resolve_pkcs11_config(ca_config)?;
-                let (param_set, oid) = ml_dsa_pkcs11_params(&ca_config.sig_alg)?;
-                let inner = crate::Pkcs11MlDsaSigner::new(&pkcs11_config, param_set, oid)
-                    .map_err(|e| format!("PKCS#11 ML-DSA init: {e}"))?;
-                let mut bridge = crate::Pkcs11MlDsaSignerBridge::new(inner);
-                let sk = seal_key.clone();
-                let sc = seal_cert_der.to_vec();
-                crate::produce_bundle::<_, crate::Pkcs11MlDsaSignature>(
-                    ca,
-                    snapshot,
-                    gen_config,
-                    &mut bridge,
-                    move |m| {
-                        crate::create_cms_seal(m, &sk, &sc)
-                            .map_err(|e| crate::SignError::Seal(e.to_string()))
-                    },
-                    responder_cert_der,
-                )
-            }
-            #[cfg(not(feature = "pkcs11"))]
-            Some(hoike_core::config::SigningKeyConfig::Pkcs11 { .. }) => {
+            None => {
                 return Err(format!(
-                    "CA '{}' requires PKCS#11 but hoike was built without 'pkcs11' feature",
+                    "CA '{}': no signing_key configured",
                     ca_config.label
                 ));
-            }
-            None => {
-                return Err(format!("CA '{}': no signing_key configured", ca_config.label));
             }
         }
     } else {
         match &ca_config.signing_key {
-            Some(hoike_core::config::SigningKeyConfig::File { path }) => {
-                let mut signing_key = crate::EcdsaP256Signer::new(
-                    crate::load_ecdsa_p256_key(path).map_err(|e| format!("signing key: {e}"))?,
-                );
-                info!(ca = ca_config.label, key = %path.display(), "using file-based signing key");
-                // F07: prove the OCSP signing key is not the seal key before
-                // producing anything — the same key under different file
-                // names is still rejected.
-                crate::ensure_distinct_ecdsa_seal_key::<_, crate::EcdsaSignatureBytes>(
-                    &signing_key,
-                    seal_key,
-                )
-                .map_err(|e| format!("CA '{}': {e}", ca_config.label))?;
-                let sk = seal_key.clone();
-                let sc = seal_cert_der.to_vec();
-                crate::produce_bundle::<_, crate::EcdsaSignatureBytes>(
-                    ca,
-                    snapshot,
-                    gen_config,
-                    &mut signing_key,
-                    move |m| crate::create_cms_seal(m, &sk, &sc),
-                    responder_cert_der,
-                )
-            }
-            #[cfg(feature = "pkcs11")]
-            Some(hoike_core::config::SigningKeyConfig::Pkcs11 { .. }) => {
-                let pkcs11_config = resolve_pkcs11_config(ca_config)?;
-                let inner = crate::Pkcs11Signer::new(&pkcs11_config)
-                    .map_err(|e| format!("PKCS#11 init: {e}"))?;
-                let mut bridge = crate::Pkcs11SignerBridge::new(inner);
-                // F07: the same separation proof through the PKCS#11 bridge —
-                // without exporting the HSM private key or assuming public-key
-                // attributes are readable.
-                crate::ensure_distinct_ecdsa_seal_key::<_, crate::Pkcs11EcdsaSignature>(
-                    &bridge,
-                    seal_key,
-                )
-                .map_err(|e| format!("CA '{}': {e}", ca_config.label))?;
-                let sk = seal_key.clone();
-                let sc = seal_cert_der.to_vec();
-                crate::produce_bundle::<_, crate::Pkcs11EcdsaSignature>(
-                    ca,
-                    snapshot,
-                    gen_config,
-                    &mut bridge,
-                    move |m| {
-                        crate::create_cms_seal(m, &sk, &sc)
-                            .map_err(|e| crate::SignError::Seal(e.to_string()))
-                    },
-                    responder_cert_der,
-                )
-            }
-            #[cfg(not(feature = "pkcs11"))]
-            Some(hoike_core::config::SigningKeyConfig::Pkcs11 { .. }) => {
-                return Err(format!(
-                    "CA '{}' requires PKCS#11 but hoike was built without 'pkcs11' feature",
-                    ca_config.label
-                ));
+            Some(
+                hoike_core::config::SigningKeyConfig::File { .. }
+                | hoike_core::config::SigningKeyConfig::Pkcs11 { .. },
+            ) => {
+                unreachable!("{PROVIDER_HANDLED}")
             }
             Some(hoike_core::config::SigningKeyConfig::Demo) => {
-                warn!(ca = ca_config.label, "using demo signing key — NOT FOR PRODUCTION");
-                let mut signing_key =
-                    crate::EcdsaP256Signer::new(crate::demo_ecdsa_p256_key());
+                warn!(
+                    ca = ca_config.label,
+                    "using demo signing key — NOT FOR PRODUCTION"
+                );
+                let mut signing_key = crate::EcdsaP256Signer::new(crate::demo_ecdsa_p256_key());
                 // F07: even the demo OCSP key must stay distinct from an
                 // explicitly configured seal key.
                 crate::ensure_distinct_ecdsa_seal_key::<_, crate::EcdsaSignatureBytes>(
@@ -708,7 +749,10 @@ fn produce_scope_bundle(
                 )
             }
             None => {
-                return Err(format!("CA '{}': no signing_key configured", ca_config.label));
+                return Err(format!(
+                    "CA '{}': no signing_key configured",
+                    ca_config.label
+                ));
             }
         }
     }
@@ -875,6 +919,55 @@ pub fn load_seal_materials(
     .map_err(|e| format!("CA '{}': {e}", ca_config.label))
 }
 
+/// Validate a CA's PKCS#11 signing key against its token without producing
+/// anything: the token must offer a mechanism for `sig_alg`, the key must be
+/// found, be of the right type, pass an on-token self-test signature, satisfy
+/// `[crypto] policy`, and be the key `responder_cert` certifies when one is
+/// configured. Used by `hoike check` and at `hoike serve` startup so a token
+/// that cannot serve the configuration is reported before the first pass.
+///
+/// `Ok(None)` when the CA's key is not a PKCS#11 key.
+#[cfg(feature = "pkcs11")]
+pub fn probe_pkcs11_signing_key(
+    ca: &CaConfig,
+    crypto: &hoike_core::config::CryptoConfig,
+) -> std::result::Result<Option<crate::crypto::Pkcs11KeyReport>, String> {
+    use der::Decode;
+    if !matches!(
+        ca.signing_key,
+        Some(hoike_core::config::SigningKeyConfig::Pkcs11 { .. })
+    ) {
+        return Ok(None);
+    }
+    let policy = crate::crypto::policy_from_config(crypto).map_err(|e| format!("[crypto]: {e}"))?;
+    let algorithm = crate::crypto::signing_algorithm(&ca.sig_alg).map_err(|e| e.to_string())?;
+    let responder_public = load_responder_cert(ca)?
+        .map(|cert_der| {
+            let cert = x509_cert::Certificate::from_der(&cert_der)
+                .map_err(|e| format!("responder cert: {e}"))?;
+            crate::crypto::PublicKey::from_spki(&cert.tbs_certificate.subject_public_key_info)
+                .map_err(|e| format!("responder cert: {e}"))
+        })
+        .transpose()?;
+    let mut candidates: Vec<crate::crypto::PublicKey> = responder_public.iter().cloned().collect();
+    if let Ok(issuer) = decode_issuer_key(ca)
+        .and_then(|k| crate::crypto::PublicKey::new(algorithm.key, k).map_err(|e| e.to_string()))
+    {
+        candidates.push(issuer);
+    }
+    let pkcs11_config = resolve_pkcs11_config(ca)?;
+    let (signer, report) =
+        crate::crypto::pkcs11_signer_with_report(&pkcs11_config, &ca.sig_alg, &policy, &candidates)
+            .map_err(|e| e.to_string())?;
+    if responder_public
+        .as_ref()
+        .is_some_and(|certified| certified != signer.public_key())
+    {
+        return Err("responder_cert does not certify the PKCS#11 signing key".into());
+    }
+    Ok(Some(report))
+}
+
 /// Resolve a PKCS#11 config from a CA's signing-key config. PIN resolution is
 /// non-interactive: `pin` → `pin_env` → error. (The CLI's one-shot `sign`
 /// command has its own interactive-prompt variant.)
@@ -891,6 +984,7 @@ pub fn resolve_pkcs11_config(
             pin_env,
             key_label,
             key_id,
+            session_pool_size,
         }) => {
             let resolved_pin = resolve_pkcs11_pin_noninteractive(&ca_config.label, pin, pin_env)?;
             Ok(crate::Pkcs11Config {
@@ -910,6 +1004,7 @@ pub fn resolve_pkcs11_config(
                         })
                     })
                     .transpose()?,
+                session_pool_size: session_pool_size.unwrap_or(4),
             })
         }
         _ => Err(format!(

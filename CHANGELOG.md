@@ -9,7 +9,89 @@ qualification or any certification. See
 [`docs/delivery-gap-analysis-2026-12-15.md`](docs/delivery-gap-analysis-2026-12-15.md)
 for what is built versus what is qualified.
 
-## [Unreleased]
+## [0.3.1] — 2026-12-17
+
+Cryptographic agility: more signature algorithms, on file keys and on HSMs.
+The ahu bundle format is unchanged and existing configurations parse
+unchanged. Both test suites pass — 373 on default features and 427 with
+`tls,metrics,pkcs11,dogtag-sync` (the PKCS#11 test against SoftHSM2).
+Hardware ML-DSA and vendor HSMs are not exercised by these tests.
+
+### Added
+
+- **RSA and larger-curve OCSP signing.** `sig_alg` (and `hoike sign
+  --sig-alg`) now accepts `ecdsa-p384`, `ecdsa-p521`,
+  `rsa-pkcs1-sha256|384|512` and `rsa-pss-sha256|384|512` for file-based
+  signing keys, alongside `ecdsa-p256` and ML-DSA. RSA keys from 2048 to 8192
+  bits are accepted. RSASSA-PSS identifiers carry full RFC 4055 parameters.
+  Demo keys remain P-256/ML-DSA only and are refused, not substituted, for
+  the new algorithms.
+- **`hoike check` and `hoike serve` probe PKCS#11 tokens.** For each signing
+  CA with a PKCS#11 key, `hoike check` opens the token, reports the mechanism
+  `sig_alg` will use, locates the key, verifies an on-token self-test
+  signature, applies `[crypto]` policy and confirms `responder_cert`
+  certifies the key; any failure exits 1. `hoike serve` runs the same probe
+  at startup and refuses to start on failure. Mechanism discovery now asks
+  the token only about the mechanisms Hoike can use.
+- **Live nonce signing for every algorithm.** `nonce_policy = "live"` now
+  works with every `sig_alg` on file and PKCS#11 keys (previously ECDSA P-256
+  only), using the same provider path, mechanisms and `[crypto]` policy as
+  batch signing. The demo key stays P-256 only.
+- **PKCS#11 signing for every algorithm.** HSM keys now sign `ecdsa-p384`,
+  `ecdsa-p521`, RSA PKCS#1 v1.5 and RSASSA-PSS as well as `ecdsa-p256` and
+  ML-DSA, through a `pkcs11` crypto provider: signing mechanisms are
+  discovered from the token (combined mechanisms preferred, raw mechanisms
+  with in-process hashing otherwise, an error if neither exists — never a
+  software fallback), keys are found by `key_label` and/or `key_id` with
+  ambiguity rejected, sessions are pooled (`session_pool_size`, default 4)
+  and recovered once after a lost session or stale key handle, and provider
+  open, key load and session recovery are audit-logged. A SoftHSM2-backed
+  test covers ECDSA on three curves and both RSA paddings end to end and
+  runs in CI.
+- **Cryptographic provider layer** (`hoike_sign::crypto`): a central
+  algorithm/OID registry, a `CryptoProvider` trait with opaque key handles
+  and capability reporting, and a software provider. File-key signing for
+  every algorithm, OCSP response verification and CRL authentication now go
+  through it. P-256 signing still uses the same deterministic implementation.
+- **`[crypto]` policy.** Profiles `compatibility` (default), `enterprise`,
+  `high-assurance`, `cnsa-1.0`, `pqc-only`, `cnsa-2.0`, with
+  `minimum_rsa_bits`, `allowed_curves` and `allow_sha1_certid` overrides,
+  enforced on every signing pass before a key is used.
+- **Wider verification.** `ahu verify` and CRL sources accept ECDSA
+  P-384/P-521 and RSASSA-PSS issuers and responders.
+- Interoperability tests against the OpenSSL command line
+  (`crates/hoike-sign/tests/crypto_agility.rs`), and a cryptographic
+  inventory and gap analysis (`docs/crypto-inventory-2026-12-16.md`).
+- **A glibc floor for the `-gnu` archives, gated in CI.**
+  `scripts/check-glibc-floor.sh` fails a release build whose `hoike` or `ahu`
+  needs a newer glibc than 2.38, counting only strong references (weak ones,
+  such as std's `pidfd_spawnp`, are probed at run time). The floor had been
+  whatever the runner's headers made it. GitHub only: GitLab builds on Debian 13
+  (glibc 2.41), whose floor has not been measured.
+- **`THIRD-PARTY-LICENSES.md`**: the licence texts of the 307 Rust crates the
+  binaries statically link (from `Cargo.lock` via `cargo about`, for the
+  shipped feature set on all four release targets, workspace crates excluded)
+  and the 24 npm packages the embedded web UI is built from (from
+  `webui/package-lock.json`; the minifier strips all but React's banner, so the
+  bundle did not carry them). `scripts/third-party-licenses.sh` regenerates
+  it, and the Security Audit job fails a dependency change that does not.
+- README **Which release artifact**: which archive runs on which distribution,
+  and that the musl build cannot sign through PKCS#11.
+
+### Changed
+
+- **PKCS#11 batch signing now establishes the key's public half at load.**
+  The token signs a self-test message and Hoike binds the public key that
+  verifies it (token public-key object, `responder_cert`, or the CA key).
+  A token that exposes no public key for a delegated responder key now needs
+  `responder_cert` configured; previously such a key was used unverified.
+- A file-based signing key whose type does not match `sig_alg`, or a
+  configured `responder_cert` that does not certify the file-based signing
+  key, now fails the signing pass. Previously a mismatched responder
+  certificate was embedded and produced responses relying parties could not
+  verify.
+- OCSP response verification checks the responder certificate's key type and
+  curve against the signature algorithm instead of assuming P-256.
 
 ### Fixed
 
@@ -34,30 +116,12 @@ for what is built versus what is qualified.
   back-out advice now excepts the 0.2.0 release, whose binaries are not
   qualified to read 0.3.0 state.
 
-### Added
-
-- **A glibc floor for the `-gnu` archives, gated in CI.**
-  `scripts/check-glibc-floor.sh` fails a release build whose `hoike` or `ahu`
-  needs a newer glibc than 2.38, counting only strong references (weak ones,
-  such as std's `pidfd_spawnp`, are probed at run time). The floor had been
-  whatever the runner's headers made it. GitHub only: GitLab builds on Debian 13
-  (glibc 2.41), whose floor has not been measured.
-- **`THIRD-PARTY-LICENSES.md`**: the licence texts of the 307 Rust crates the
-  binaries statically link (from `Cargo.lock` via `cargo about`, for the
-  shipped feature set on all four release targets, workspace crates excluded)
-  and the 24 npm packages the embedded web UI is built from (from
-  `webui/package-lock.json`; the minifier strips all but React's banner, so the
-  bundle did not carry them). `scripts/third-party-licenses.sh` regenerates
-  it, and the Security Audit job fails a dependency change that does not.
-- README **Which release artifact**: which archive runs on which distribution,
-  and that the musl build cannot sign through PKCS#11.
-
 ## [0.3.0] — 2026-12-16
 
 ### Known issues in the 0.3.0 artifacts
 
 Found by running the published artifacts after release. The tag is immutable;
-what has changed since is under [Unreleased] — the licence gap is fixed, the
+what has changed since is under [0.3.1] — the licence gap is fixed, the
 glibc floor stays at 2.38 by decision and is now gated and documented, and the
 musl limitation is documented.
 
@@ -71,7 +135,7 @@ musl limitation is documented.
   its first pass with `Dynamic loading not supported`. It is fine for edge
   nodes and file-key signers. There is therefore no 0.3.0 archive that can sign
   through an HSM on RHEL 9; build from source there.
-- **No licence texts in the archives or the image.** See [Unreleased].
+- **No licence texts in the archives or the image.** See [0.3.1].
 - The container image is unaffected by the first two: it carries glibc 2.41,
   and `ghcr.io/czinda/hoike:0.3.0` (also `:0.3` and `:latest`,
   `sha256:62cd6f4f…`) passed the smoke test and a clean OS vulnerability scan

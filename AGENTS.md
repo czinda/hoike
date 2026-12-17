@@ -98,6 +98,25 @@ cargo run --bin hoike -- query --url http://localhost:2560 --serial 0A --issuer-
   auto-detection (`MlDsaSignerVariant`). Dual-algorithm bundles with RFC 6960
   §4.4.7.1 PreferredSignatureAlgorithms negotiation. PKCS#11 ML-DSA via
   CKM_ML_DSA. ML-DSA CMS seals. Bridged via `hoike-sign/src/ml_dsa_bridge.rs`.
+- **Crypto provider layer**: `crates/hoike-sign/src/crypto/` — algorithm/OID
+  registry (`registry.rs`, the only place `sig_alg` names resolve), strict
+  `AlgorithmIdentifier` encode/parse incl. RSASSA-PSS params (`encoding.rs`),
+  `CryptoProvider` trait + opaque `KeyHandle`, `CryptoPolicy` profiles, and the
+  software provider (`p256` for P-256 signing, AWS-LC for RSA / P-384 / P-521 and
+  all classical verification, `ml-dsa`). File-key OCSP signing for every algorithm
+  (`ecdsa-p256|p384|p521`, `rsa-pkcs1-sha*`, `rsa-pss-sha*`, `ml-dsa-*`), OCSP
+  response verification and CRL authentication go through it. `[crypto] policy` is
+  enforced in `sign_ca_scope` for every key backend. PKCS#11 batch signing for
+  every algorithm goes through `crypto/providers/pkcs11.rs` (`Pkcs11Provider`:
+  mechanism discovery, combined-then-raw mechanism choice, session pool with
+  one-shot recovery, public key bound by an on-token self-test signature, no
+  software fallback). `orchestrate::probe_pkcs11_signing_key` runs that validation
+  for `hoike check` and `hoike serve` startup. Live nonce signing (`live.rs::load_live_material_with_policy`)
+  uses `LiveSignerKey::Provider` for every PKCS#11 key and every non-P-256 file
+  key, with the same algorithm and policy as batch signing; `tests/pkcs11_softhsm.rs` runs it against SoftHSM2 and
+  skips when SoftHSM2 is absent unless `HOIKE_REQUIRE_SOFTHSM` is set (CI). New signature algorithms get a
+  registry row and provider support — do not add per-algorithm wrapper types or
+  OID string matches elsewhere.
 - **MmapBundle**: Zero-copy `MAP_PRIVATE` bundle reader in `ahu/src/mmap_bundle.rs`
   for large-scale serving. Binary search directly on mmap'd index region.
 - **Bundle signature verification**: `hoike-sign/src/verify.rs` verifies OCSP
@@ -200,6 +219,14 @@ cargo run --bin hoike -- query --url http://localhost:2560 --serial 0A --issuer-
   the timestamp feed only. The changelog and syncrepl feeds accept the setting but have
   no periodic full-poll backstop — their reconciliation triggers are gap detection,
   feed failure, and migration.
+- **Crypto agility remainder**: demo keys and the dual-algorithm CLI path are
+  still P-256/ML-DSA only via the original bridges (`ecdsa_bridge.rs`,
+  `ml_dsa_bridge.rs`); the demo live key is P-256 only; config validation
+  refuses other algorithms there. The legacy `Pkcs11Signer` bridges in
+  `pkcs11.rs` are no longer used by the signer or live paths. Hardware ML-DSA and vendor HSMs are
+  not exercised by tests (SoftHSM2 has no ML-DSA). CMS seals are P-256 or ML-DSA (the `ahu` verifier knows
+  only those). No OpenSSL provider, no FIPS mode (`FipsStatus` is always
+  `NotValidated`), no Ed25519/Ed448/SLH-DSA. See `docs/crypto-inventory-2026-12-16.md`.
 - **General PKIX path building**: Seal admission supports exact certificate pins or
   a bounded direct-issued CA profile, not arbitrary intermediate chains/policies.
 - **SCVP**: Server-based Certificate Validation Protocol — separate protocol, not planned.

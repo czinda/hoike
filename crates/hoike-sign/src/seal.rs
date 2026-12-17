@@ -338,6 +338,42 @@ where
     Ok(())
 }
 
+impl SealKey {
+    /// The seal key's public half, as SPKI `subjectPublicKey` contents.
+    pub fn public_key_bytes(&self) -> Vec<u8> {
+        use ml_dsa::Keypair;
+        match self {
+            SealKey::EcdsaP256(key) => p256::PublicKey::from(p256::ecdsa::VerifyingKey::from(key))
+                .to_sec1_bytes()
+                .to_vec(),
+            SealKey::MlDsa44(key) => key.verifying_key().encode().to_vec(),
+            SealKey::MlDsa65(key) => key.verifying_key().encode().to_vec(),
+            SealKey::MlDsa87(key) => key.verifying_key().encode().to_vec(),
+        }
+    }
+}
+
+/// Prove an OCSP signing key is not the seal key (F07) when the signer's
+/// public key is known — the provider path, where any algorithm may sign.
+///
+/// Keys of different types cannot be the same key; keys of the same type are
+/// the same key exactly when their public halves are equal. Unlike
+/// [`ensure_distinct_ecdsa_seal_key`] this needs no trial signature, and it
+/// also covers ML-DSA signer / ML-DSA seal pairs.
+pub fn ensure_distinct_from_seal_key(
+    signer_public: &crate::crypto::PublicKey,
+    seal: &SealKey,
+) -> Result<()> {
+    if signer_public.as_bytes() == seal.public_key_bytes().as_slice() {
+        return Err(SignError::Seal(
+            "the OCSP signing key and the seal key are the same key — configure distinct \
+             seal material (ahu spec §2.3)"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Convert raw ECDSA P-256 signature (r || s, 64 bytes) to DER encoding.
 fn ecdsa_raw_to_der(raw: &[u8]) -> Vec<u8> {
     if raw.len() != 64 {

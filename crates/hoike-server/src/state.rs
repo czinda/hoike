@@ -157,7 +157,7 @@ impl AppState {
         if ca.nonce_policy != "live" {
             return Ok(());
         }
-        let live = LiveSignerState::from_config(ca)?;
+        let live = LiveSignerState::from_config_with_crypto(ca, &self.admin.config.crypto)?;
         self.live_signers
             .write()
             .map_err(|e| e.to_string())?
@@ -182,8 +182,20 @@ impl AppState {
 }
 
 impl LiveSignerState {
+    /// Load under the `compatibility` crypto policy.
     pub fn from_config(ca: &hoike_core::config::CaConfig) -> Result<Self, String> {
-        let material = hoike_sign::live::load_live_material(ca)?;
+        Self::from_config_with_crypto(ca, &hoike_core::config::CryptoConfig::default())
+    }
+
+    /// Load the CA's live signing key, enforcing the configured `[crypto]`
+    /// policy on the key and algorithm.
+    pub fn from_config_with_crypto(
+        ca: &hoike_core::config::CaConfig,
+        crypto: &hoike_core::config::CryptoConfig,
+    ) -> Result<Self, String> {
+        let policy =
+            hoike_sign::crypto::policy_from_config(crypto).map_err(|e| format!("[crypto]: {e}"))?;
+        let material = hoike_sign::live::load_live_material_with_policy(ca, &policy)?;
         Ok(Self {
             signer: Mutex::new(material.key),
             responder_key_bytes: material.responder_key_bytes,

@@ -62,7 +62,9 @@ enum Commands {
         /// Include known-good serials from a file (one hex serial per line)
         #[arg(long)]
         good_serials: Option<PathBuf>,
-        /// Signing algorithm: ecdsa-p256 (default), ml-dsa-44, ml-dsa-65, ml-dsa-87
+        /// Signing algorithm: ecdsa-p256 (default), ecdsa-p384, ecdsa-p521,
+        /// rsa-pkcs1-sha{256,384,512}, rsa-pss-sha{256,384,512}, ml-dsa-44,
+        /// ml-dsa-65, ml-dsa-87. RSA and the larger curves need --signing-key.
         #[arg(long, default_value = "ecdsa-p256")]
         sig_alg: String,
         /// Base64-encoded DER issuer name (for correct CertID hashes)
@@ -267,6 +269,23 @@ async fn run_server(config_path: PathBuf) {
     // Recover expired delegated certificates before initial signing or live loading.
     if needs_signing {
         for ca in &config.ca {
+            // Hardware keys: prove the token can serve this configuration
+            // before anything is signed or served.
+            #[cfg(feature = "pkcs11")]
+            match hoike_sign::orchestrate::probe_pkcs11_signing_key(ca, &config.crypto) {
+                Ok(Some(report)) => info!(
+                    ca = ca.label,
+                    token = %report.token,
+                    sig_alg = %ca.sig_alg,
+                    mechanism = %report.mechanism,
+                    "PKCS#11 signing key validated"
+                ),
+                Ok(None) => {}
+                Err(e) => {
+                    eprintln!("PKCS#11 signing key check failed for {}: {e}", ca.label);
+                    std::process::exit(1);
+                }
+            }
             if let Err(e) = prepare_signer_material(ca).await {
                 eprintln!("Signing material preflight failed for {}: {e}", ca.label);
                 std::process::exit(1);
@@ -346,10 +365,11 @@ async fn run_server(config_path: PathBuf) {
 
     // A distinct signer is required for every live CA.
     for ca in config.ca.iter().filter(|ca| ca.nonce_policy == "live") {
-        let live = load_live_signer(ca).unwrap_or_else(|e| {
-            eprintln!("Failed to load live signer for {}: {e}", ca.label);
-            std::process::exit(1);
-        });
+        let live = hoike_server::LiveSignerState::from_config_with_crypto(ca, &config.crypto)
+            .unwrap_or_else(|e| {
+                eprintln!("Failed to load live signer for {}: {e}", ca.label);
+                std::process::exit(1);
+            });
         app_state = app_state.with_live_signer_for(&ca.label, live);
     }
 
@@ -1432,6 +1452,8 @@ fn run_check(config_path: PathBuf) {
         }
     }
 
+    check_pkcs11_keys(&config);
+
     // ── Transport / Trusted Channels (NIAP PPCA v2.1) ──
     // Surface cleartext management and inter-component channels. The OCSP data
     // plane on `server.listen` is intentionally plaintext (responses are
@@ -1452,6 +1474,55 @@ fn run_check(config_path: PathBuf) {
 
     if let Err(e) = check_bundles(&config, &bundle_paths) {
         eprintln!("  Bundle:    FAIL — {e}");
+        std::process::exit(1);
+    }
+}
+
+/// Probe each signing CA's PKCS#11 key on its token: mechanism for the
+/// configured `sig_alg`, key lookup and type, an on-token self-test
+/// signature, `[crypto]` policy, and agreement with `responder_cert`. Any
+/// failure exits 1 — a token that cannot serve the configuration would fail
+/// every signing pass. Makes one signature per key; writes nothing.
+fn check_pkcs11_keys(config: &hoike_core::Config) {
+    use hoike_core::config::SigningKeyConfig;
+    if !config.needs_signing() {
+        return;
+    }
+    let mut failed = false;
+    for ca in &config.ca {
+        if !matches!(ca.signing_key, Some(SigningKeyConfig::Pkcs11 { .. })) {
+            continue;
+        }
+        println!("\n  ── PKCS#11 Signing Key ({}) ──", ca.label);
+        println!("    sig_alg:   {}", ca.sig_alg);
+        #[cfg(feature = "pkcs11")]
+        match hoike_sign::orchestrate::probe_pkcs11_signing_key(ca, &config.crypto) {
+            Ok(Some(report)) => {
+                println!(
+                    "    Token:     {} ({} usable signing mechanisms)",
+                    report.token, report.signing_mechanisms
+                );
+                match report.rsa_bits {
+                    Some(bits) => println!("    Key:       {} ({bits} bits)", report.key_algorithm),
+                    None => println!("    Key:       {}", report.key_algorithm),
+                }
+                println!("    Mechanism: {}", report.mechanism);
+                println!("    Self-test: signature made on the token verified");
+                println!("    Status:    OK");
+            }
+            Ok(None) => {}
+            Err(e) => {
+                eprintln!("    Status:    FAIL — {e}");
+                failed = true;
+            }
+        }
+        #[cfg(not(feature = "pkcs11"))]
+        {
+            eprintln!("    Status:    FAIL — this build has no 'pkcs11' feature");
+            failed = true;
+        }
+    }
+    if failed {
         std::process::exit(1);
     }
 }
@@ -2038,27 +2109,52 @@ fn run_sign(
                 )
             }
         }
+    } else if let Some(key_path) = &signing_key_path {
+        // File-based keys of every algorithm sign through the crypto provider
+        // layer; the key type must match --sig-alg exactly.
+        let mut signer = hoike_sign::crypto::software_file_signer(
+            key_path,
+            &sig_alg,
+            &hoike_sign::crypto::CryptoPolicy::compatibility(),
+        )
+        .unwrap_or_else(|e| {
+            eprintln!("Failed to load signing key: {e}");
+            if matches!(e, hoike_sign::crypto::CryptoError::UnknownAlgorithm(_)) {
+                eprintln!(
+                    "Supported --sig-alg values: {}",
+                    hoike_sign::crypto::registry::signing_algorithm_names().join(", ")
+                );
+            }
+            std::process::exit(1);
+        });
+        // F07: prove the OCSP signing key is not the seal key before
+        // producing anything — the same key under a different file name is
+        // still rejected.
+        hoike_sign::ensure_distinct_from_seal_key(signer.public_key(), &cli_seal_key)
+            .unwrap_or_else(|e| {
+                eprintln!("Seal/OCSP key separation preflight failed: {e}");
+                std::process::exit(1);
+            });
+        info!(
+            ca = ca_label,
+            key = %key_path.display(),
+            alg = %sig_alg,
+            "using file-based signing key"
+        );
+        hoike_sign::produce_bundle::<_, hoike_sign::crypto::ProviderSignature>(
+            &ca, &snapshot, &config, &mut signer, seal_fn, None,
+        )
+    } else if !demo_key {
+        eprintln!(
+            "No signing key provided. Use --signing-key <path> for a PKCS#8 key file, \
+             or --demo-key for testing."
+        );
+        std::process::exit(1);
     } else { match sig_alg.as_str() {
         "ecdsa-p256" => {
-            let signer = if let Some(key_path) = &signing_key_path {
-                let key = hoike_sign::load_ecdsa_p256_key(key_path).unwrap_or_else(|e| {
-                    eprintln!("Failed to load signing key: {e}");
-                    std::process::exit(1);
-                });
-                // F07: prove the OCSP signing key is not the seal key before
-                // producing anything — the same key under a different file
-                // name is still rejected.
-                separation_preflight(&key);
-                key
-            } else if demo_key {
-                warn!("using ephemeral ECDSA demo key — NOT FOR PRODUCTION");
-                let key = hoike_sign::demo_ecdsa_p256_key();
-                separation_preflight(&key);
-                key
-            } else {
-                eprintln!("No signing key provided. Use --signing-key <path> for a PKCS#8 key file, or --demo-key for testing.");
-                std::process::exit(1);
-            };
+            warn!("using ephemeral ECDSA demo key — NOT FOR PRODUCTION");
+            let signer = hoike_sign::demo_ecdsa_p256_key();
+            separation_preflight(&signer);
             hoike_sign::produce_bundle::<_, hoike_sign::EcdsaSignatureBytes>(
                 &ca,
                 &snapshot,
@@ -2069,44 +2165,17 @@ fn run_sign(
             )
         }
         "ml-dsa-44" | "ml-dsa-65" | "ml-dsa-87" => {
-            let mut variant = if let Some(key_path) = &signing_key_path {
-                let v = hoike_sign::load_ml_dsa_key(key_path).unwrap_or_else(|e| {
-                    eprintln!("Failed to load ML-DSA signing key: {e}");
-                    std::process::exit(1);
-                });
-                if v.algorithm_name() != sig_alg {
-                    eprintln!(
-                        "Key algorithm mismatch: key is {} but --sig-alg is {}",
-                        v.algorithm_name(),
-                        sig_alg
-                    );
-                    std::process::exit(1);
-                }
-                info!(
-                    ca = ca_label,
-                    key = %key_path.display(),
-                    alg = v.algorithm_name(),
-                    "using file-based ML-DSA signing key"
-                );
-                v
-            } else if demo_key {
-                warn!("using ephemeral ML-DSA demo key — NOT FOR PRODUCTION");
-                hoike_sign::MlDsaSignerVariant::demo(&sig_alg).unwrap_or_else(|e| {
-                    eprintln!("{e}");
-                    std::process::exit(1);
-                })
-            } else {
-                eprintln!(
-                    "No signing key provided. Use --signing-key <path> for a PKCS#8 key file, \
-                     or --demo-key for testing."
-                );
+            warn!("using ephemeral ML-DSA demo key — NOT FOR PRODUCTION");
+            let mut variant = hoike_sign::MlDsaSignerVariant::demo(&sig_alg).unwrap_or_else(|e| {
+                eprintln!("{e}");
                 std::process::exit(1);
-            };
+            });
             variant.sign_bundle(&ca, &snapshot, &config, seal_fn, None)
         }
         other => {
             eprintln!(
-                "Unknown sig_alg: {other} (expected: ecdsa-p256, ml-dsa-44, ml-dsa-65, ml-dsa-87)"
+                "--demo-key supports ecdsa-p256, ml-dsa-44, ml-dsa-65 and ml-dsa-87, not {other}; \
+                 use --signing-key for RSA and the larger curves"
             );
             std::process::exit(1);
         }

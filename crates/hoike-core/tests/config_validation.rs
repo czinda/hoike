@@ -737,3 +737,157 @@ fn feed_and_backend_defaults_accepted() {
         other => panic!("expected dogtag-sync source, got {other:?}"),
     }
 }
+
+fn crypto_agility_config(crypto: &str, ca_extra: &str, signing: &str) -> Config {
+    parse_config(&format!(
+        r#"
+[server]
+mode = "signer"
+
+[storage]
+bundle_dir = "/tmp/bundles"
+{crypto}
+[[ca]]
+label = "test-ca"
+seal_key = "/etc/hoike/seal-key.p8"
+seal_cert = "/etc/hoike/seal-signer.pem"
+{ca_extra}
+
+[ca.source]
+type = "crl"
+path = "/tmp/test.crl"
+issuer_cert = "/tmp/issuer.pem"
+
+[ca.signing_key]
+{signing}
+"#
+    ))
+}
+
+const FILE_KEY: &str = "type = \"file\"\npath = \"/etc/hoike/ocsp.p8\"";
+
+/// Every registered `sig_alg` validates with a file key; unknown names do not.
+#[test]
+fn sig_alg_accepts_every_registered_algorithm() {
+    for alg in hoike_core::config::SIGNATURE_ALGORITHMS {
+        crypto_agility_config("", &format!("sig_alg = \"{alg}\""), FILE_KEY)
+            .validate_for_mode()
+            .unwrap_or_else(|e| panic!("{alg}: {e}"));
+    }
+    for alg in ["rsa", "ecdsa-p224", "ed25519", "rsa-pss-sha1", "ECDSA-P384"] {
+        let err = crypto_agility_config("", &format!("sig_alg = \"{alg}\""), FILE_KEY)
+            .validate_for_mode()
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("invalid sig_alg"), "{alg}: {err}");
+    }
+}
+
+/// The new classical algorithms sign pre-computed responses with a file key
+/// or a PKCS#11 key, and sign live nonce responses with the same keys. Demo
+/// keys are refused rather than substituted.
+#[test]
+fn new_algorithms_accept_file_and_pkcs11_keys_only() {
+    let pkcs11 = "type = \"pkcs11\"\nmodule = \"/usr/lib/softhsm/libsofthsm2.so\"\nkey_label = \"k\"\nsession_pool_size = 2";
+    for alg in [
+        "ecdsa-p384",
+        "ecdsa-p521",
+        "rsa-pss-sha384",
+        "rsa-pkcs1-sha256",
+    ] {
+        crypto_agility_config("", &format!("sig_alg = \"{alg}\""), pkcs11)
+            .validate_for_mode()
+            .unwrap_or_else(|e| panic!("{alg} with a PKCS#11 key: {e}"));
+        let err = crypto_agility_config("", &format!("sig_alg = \"{alg}\""), "type = \"demo\"")
+            .validate_for_mode()
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("requires a file-based or PKCS#11 signing key"),
+            "{alg}: {err}"
+        );
+        // Live nonce signing follows the same matrix.
+        for signing in [FILE_KEY, pkcs11] {
+            crypto_agility_config(
+                "",
+                &format!("sig_alg = \"{alg}\"\nnonce_policy = \"live\""),
+                signing,
+            )
+            .validate_for_mode()
+            .unwrap_or_else(|e| panic!("{alg} live: {e}"));
+        }
+    }
+    crypto_agility_config(
+        "",
+        "sig_alg = \"ml-dsa-65\"\nnonce_policy = \"live\"",
+        pkcs11,
+    )
+    .validate_for_mode()
+    .unwrap();
+    let err = crypto_agility_config(
+        "",
+        "sig_alg = \"ml-dsa-65\"\nnonce_policy = \"live\"",
+        "type = \"demo\"",
+    )
+    .validate_for_mode()
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("demo live key is ecdsa-p256 only"), "{err}");
+    let err = crypto_agility_config(
+        "",
+        "",
+        "type = \"pkcs11\"\nmodule = \"/m.so\"\nkey_label = \"k\"\nsession_pool_size = 0",
+    )
+    .validate_for_mode()
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err.contains("session_pool_size must be at least 1"),
+        "{err}"
+    );
+}
+
+/// `[crypto]` is optional and defaults to the compatibility profile; unknown
+/// profiles, curves and fields are rejected.
+#[test]
+fn crypto_policy_section_is_validated() {
+    let config = crypto_agility_config("", "", FILE_KEY);
+    assert_eq!(config.crypto.policy, "compatibility");
+    config.validate_for_mode().unwrap();
+
+    for profile in hoike_core::config::CRYPTO_POLICY_PROFILES {
+        crypto_agility_config(&format!("[crypto]\npolicy = \"{profile}\"\n"), "", FILE_KEY)
+            .validate_for_mode()
+            .unwrap_or_else(|e| panic!("{profile}: {e}"));
+    }
+    let custom = crypto_agility_config(
+        "[crypto]\npolicy = \"enterprise\"\nminimum_rsa_bits = 4096\nallowed_curves = [\"p384\", \"p521\"]\nallow_sha1_certid = false\n",
+        "",
+        FILE_KEY,
+    );
+    custom.validate_for_mode().unwrap();
+    assert_eq!(custom.crypto.minimum_rsa_bits, Some(4096));
+
+    let err = crypto_agility_config("[crypto]\npolicy = \"fips\"\n", "", FILE_KEY)
+        .validate_for_mode()
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("not a known profile"), "{err}");
+    let err = crypto_agility_config("[crypto]\nallowed_curves = [\"p224\"]\n", "", FILE_KEY)
+        .validate_for_mode()
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("unknown curve"), "{err}");
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(
+        &path,
+        "[server]\n[storage]\nbundle_dir = \"/tmp/b\"\n[crypto]\nallow_software_fallback = true\n",
+    )
+    .unwrap();
+    assert!(
+        Config::from_file(&path).is_err(),
+        "unknown [crypto] keys are rejected"
+    );
+}
