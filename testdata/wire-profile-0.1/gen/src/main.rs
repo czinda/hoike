@@ -428,8 +428,24 @@ fn encode_manifest(spec: &BundleSpec, index_digest: [u8; 32], data_digest: [u8; 
     m
 }
 
-/// Assemble the complete bundle file: header | manifest | seal | index | data.
+/// Assemble the complete bundle file, sealed with the fixed P-256 key.
 fn build_bundle(spec: &BundleSpec, key: &SigningKey, cert_der: &[u8]) -> Vec<u8> {
+    build_bundle_with(spec, |manifest| build_seal(manifest, key, cert_der))
+}
+
+/// The manifest octets of `spec` — what a seal is made over.
+fn manifest_of(spec: &BundleSpec) -> Vec<u8> {
+    let mut manifest = Vec::new();
+    build_bundle_with(spec, |m| {
+        manifest = m.to_vec();
+        Vec::new()
+    });
+    manifest
+}
+
+/// Assemble the complete bundle file: header | manifest | seal | index | data.
+/// `seal` is given the manifest octets and returns the seal section.
+fn build_bundle_with(spec: &BundleSpec, seal: impl FnOnce(&[u8]) -> Vec<u8>) -> Vec<u8> {
     // Index records, sorted ascending by (entry_key, discriminator); data
     // payloads appended in sorted-record order.
     let mut entries = spec.entries.clone();
@@ -458,7 +474,7 @@ fn build_bundle(spec: &BundleSpec, key: &SigningKey, cert_der: &[u8]) -> Vec<u8>
     let data_digest = sha256(&data_section);
 
     let manifest_bytes = encode_manifest(spec, index_digest, data_digest);
-    let seal_bytes = build_seal(&manifest_bytes, key, cert_der);
+    let seal_bytes = seal(&manifest_bytes);
 
     let manifest_offset = 64u64;
     let manifest_length = manifest_bytes.len() as u64;
@@ -503,7 +519,59 @@ fn uuid_string(b: &[u8; 16]) -> String {
     )
 }
 
+/// The bundle of an externally sealed vector: one entry, like the minimal
+/// vector, with its own bundle id and preimages. `id` is the last octet of
+/// the bundle id (3 and up; 1 and 2 are the P-256 vectors).
+fn sealed_spec(id: u8) -> BundleSpec {
+    BundleSpec {
+        bundle_id: [
+            0x01, 0x93, 0x9f, 0x6e, 0xb0, 0x00, 0x70, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, id,
+        ],
+        entries: vec![Entry {
+            entry_key: sha256(b"wire-profile-0.1/sealed/certid"),
+            discriminator: 0,
+            payload: b"wire-profile-0.1/sealed/response".to_vec(),
+        }],
+    }
+}
+
+/// `manifest <id> <out>` writes the manifest octets of an externally sealed
+/// vector; `assemble <id> <seal.der> <out.ahu>` wraps a seal made over them
+/// by another implementation (OpenSSL — see README.md) into the container.
+/// The generator itself signs with P-256 only; RSA and ML-DSA seals come
+/// from a signer that shares no code with the reader under test.
+fn external(args: &[String]) {
+    let id: u8 = args[1].parse().expect("bundle id octet");
+    assert!(id >= 3, "ids 1 and 2 are the P-256 vectors");
+    let spec = sealed_spec(id);
+    match args[0].as_str() {
+        "manifest" => {
+            let manifest = manifest_of(&spec);
+            std::fs::write(&args[2], &manifest).expect("write manifest");
+            println!("bundle_id        : {}", uuid_string(&spec.bundle_id));
+            println!("manifest sha256  : {}", hex::encode(sha256(&manifest)));
+            println!("manifest length  : {}", manifest.len());
+        }
+        "assemble" => {
+            let seal = std::fs::read(&args[2]).expect("read seal");
+            let bytes = build_bundle_with(&spec, |_| seal.clone());
+            std::fs::write(&args[3], &bytes).expect("write bundle");
+            println!("bundle_id        : {}", uuid_string(&spec.bundle_id));
+            println!("file sha256      : {}", hex::encode(sha256(&bytes)));
+            println!("size             : {}", bytes.len());
+            println!("seal sha256      : {}", hex::encode(sha256(&seal)));
+            println!("seal length      : {}", seal.len());
+        }
+        other => panic!("unknown command {other}: expected manifest or assemble"),
+    }
+}
+
 fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if !args.is_empty() {
+        return external(&args);
+    }
     let key =
         SigningKey::from_bytes((&SEAL_KEY_SEED).into()).expect("fixed scalar is a valid P-256 key");
     let cert_der = build_seal_cert(&key);

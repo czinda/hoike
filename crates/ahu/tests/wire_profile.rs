@@ -10,7 +10,10 @@
 //! * index records sorted lexicographically by `(entry_key, discriminator)`
 //!   with duplicate-pair rejection, discriminator at bytes 46–47;
 //! * detached CMS `SignedData` over `id-data` with the `content-type` and
-//!   `message-digest` signed attributes required.
+//!   `message-digest` signed attributes required;
+//! * the seal algorithms beyond ECDSA P-256 — RSASSA-PSS, RSASSA-PKCS1-v1_5
+//!   and ML-DSA — on seals made by OpenSSL, so the reader is held to another
+//!   implementation's bytes and not only to the workspace's own writer.
 //!
 //! Verification of these immutable vectors uses a fixed test time inside the
 //! recorded seal-certificate window; production clocks stay real.
@@ -26,6 +29,42 @@ const MINIMAL_FULL_SHA256: &str =
 const DUAL_ALGORITHM_SHA256: &str =
     "9803d3feffa6bdbaef12cdd1d0f5e41402bad7866f669e519242158e2a58ea23";
 const SEAL_CERT_SHA256: &str = "64ed217c144a554dd25c7ba0ee86c8968aee3426ba72c90c7b76df5b73d4ea32";
+
+/// Externally sealed vectors: (file, SHA-256, bundle id octet, seal
+/// certificate, seal algorithm, manifest digest, signer key).
+const SEALED_VECTORS: [(&str, &str, u8, &str, &str, &str, &str); 3] = [
+    (
+        "rsa-pss-sealed.ahu",
+        "d6aabc2c206859421e8fb036e0ab92c32a23670642d83844c5fbc71d83128ea1",
+        3,
+        "rsa-seal-cert.der",
+        "rsa-pss-sha384",
+        "sha384",
+        "rsa-3072",
+    ),
+    (
+        "rsa-pkcs1-sealed.ahu",
+        "1df8229ff3a2e15f82d47115af1b74de22ba8a0cee4369885094ceae3b169873",
+        4,
+        "rsa-seal-cert.der",
+        "rsa-pkcs1-sha256",
+        "sha256",
+        "rsa-3072",
+    ),
+    (
+        "ml-dsa-sealed.ahu",
+        "2462fbd62a1e893d8fca6b13d87a3c7e1179b064f2a5ea636f196ef8162b33db",
+        5,
+        "ml-dsa-seal-cert.der",
+        "ml-dsa-87",
+        "sha512",
+        "ml-dsa-87",
+    ),
+];
+const RSA_SEAL_CERT_SHA256: &str =
+    "e92a6b65e53c54be650465a9bce7c804f3242558363edbe81cb2b1d5a1a84091";
+const ML_DSA_SEAL_CERT_SHA256: &str =
+    "03fa6a77a6b7f3604cbfeab0b7f072678782986963db4de33676d408d7d885dc";
 
 fn fixture(name: &str) -> Vec<u8> {
     let path = format!(
@@ -247,6 +286,97 @@ mod seal_verified {
             FIXED_TEST_TIME,
         )
         .unwrap();
+    }
+
+    /// RSA- and ML-DSA-sealed bundles whose seals OpenSSL made: the reader
+    /// names the algorithm, binds the manifest digest to it, and trusts the
+    /// seal under its own certificate only.
+    #[test]
+    fn rsa_and_ml_dsa_sealed_vectors_verify() {
+        use uuid::Uuid;
+
+        assert_eq!(
+            hex_sha256(&fixture("rsa-seal-cert.der")),
+            RSA_SEAL_CERT_SHA256
+        );
+        assert_eq!(
+            hex_sha256(&fixture("ml-dsa-seal-cert.der")),
+            ML_DSA_SEAL_CERT_SHA256
+        );
+        let p256_cert = fixture("seal-cert.der");
+
+        for (file, sha256, id, cert, algorithm, digest, signer_key) in SEALED_VECTORS {
+            let bytes = fixture(file);
+            assert_eq!(hex_sha256(&bytes), sha256, "{file}");
+            let bundle = ahu::Bundle::from_bytes(&bytes).unwrap();
+            assert_eq!(
+                (bundle.header.format_major, bundle.header.format_minor),
+                (0, 1),
+                "{file}: a new seal algorithm is not a new format version"
+            );
+            assert_eq!(
+                bundle.manifest.bundle_id,
+                Uuid::parse_str(&format!("01939f6e-b000-7000-8000-00000000000{id}")).unwrap()
+            );
+            assert_eq!(bundle.manifest.entry_count, 1);
+            ahu::verify_structure(&bundle).unwrap();
+            assert_eq!(
+                bundle
+                    .lookup(&sha256_of(b"wire-profile-0.1/sealed/certid"))
+                    .unwrap_or_else(|| panic!("{file}: entry not found")),
+                b"wire-profile-0.1/sealed/response".as_slice()
+            );
+
+            let cert = fixture(cert);
+            let seal = ahu::verify_seal_with_pins(
+                &bundle.manifest_bytes,
+                &bundle.seal_bytes,
+                std::slice::from_ref(&cert),
+                FIXED_TEST_TIME,
+            )
+            .unwrap_or_else(|e| panic!("{file}: {e}"));
+            assert_eq!(seal.signature_algorithm, algorithm, "{file}");
+            assert_eq!(seal.digest_algorithm, digest, "{file}");
+            assert_eq!(seal.signer_key, signer_key, "{file}");
+            assert_eq!(seal.signer_sha256, hex_sha256(&cert), "{file}");
+
+            // Another pinned signer does not authenticate it …
+            assert!(
+                ahu::verify_seal_with_pins(
+                    &bundle.manifest_bytes,
+                    &bundle.seal_bytes,
+                    std::slice::from_ref(&p256_cert),
+                    FIXED_TEST_TIME,
+                )
+                .is_err(),
+                "{file}: verified under the P-256 vector's certificate"
+            );
+            // … the seal covers every manifest octet …
+            let mut manifest = bundle.manifest_bytes.clone();
+            *manifest.last_mut().unwrap() ^= 1;
+            assert!(
+                ahu::verify_seal(&manifest, &bundle.seal_bytes).is_err(),
+                "{file}: verified over a changed manifest"
+            );
+            // … and every signature octet.
+            let mut seal_bytes = bundle.seal_bytes.clone();
+            *seal_bytes.last_mut().unwrap() ^= 1;
+            assert!(
+                ahu::verify_seal(&bundle.manifest_bytes, &seal_bytes).is_err(),
+                "{file}: verified with a changed signature"
+            );
+            // The certificate window is enforced for every key type.
+            assert!(
+                ahu::verify_seal_with_pins(
+                    &bundle.manifest_bytes,
+                    &bundle.seal_bytes,
+                    std::slice::from_ref(&cert),
+                    2_200_000_001,
+                )
+                .is_err(),
+                "{file}: verified after the seal certificate expired"
+            );
+        }
     }
 
     #[test]

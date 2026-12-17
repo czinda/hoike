@@ -16,9 +16,11 @@ tests that consume these files are `crates/ahu/tests/wire_profile.rs`.
   order manifest, seal, index, data.
 - Manifest is deterministic CBOR (RFC 8949 §4.2).
 - Seal is a detached CMS `SignedData` (RFC 5652) over `id-data`
-  (1.2.840.113549.1.7.1), `eContent` absent, one SignerInfo, SHA-256 digest,
-  exactly one `content-type` signed attribute (value `id-data`) and one
-  `message-digest` signed attribute (SHA-256 of the manifest octets).
+  (1.2.840.113549.1.7.1), `eContent` absent, one SignerInfo, exactly one
+  `content-type` signed attribute (value `id-data`) and one `message-digest`
+  signed attribute (the signer's digest of the manifest octets). The seal
+  algorithm fixes the digest: SHA-256 for ECDSA P-256, the named SHA-2 digest
+  for RSA, SHA-512 for ML-DSA (spec §2.3.1).
 - Index records are 48 bytes: `entry_key[32] data_offset u64 data_length u32
   flags u16 discriminator u16`, all big-endian, sorted ascending by
   `(entry_key, discriminator)`; duplicate pairs are invalid. The
@@ -31,6 +33,11 @@ tests that consume these files are `crates/ahu/tests/wire_profile.rs`.
 | `minimal-full.ahu` | `3233a3e72fe2b2fe340c4d0b6a6c795e77bb6fb09f2e67ff3b7a339c3f57b93c` |
 | `dual-algorithm.ahu` | `9803d3feffa6bdbaef12cdd1d0f5e41402bad7866f669e519242158e2a58ea23` |
 | `seal-cert.der` | `64ed217c144a554dd25c7ba0ee86c8968aee3426ba72c90c7b76df5b73d4ea32` |
+| `rsa-pss-sealed.ahu` | `d6aabc2c206859421e8fb036e0ab92c32a23670642d83844c5fbc71d83128ea1` |
+| `rsa-pkcs1-sealed.ahu` | `1df8229ff3a2e15f82d47115af1b74de22ba8a0cee4369885094ceae3b169873` |
+| `rsa-seal-cert.der` | `e92a6b65e53c54be650465a9bce7c804f3242558363edbe81cb2b1d5a1a84091` |
+| `ml-dsa-sealed.ahu` | `2462fbd62a1e893d8fca6b13d87a3c7e1179b064f2a5ea636f196ef8162b33db` |
+| `ml-dsa-seal-cert.der` | `03fa6a77a6b7f3604cbfeab0b7f072678782986963db4de33676d408d7d885dc` |
 
 `gen/` is the standalone generator (see below). Payloads in the `.ahu` files
 are documented opaque placeholder octets — the container serves bytes
@@ -143,6 +150,84 @@ payload is a placeholder — the container does not inspect or verify payload
 signatures, and the presence of a defined discriminator value does not imply
 the serving profile advertises that algorithm.
 
+## Externally sealed vectors — RSA and ML-DSA
+
+Three more bundles pin the seal algorithms beyond ECDSA P-256. Each has the
+shape of `minimal-full.ahu` — the same CA scope, window and continuity, one
+entry — with its own bundle id, and a seal **made by OpenSSL 3.5.10**
+(`openssl cms -sign`) rather than by this generator or the workspace: the
+reader's RSA and ML-DSA verification is checked against another
+implementation's bytes.
+
+| File | bundle_id (last octet) | Seal algorithm | Digest | Seal certificate | Size | Seal length |
+|---|---|---|---|---|---|---|
+| `rsa-pss-sealed.ahu` | `…03` | `rsa-pss-sha384` (`id-RSASSA-PSS`; SHA-384, MGF1-SHA-384, salt 48) | SHA-384 | `rsa-seal-cert.der` | 2141 | 1722 |
+| `rsa-pkcs1-sealed.ahu` | `…04` | `rsa-pkcs1-sha256` (signature identifier `rsaEncryption`, RFC 5754 §3.2) | SHA-256 | `rsa-seal-cert.der` | 2073 | 1654 |
+| `ml-dsa-sealed.ahu` | `…05` | `ml-dsa-87` (`id-ml-dsa-87`, pure, empty context) | SHA-512 | `ml-dsa-seal-cert.der` | 12784 | 12365 |
+
+Manifest (275 octets each) SHA-256, in file order:
+`dd18bffe507437f426dc83ad5121a2751d756274ee7d0e33f47458afbb6b7498`,
+`01d6e0b49405f78eca4d9863821ce2cf46b8e9a90df69b750b3f88ecb5ab96a5`,
+`b540c6668465453ef1e9cf1bbeb831fd7461f67be9b6656ca99c9d1687b1d81f`.
+
+Entry: entry_key = SHA-256(`wire-profile-0.1/sealed/certid`), discriminator
+0, payload ASCII `wire-profile-0.1/sealed/response`.
+
+Seal certificates (self-signed, serial 1, the same validity window as
+`seal-cert.der`, critical `keyUsage = digitalSignature`, plus the
+`subjectKeyIdentifier` OpenSSL adds):
+
+| File | Subject / issuer | Public key | Certificate signature |
+|---|---|---|---|
+| `rsa-seal-cert.der` | `CN=hoike-wire-profile-0.1-rsa` | RSA 3072 bits, `rsaEncryption` | `sha256WithRSAEncryption` |
+| `ml-dsa-seal-cert.der` | `CN=hoike-wire-profile-0.1-mldsa` | ML-DSA-87 | ML-DSA-87 |
+
+The seals carry a `signing-time` signed attribute (OpenSSL adds it); the
+reader gives it no meaning. Unlike the P-256 vectors these are **not
+byte-reproducible**: RSASSA-PSS and OpenSSL's ML-DSA signatures are
+randomized, and the private keys were discarded after signing — they exist
+nowhere. The checksums above are what pins them. To make a *new* set (new
+keys, new checksums), with an OpenSSL that has ML-DSA (3.5 or later):
+
+```sh
+GEN="cargo run -q --manifest-path testdata/wire-profile-0.1/gen/Cargo.toml --"
+cat > req.cnf <<'CNF'
+[req]
+distinguished_name = dn
+x509_extensions = seal
+prompt = no
+[dn]
+CN = placeholder
+[seal]
+keyUsage = critical, digitalSignature
+CNF
+openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out rsa.key
+openssl genpkey -algorithm ML-DSA-87 -out mldsa.key
+for k in rsa mldsa; do
+  openssl req -x509 -new -config req.cnf -key $k.key \
+    -subj "/CN=hoike-wire-profile-0.1-$k" -set_serial 1 \
+    -not_before 20231114221320Z -not_after 20390918230640Z \
+    -outform DER -out $k-cert.der
+  openssl x509 -inform DER -in $k-cert.der -out $k-cert.pem
+done
+$GEN manifest 3 m3.bin; $GEN manifest 4 m4.bin; $GEN manifest 5 m5.bin
+openssl cms -sign -binary -in m3.bin -signer rsa-cert.pem -inkey rsa.key \
+  -md sha384 -nosmimecap -keyopt rsa_padding_mode:pss \
+  -keyopt rsa_pss_saltlen:digest -outform DER -out s3.der
+openssl cms -sign -binary -in m4.bin -signer rsa-cert.pem -inkey rsa.key \
+  -md sha256 -nosmimecap -outform DER -out s4.der
+openssl cms -sign -binary -in m5.bin -signer mldsa-cert.pem -inkey mldsa.key \
+  -md sha512 -nosmimecap -outform DER -out s5.der
+$GEN assemble 3 s3.der testdata/wire-profile-0.1/rsa-pss-sealed.ahu
+$GEN assemble 4 s4.der testdata/wire-profile-0.1/rsa-pkcs1-sealed.ahu
+$GEN assemble 5 s5.der testdata/wire-profile-0.1/ml-dsa-sealed.ahu
+```
+
+`gen manifest <id> <out>` writes the hand-assembled manifest octets for
+bundle id `…<id>`; `gen assemble <id> <seal.der> <out.ahu>` wraps a seal made
+over them into the hand-assembled container. Then update the checksums here
+and in `crates/ahu/tests/wire_profile.rs`.
+
 ## Generation instructions
 
 The vectors are produced by `gen/`, a standalone Cargo package that is
@@ -151,7 +236,8 @@ the `ahu` crate (no `BundleBuilder`, no `Manifest::to_cbor`): every byte —
 header, CBOR manifest, index, data, X.509 seal certificate, and the CMS
 `SignedData` seal — is hand-assembled from the layout documented in
 `ahu-format-spec.md` and RFC 5652. Its only dependencies are SHA-256, P-256
-signing, and hex.
+signing, and hex. (The RSA and ML-DSA seals of the externally sealed vectors
+above are the one part it does not make.)
 
 Regenerate from the repository root:
 
