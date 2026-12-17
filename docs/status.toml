@@ -1,0 +1,373 @@
+# What hoike implements, and what has been qualified.
+#
+# This file is the single source for the status table in README.md
+# (scripts/status-table.py renders it; CI fails when the README is stale).
+#
+#   implemented  the release that first shipped the capability, or "main" when
+#                it is merged and in no release.
+#   qualified    "no"      only this project's own tests exercise it
+#                "partial" run against a real peer or system, with a stated limit
+#                "yes"     run against the system it targets, with recorded
+#                          evidence that a reader can follow
+#   evidence     CI jobs, test files and documents that back the "qualified" value.
+#   tracking     the czinda/hoike issue that would raise the value.
+#
+# Rules (CONTRIBUTING.md): a change that adds a capability adds its record with
+# qualified = "no". Only a change that adds evidence may raise it. There is no
+# value meaning "done".
+
+# ── Serving ──────────────────────────────────────────────────────────────────
+
+[[capability]]
+id = "serve.presigned"
+area = "Serving"
+title = "Pre-signed OCSP over GET and POST with RFC 9919 caching headers"
+implemented = "0.2.0"
+qualified = "partial"
+evidence = ["crates/hoike-server/tests/conformance.rs", "CI: test", "CI: enclave"]
+tracking = 28
+notes = "OpenSSL verifies response files offline. No external client has queried a running server in any gate."
+
+[[capability]]
+id = "serve.multi-ca"
+area = "Serving"
+title = "Multi-CA routing, dual CertID (SHA-256 and SHA-1)"
+implemented = "0.2.0"
+qualified = "no"
+evidence = ["crates/hoike-server/tests/e2e.rs"]
+tracking = 28
+notes = "In-process tests only."
+
+[[capability]]
+id = "serve.nonce-live"
+area = "Serving"
+title = "Live nonce signing (`nonce_policy = \"live\"`)"
+implemented = "0.2.0"
+qualified = "partial"
+evidence = ["crates/hoike-sign/tests/crypto_agility.rs", "CI: test", "CI: pqc"]
+tracking = 28
+notes = "OpenSSL verifies live-signed responses. No client matrix."
+
+[[capability]]
+id = "serve.nonce-forward"
+area = "Serving"
+title = "Forwarding to an upstream responder (`nonce_policy = \"forward\"`)"
+implemented = "0.2.0"
+qualified = "no"
+evidence = ["crates/hoike-server/tests/forward_tls.rs"]
+notes = "Tested against an in-process upstream only."
+
+[[capability]]
+id = "serve.performance"
+area = "Serving"
+title = "Capacity at scale"
+implemented = "0.2.0"
+qualified = "no"
+evidence = ["docs/operations.md §12 (single-host sizing anchors)"]
+tracking = 31
+notes = "No benchmark, load test or memory-per-entry figure."
+
+# ── Bundle format and admission ──────────────────────────────────────────────
+
+[[capability]]
+id = "ahu.format"
+area = "Bundles"
+title = "`ahu` bundle format: read, write, verify, inspect"
+implemented = "0.2.0"
+qualified = "partial"
+evidence = ["testdata/wire-profile-0.1/", "crates/ahu/tests/"]
+notes = "Golden vectors pin the wire form. No second implementation of the format exists."
+
+[[capability]]
+id = "ahu.seal-p256"
+area = "Bundles"
+title = "CMS seal, ECDSA P-256"
+implemented = "0.2.0"
+qualified = "partial"
+evidence = ["testdata/wire-profile-0.1/", "CI: enclave"]
+notes = "Verified across the 0.3.0 release and `main` in both directions."
+
+[[capability]]
+id = "ahu.seal-mldsa-rsa"
+area = "Bundles"
+title = "CMS seal, ML-DSA-44/65/87 and RSA"
+implemented = "main"
+qualified = "partial"
+evidence = ["testdata/wire-profile-0.1/ (seals made by OpenSSL)", "CI: pqc"]
+tracking = 30
+notes = "File keys only; no seal key on a PKCS#11 token."
+
+[[capability]]
+id = "ahu.delta-read"
+area = "Bundles"
+title = "Delta bundles: `ahu apply`, `ahu diff`"
+implemented = "0.2.0"
+qualified = "no"
+evidence = ["crates/ahu/src/ops.rs (unit tests)"]
+tracking = 17
+notes = "Reader side only. Nothing hoike produces is a delta, and the server refuses to serve one."
+
+[[capability]]
+id = "admission.anti-rollback"
+area = "Bundles"
+title = "Fail-closed admission, anti-rollback state, enclave import"
+implemented = "0.2.0"
+qualified = "partial"
+evidence = ["crates/hoike-core/tests/anti_rollback.rs", "crates/hoike-core/tests/installation.rs", "CI: enclave", "CI: platform"]
+tracking = 27
+notes = "Injected write failures are tested. Process death and power loss are not."
+
+# ── Signing ──────────────────────────────────────────────────────────────────
+
+[[capability]]
+id = "sign.file-classical"
+area = "Signing"
+title = "File keys: ECDSA P-256/P-384/P-521, RSA PKCS#1 and PSS"
+implemented = "0.3.1"
+qualified = "partial"
+evidence = ["crates/hoike-sign/tests/crypto_agility.rs", "CI: test"]
+notes = "OpenSSL verifies every algorithm. P-256 alone since 0.2.0."
+
+[[capability]]
+id = "sign.file-mldsa"
+area = "Signing"
+title = "File keys: ML-DSA-44/65/87"
+implemented = "0.2.0"
+qualified = "partial"
+evidence = ["crates/hoike-sign/tests/crypto_agility.rs", "CI: pqc"]
+tracking = 29
+notes = "Verified by OpenSSL 3.5 only. Key files in OpenSSL's default encoding load on `main`, not in 0.3.1."
+
+[[capability]]
+id = "sign.pkcs11-classical"
+area = "Signing"
+title = "PKCS#11 keys: ECDSA and RSA"
+implemented = "0.3.1"
+qualified = "partial"
+evidence = ["crates/hoike-sign/tests/pkcs11_softhsm.rs", "crates/hoike-sign/tests/pkcs11_kryoptic.rs", "CI: test", "CI: pqc"]
+tracking = 26
+notes = "SoftHSM2 and Kryoptic — software tokens. No hardware HSM."
+
+[[capability]]
+id = "sign.pkcs11-mldsa"
+area = "Signing"
+title = "PKCS#11 keys: ML-DSA"
+implemented = "0.3.1"
+qualified = "partial"
+evidence = ["crates/hoike-sign/tests/pkcs11_kryoptic.rs", "CI: pqc"]
+tracking = 26
+notes = "Kryoptic only (`main`). No vendor HSM with ML-DSA."
+
+[[capability]]
+id = "sign.delegated"
+area = "Signing"
+title = "Delegated responder certificate, key-rotation monitoring"
+implemented = "0.2.0"
+qualified = "no"
+evidence = ["crates/hoike-server/tests/e2e.rs"]
+tracking = 28
+notes = "No relying-party client has validated a delegated chain in any gate."
+
+[[capability]]
+id = "sign.crypto-policy"
+area = "Signing"
+title = "`[crypto]` policy profiles"
+implemented = "0.3.1"
+qualified = "no"
+evidence = ["crates/hoike-sign/tests/crypto_agility.rs"]
+tracking = 14
+notes = "`hoike check` does not apply the policy to file signing keys."
+
+[[capability]]
+id = "sign.batching"
+area = "Signing"
+title = "Response batching (`bucket_size`)"
+implemented = "0.2.0"
+qualified = "no"
+evidence = ["crates/hoike-sign/examples/bench_batching.rs"]
+tracking = 22
+notes = "Library support only: no configuration key, and no published size curve."
+
+# ── Revocation sources ───────────────────────────────────────────────────────
+
+[[capability]]
+id = "source.crl"
+area = "Sources"
+title = "CRL file source"
+implemented = "0.2.0"
+qualified = "partial"
+evidence = ["crates/hoike-sign/tests/crypto_agility.rs", "CI: test", "CI: pqc"]
+tracking = 19
+notes = "Authenticates CRLs issued by OpenSSL. Reads a local file; does not fetch a URL."
+
+[[capability]]
+id = "source.feed-changelog"
+area = "Sources"
+title = "389 DS retro changelog feed"
+implemented = "0.3.0"
+qualified = "no"
+evidence = ["crates/hoike-sign/src/dogtag_sync.rs (unit tests, synthetic entries)"]
+tracking = 24
+notes = "Never run against a directory server."
+
+[[capability]]
+id = "source.feed-timestamp"
+area = "Sources"
+title = "389 DS `modifyTimestamp` feed"
+implemented = "0.3.0"
+qualified = "no"
+evidence = ["crates/hoike-sign/src/dogtag_sync.rs (unit tests, synthetic entries)"]
+tracking = 24
+notes = "Never run against a directory server."
+
+[[capability]]
+id = "source.feed-syncrepl"
+area = "Sources"
+title = "389 DS syncrepl (RFC 4533) feed"
+implemented = "0.2.0"
+qualified = "no"
+evidence = ["crates/hoike-sign/src/dogtag_sync.rs (unit tests, synthetic entries)"]
+tracking = 24
+notes = "Never run against a directory server."
+
+[[capability]]
+id = "source.feed-fullpoll"
+area = "Sources"
+title = "389 DS full-poll feed"
+implemented = "0.3.0"
+qualified = "no"
+evidence = ["crates/hoike-sign/src/dogtag_sync.rs (unit tests, synthetic entries)"]
+tracking = 24
+notes = "Never run against a directory server."
+
+[[capability]]
+id = "mirror.sqlite"
+area = "Sources"
+title = "SQL issuance mirror: SQLite"
+implemented = "0.3.0"
+qualified = "partial"
+evidence = ["crates/hoike-sign/src/mirror/sqlite.rs (tests)", "CI: test"]
+tracking = 27
+notes = "A real, bundled SQLite. Power-loss behaviour is untested."
+
+[[capability]]
+id = "mirror.postgres"
+area = "Sources"
+title = "SQL issuance mirror: PostgreSQL"
+implemented = "0.3.0"
+qualified = "partial"
+evidence = ["CI: sql-mirrors (PostgreSQL 14, 17)"]
+tracking = 25
+notes = "Live servers on `main`, cleartext only. No TLS connector."
+
+[[capability]]
+id = "mirror.mariadb"
+area = "Sources"
+title = "SQL issuance mirror: MariaDB"
+implemented = "0.3.0"
+qualified = "partial"
+evidence = ["CI: sql-mirrors (MariaDB 10.11, 11.4)"]
+tracking = 25
+notes = "Live servers on `main`, cleartext only. No TLS connector."
+
+# ── Fleet ────────────────────────────────────────────────────────────────────
+
+[[capability]]
+id = "gossip.view"
+area = "Fleet"
+title = "Gossip membership, signed generation announcements, fleet view"
+implemented = "0.2.0"
+qualified = "no"
+evidence = ["crates/hoike-server/tests/gossip_announcements.rs", "crates/hoike-cli/tests/gossip_startup.rs"]
+tracking = 21
+notes = "Loopback tests. An announcement is recorded; nothing is fetched. Channel not encrypted."
+
+[[capability]]
+id = "signer.failover"
+area = "Fleet"
+title = "Signer exclusion and failover"
+implemented = "0.2.0"
+qualified = "no"
+evidence = ["crates/hoike-core/tests/state_lock.rs"]
+tracking = 20
+notes = "A single-host file lock. No election, no fencing; failover is manual and has no written procedure."
+
+# ── Management ───────────────────────────────────────────────────────────────
+
+[[capability]]
+id = "admin.api"
+area = "Management"
+title = "Admin API: status, on-demand signing, bundle tooling, serials queries"
+implemented = "0.3.0"
+qualified = "no"
+evidence = ["crates/hoike-server/tests/serials_api.rs", "crates/hoike-server/tests/e2e.rs"]
+notes = "In-process tests only. No external tool has driven it in any gate."
+
+[[capability]]
+id = "admin.webui"
+area = "Management"
+title = "Web UI"
+implemented = "0.3.0"
+qualified = "no"
+evidence = ["CI: check (type-check and build only)"]
+tracking = 32
+notes = "No automated tests."
+
+[[capability]]
+id = "obs.metrics"
+area = "Management"
+title = "Prometheus metrics, alert rules, audit log"
+implemented = "0.3.0"
+qualified = "partial"
+evidence = ["deploy/prometheus/tests/hoike.rules.test.yml", "CI: deploy-assets"]
+notes = "Alert rules are unit-tested with promtool. No Prometheus has scraped a deployment in any gate."
+
+# ── Delivery ─────────────────────────────────────────────────────────────────
+
+[[capability]]
+id = "pkg.archives"
+area = "Delivery"
+title = "Release archives (glibc x86_64/aarch64, musl, macOS)"
+implemented = "0.3.0"
+qualified = "yes"
+evidence = ["CI: build", "scripts/check-glibc-floor.sh", "docs/delivery-gap-analysis-2026-12-15.md (C14–C16: the published archives were run)"]
+notes = "glibc 2.38 floor. The musl archive cannot load a PKCS#11 module."
+
+[[capability]]
+id = "pkg.container"
+area = "Delivery"
+title = "Container image"
+implemented = "0.3.0"
+qualified = "yes"
+evidence = ["scripts/container-smoke.sh", "CI: container"]
+notes = "Started, queried and vulnerability-scanned on every push."
+
+[[capability]]
+id = "pkg.systemd"
+area = "Delivery"
+title = "systemd units"
+implemented = "0.3.0"
+qualified = "partial"
+evidence = ["CI: deploy-assets (systemd-analyze verify and security)"]
+tracking = 15
+notes = "Verified statically. Not started from an installed package."
+
+[[capability]]
+id = "pkg.rpm"
+area = "Delivery"
+title = "RPM spec"
+implemented = "0.3.0"
+qualified = "no"
+evidence = []
+tracking = 15
+notes = "Never built or installed."
+
+[[capability]]
+id = "compliance"
+area = "Delivery"
+title = "NIAP, FIPS 140-3, STIG"
+implemented = "—"
+qualified = "no"
+evidence = ["docs/security-target/ (self-assessment)", "docs/niap-ppca-gap-matrix.md"]
+tracking = 33
+notes = "Engineering self-assessments. hoike holds no certification or validation."

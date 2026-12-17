@@ -35,6 +35,20 @@ cargo test --workspace
 - Conformance: `cargo test -p hoike-server --test conformance`
 - Generate test bundles: `cargo run --example generate_test_bundle -- /tmp/test.ahu`
 
+## Status: implemented is not qualified
+
+`docs/status.toml` records, per capability, the release that first shipped it
+and whether it has been qualified — run against the system it targets, with
+evidence a reader can follow. `scripts/status-table.py` renders the README's
+status table from it, and CI fails when the README is stale.
+
+- A change that adds a capability adds its record with `qualified = "no"`.
+- Only a change that adds evidence — a gating CI job, or a record under
+  `docs/qualification/` — may raise the value, and it names that evidence.
+- There is no value meaning "done". Do not write "Done" in a status table.
+
+After editing the file, run `python3 scripts/status-table.py`.
+
 ## CI/CD
 
 **GitHub Actions** (`.github/workflows/ci.yml`) is the authoritative CI system.

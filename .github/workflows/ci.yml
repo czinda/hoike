@@ -85,6 +85,11 @@ jobs:
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       - name: cargo fmt
         run: cargo fmt --all -- --check
+      # The README status table is generated from docs/status.toml. This fails
+      # when the two disagree, when a record is malformed, or when a record
+      # claims qualification without naming evidence that exists.
+      - name: Status table is current
+        run: python3 scripts/status-table.py --check
 
   # ──────────────────────────────────────────────
   # 1b. Platform evidence: state machine, anti-rollback, installation
