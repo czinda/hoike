@@ -110,7 +110,8 @@ cargo run --bin hoike -- query --url http://localhost:2560 --serial 0A --issuer-
   every algorithm goes through `crypto/providers/pkcs11.rs` (`Pkcs11Provider`:
   mechanism discovery, combined-then-raw mechanism choice, session pool with
   one-shot recovery, public key bound by an on-token self-test signature, no
-  software fallback). Live nonce signing (`live.rs::load_live_material_with_policy`)
+  software fallback). `orchestrate::probe_pkcs11_signing_key` runs that validation
+  for `hoike check` and `hoike serve` startup. Live nonce signing (`live.rs::load_live_material_with_policy`)
   uses `LiveSignerKey::Provider` for every PKCS#11 key and every non-P-256 file
   key, with the same algorithm and policy as batch signing; `tests/pkcs11_softhsm.rs` runs it against SoftHSM2 and
   skips when SoftHSM2 is absent unless `HOIKE_REQUIRE_SOFTHSM` is set (CI). New signature algorithms get a

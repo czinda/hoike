@@ -767,6 +767,28 @@ fn softhsm_token_signs_every_supported_algorithm() {
         let signed = sign_and_write_scope(&config, &sources, &config.ca[0])
             .unwrap_or_else(|e| panic!("{sig_alg}: {e}"));
         assert_eq!(signed.entry_count, 2);
+        // The startup probe (`hoike check`, `hoike serve`) accepts it and
+        // names the mechanism.
+        let report =
+            hoike_sign::orchestrate::probe_pkcs11_signing_key(&config.ca[0], &config.crypto)
+                .unwrap_or_else(|e| panic!("{sig_alg}: probe: {e}"))
+                .unwrap();
+        assert_eq!(
+            report.key_algorithm,
+            signing_algorithm(sig_alg).unwrap().key
+        );
+        assert!(report.signing_mechanisms > 0);
+        let expected_mechanism = match sig_alg {
+            "rsa-pkcs1-sha256" => "SHA256_RSA_PKCS (token hashes",
+            "rsa-pss-sha256" => "SHA256_RSA_PKCS_PSS (token hashes",
+            _ => "ECDSA (digest computed in-process)",
+        };
+        assert!(
+            report.mechanism.contains(expected_mechanism),
+            "{sig_alg}: {}",
+            report.mechanism
+        );
+        assert_eq!(report.rsa_bits.is_some(), sig_alg.starts_with("rsa"));
         // Live nonce signing uses the same token key and mechanism.
         assert_live_nonce_signing(dir, &config.ca[0], &cert_pem, &policy);
         let all = responses(&bundle_path);
@@ -808,6 +830,9 @@ fn softhsm_token_signs_every_supported_algorithm() {
     );
     assert!(!bundle_path.exists());
     assert!(hoike_sign::live::load_live_material_with_policy(&config.ca[0], &policy).is_err());
+    assert!(
+        hoike_sign::orchestrate::probe_pkcs11_signing_key(&config.ca[0], &config.crypto).is_err()
+    );
 
     // Live signing refuses a token key the responder certificate does not
     // certify, and a key the policy forbids.
@@ -829,4 +854,19 @@ fn softhsm_token_signs_every_supported_algorithm() {
         err.contains("does not match responder certificate"),
         "{err}"
     );
+    // The probe reports the same mismatch, a key type the token key is not,
+    // and a policy the key does not meet.
+    let err = hoike_sign::orchestrate::probe_pkcs11_signing_key(&config.ca[0], &config.crypto)
+        .unwrap_err();
+    assert!(err.contains("does not certify"), "{err}");
+    config.ca[0].responder_cert = None;
+    config.ca[0].sig_alg = "rsa-pss-sha384".into();
+    let err = hoike_sign::orchestrate::probe_pkcs11_signing_key(&config.ca[0], &config.crypto)
+        .unwrap_err();
+    assert!(err.contains("key/algorithm mismatch"), "{err}");
+    let (mut config, _, _) = hsm_scope(&token, "rsa-pss-sha256", "rsa", None);
+    config.crypto.minimum_rsa_bits = Some(3072);
+    let err = hoike_sign::orchestrate::probe_pkcs11_signing_key(&config.ca[0], &config.crypto)
+        .unwrap_err();
+    assert!(err.contains("policy"), "{err}");
 }

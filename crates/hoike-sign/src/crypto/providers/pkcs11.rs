@@ -154,6 +154,23 @@ fn combined_type(algorithm: SignatureAlgorithm) -> Option<MechanismType> {
     })
 }
 
+/// Every mechanism [`combined_type`] or [`raw_type`] can name.
+const KNOWN_SIGNING_MECHANISMS: &[MechanismType] = &[
+    MechanismType::ECDSA,
+    MechanismType::ECDSA_SHA256,
+    MechanismType::ECDSA_SHA384,
+    MechanismType::ECDSA_SHA512,
+    MechanismType::RSA_PKCS,
+    MechanismType::SHA256_RSA_PKCS,
+    MechanismType::SHA384_RSA_PKCS,
+    MechanismType::SHA512_RSA_PKCS,
+    MechanismType::RSA_PKCS_PSS,
+    MechanismType::SHA256_RSA_PKCS_PSS,
+    MechanismType::SHA384_RSA_PKCS_PSS,
+    MechanismType::SHA512_RSA_PKCS_PSS,
+    MechanismType::ML_DSA,
+];
+
 fn raw_type(algorithm: SignatureAlgorithm) -> Option<MechanismType> {
     match algorithm {
         SignatureAlgorithm::Ecdsa(d) if d != DigestAlgorithm::Sha1 => Some(MechanismType::ECDSA),
@@ -264,18 +281,16 @@ impl Pkcs11Provider {
         let ctx = shared_context(&config.module_path).map_err(pkcs11_err)?;
         let slot = find_slot(&ctx, config).map_err(pkcs11_err)?;
 
+        // Ask the token about exactly the mechanisms Hoike can drive rather
+        // than listing everything it has: the answer is the same and vendor
+        // mechanisms unknown to the binding are never touched.
         let mut mechanisms = Vec::new();
-        for mechanism in ctx
-            .get_mechanism_list(slot)
-            .map_err(|e| ck("mechanism list", e))?
-        {
-            // Only mechanisms the token will actually sign with count.
-            if ctx
-                .get_mechanism_info(slot, mechanism)
-                .map(|info| info.sign())
-                .unwrap_or(false)
-            {
-                mechanisms.push(mechanism);
+        for mechanism in KNOWN_SIGNING_MECHANISMS {
+            match ctx.get_mechanism_info(slot, *mechanism) {
+                // Only mechanisms the token will actually sign with count.
+                Ok(info) if info.sign() => mechanisms.push(*mechanism),
+                Ok(_) | Err(CkError::Pkcs11(RvError::MechanismInvalid, _)) => {}
+                Err(e) => return Err(ck("mechanism info", e)),
             }
         }
 
@@ -382,6 +397,28 @@ impl Pkcs11Provider {
     /// It can only remove: nothing the token did not report is ever added.
     pub fn retain_mechanisms(&mut self, keep: impl FnMut(&MechanismType) -> bool) {
         self.mechanisms.retain(keep);
+    }
+
+    /// The mechanism this token would sign `algorithm` with, for status
+    /// output: e.g. `CKM_SHA384_RSA_PKCS_PSS (token hashes and signs)`.
+    /// `None` when the token offers no mechanism for it.
+    pub fn mechanism_for(&self, algorithm: SignatureAlgorithm) -> Option<String> {
+        match self.plan(algorithm)? {
+            Plan::Combined => {
+                combined_type(algorithm).map(|m| format!("{m} (token hashes and signs)"))
+            }
+            Plan::Raw => raw_type(algorithm).map(|m| format!("{m} (digest computed in-process)")),
+        }
+    }
+
+    /// Number of signing mechanisms Hoike can use that the token offers.
+    pub fn signing_mechanism_count(&self) -> usize {
+        self.mechanisms.len()
+    }
+
+    /// Module path and slot this provider is bound to.
+    pub fn token(&self) -> &str {
+        &self.token
     }
 
     fn plan(&self, algorithm: SignatureAlgorithm) -> Option<Plan> {
@@ -773,7 +810,7 @@ impl Pkcs11Provider {
             key = %locator.describe(),
             key_algorithm = %key_algorithm,
             signature_algorithm = %algorithm,
-            mechanism = ?self.plan(algorithm),
+            mechanism = ?self.mechanism_for(algorithm),
             "PKCS#11 signing key loaded and self-tested"
         );
         Ok(KeyHandle::new(

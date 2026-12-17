@@ -269,6 +269,23 @@ async fn run_server(config_path: PathBuf) {
     // Recover expired delegated certificates before initial signing or live loading.
     if needs_signing {
         for ca in &config.ca {
+            // Hardware keys: prove the token can serve this configuration
+            // before anything is signed or served.
+            #[cfg(feature = "pkcs11")]
+            match hoike_sign::orchestrate::probe_pkcs11_signing_key(ca, &config.crypto) {
+                Ok(Some(report)) => info!(
+                    ca = ca.label,
+                    token = %report.token,
+                    sig_alg = %ca.sig_alg,
+                    mechanism = %report.mechanism,
+                    "PKCS#11 signing key validated"
+                ),
+                Ok(None) => {}
+                Err(e) => {
+                    eprintln!("PKCS#11 signing key check failed for {}: {e}", ca.label);
+                    std::process::exit(1);
+                }
+            }
             if let Err(e) = prepare_signer_material(ca).await {
                 eprintln!("Signing material preflight failed for {}: {e}", ca.label);
                 std::process::exit(1);
@@ -1435,6 +1452,8 @@ fn run_check(config_path: PathBuf) {
         }
     }
 
+    check_pkcs11_keys(&config);
+
     // ── Transport / Trusted Channels (NIAP PPCA v2.1) ──
     // Surface cleartext management and inter-component channels. The OCSP data
     // plane on `server.listen` is intentionally plaintext (responses are
@@ -1455,6 +1474,55 @@ fn run_check(config_path: PathBuf) {
 
     if let Err(e) = check_bundles(&config, &bundle_paths) {
         eprintln!("  Bundle:    FAIL — {e}");
+        std::process::exit(1);
+    }
+}
+
+/// Probe each signing CA's PKCS#11 key on its token: mechanism for the
+/// configured `sig_alg`, key lookup and type, an on-token self-test
+/// signature, `[crypto]` policy, and agreement with `responder_cert`. Any
+/// failure exits 1 — a token that cannot serve the configuration would fail
+/// every signing pass. Makes one signature per key; writes nothing.
+fn check_pkcs11_keys(config: &hoike_core::Config) {
+    use hoike_core::config::SigningKeyConfig;
+    if !config.needs_signing() {
+        return;
+    }
+    let mut failed = false;
+    for ca in &config.ca {
+        if !matches!(ca.signing_key, Some(SigningKeyConfig::Pkcs11 { .. })) {
+            continue;
+        }
+        println!("\n  ── PKCS#11 Signing Key ({}) ──", ca.label);
+        println!("    sig_alg:   {}", ca.sig_alg);
+        #[cfg(feature = "pkcs11")]
+        match hoike_sign::orchestrate::probe_pkcs11_signing_key(ca, &config.crypto) {
+            Ok(Some(report)) => {
+                println!(
+                    "    Token:     {} ({} usable signing mechanisms)",
+                    report.token, report.signing_mechanisms
+                );
+                match report.rsa_bits {
+                    Some(bits) => println!("    Key:       {} ({bits} bits)", report.key_algorithm),
+                    None => println!("    Key:       {}", report.key_algorithm),
+                }
+                println!("    Mechanism: {}", report.mechanism);
+                println!("    Self-test: signature made on the token verified");
+                println!("    Status:    OK");
+            }
+            Ok(None) => {}
+            Err(e) => {
+                eprintln!("    Status:    FAIL — {e}");
+                failed = true;
+            }
+        }
+        #[cfg(not(feature = "pkcs11"))]
+        {
+            eprintln!("    Status:    FAIL — this build has no 'pkcs11' feature");
+            failed = true;
+        }
+    }
+    if failed {
         std::process::exit(1);
     }
 }

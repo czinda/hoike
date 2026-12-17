@@ -919,6 +919,55 @@ pub fn load_seal_materials(
     .map_err(|e| format!("CA '{}': {e}", ca_config.label))
 }
 
+/// Validate a CA's PKCS#11 signing key against its token without producing
+/// anything: the token must offer a mechanism for `sig_alg`, the key must be
+/// found, be of the right type, pass an on-token self-test signature, satisfy
+/// `[crypto] policy`, and be the key `responder_cert` certifies when one is
+/// configured. Used by `hoike check` and at `hoike serve` startup so a token
+/// that cannot serve the configuration is reported before the first pass.
+///
+/// `Ok(None)` when the CA's key is not a PKCS#11 key.
+#[cfg(feature = "pkcs11")]
+pub fn probe_pkcs11_signing_key(
+    ca: &CaConfig,
+    crypto: &hoike_core::config::CryptoConfig,
+) -> std::result::Result<Option<crate::crypto::Pkcs11KeyReport>, String> {
+    use der::Decode;
+    if !matches!(
+        ca.signing_key,
+        Some(hoike_core::config::SigningKeyConfig::Pkcs11 { .. })
+    ) {
+        return Ok(None);
+    }
+    let policy = crate::crypto::policy_from_config(crypto).map_err(|e| format!("[crypto]: {e}"))?;
+    let algorithm = crate::crypto::signing_algorithm(&ca.sig_alg).map_err(|e| e.to_string())?;
+    let responder_public = load_responder_cert(ca)?
+        .map(|cert_der| {
+            let cert = x509_cert::Certificate::from_der(&cert_der)
+                .map_err(|e| format!("responder cert: {e}"))?;
+            crate::crypto::PublicKey::from_spki(&cert.tbs_certificate.subject_public_key_info)
+                .map_err(|e| format!("responder cert: {e}"))
+        })
+        .transpose()?;
+    let mut candidates: Vec<crate::crypto::PublicKey> = responder_public.iter().cloned().collect();
+    if let Ok(issuer) = decode_issuer_key(ca)
+        .and_then(|k| crate::crypto::PublicKey::new(algorithm.key, k).map_err(|e| e.to_string()))
+    {
+        candidates.push(issuer);
+    }
+    let pkcs11_config = resolve_pkcs11_config(ca)?;
+    let (signer, report) =
+        crate::crypto::pkcs11_signer_with_report(&pkcs11_config, &ca.sig_alg, &policy, &candidates)
+            .map_err(|e| e.to_string())?;
+    if responder_public
+        .as_ref()
+        .is_some_and(|certified| certified != signer.public_key())
+    {
+        return Err("responder_cert does not certify the PKCS#11 signing key".into());
+    }
+    Ok(Some(report))
+}
+
 /// Resolve a PKCS#11 config from a CA's signing-key config. PIN resolution is
 /// non-interactive: `pin` → `pin_env` → error. (The CLI's one-shot `sign`
 /// command has its own interactive-prompt variant.)

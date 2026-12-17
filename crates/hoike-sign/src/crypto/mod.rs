@@ -125,6 +125,21 @@ pub fn policy_from_config(
     Ok(policy)
 }
 
+/// What a PKCS#11 signing key resolved to on its token.
+#[cfg(feature = "pkcs11")]
+#[derive(Debug, Clone)]
+pub struct Pkcs11KeyReport {
+    /// Module path and slot.
+    pub token: String,
+    /// Signing mechanisms Hoike can use that the token offers.
+    pub signing_mechanisms: usize,
+    /// The mechanism the configured algorithm will use.
+    pub mechanism: String,
+    pub key_algorithm: KeyAlgorithm,
+    /// RSA modulus size, for RSA keys.
+    pub rsa_bits: Option<usize>,
+}
+
 /// Open the PKCS#11 token described by `config`, load its signing key and
 /// bind it to the configured `sig_alg`. Fails closed when the token offers
 /// no mechanism for the algorithm, the key is of the wrong type, its public
@@ -136,11 +151,34 @@ pub fn pkcs11_signer(
     policy: &CryptoPolicy,
     public_key_candidates: &[PublicKey],
 ) -> Result<ProviderSigner, CryptoError> {
+    pkcs11_signer_with_report(config, sig_alg, policy, public_key_candidates).map(|(s, _)| s)
+}
+
+/// [`pkcs11_signer`], also reporting which token and mechanism were chosen.
+/// This is the whole startup validation of a hardware key: mechanism
+/// discovery, login, key lookup, an on-token self-test signature and policy.
+#[cfg(feature = "pkcs11")]
+pub fn pkcs11_signer_with_report(
+    config: &crate::pkcs11::Pkcs11Config,
+    sig_alg: &str,
+    policy: &CryptoPolicy,
+    public_key_candidates: &[PublicKey],
+) -> Result<(ProviderSigner, Pkcs11KeyReport), CryptoError> {
     use providers::pkcs11::Pkcs11Provider;
     let algorithm = signing_algorithm(sig_alg)?;
     // Policy that needs no key is checked before the token is touched.
     policy.check_signing_kind(algorithm.signature, algorithm.key)?;
     let provider = Pkcs11Provider::open(config)?;
+    let mechanism =
+        provider
+            .mechanism_for(algorithm.signature)
+            .ok_or_else(|| CryptoError::Unsupported {
+                provider: provider.name().to_string(),
+                operation: format!(
+                    "{} signing (the token offers no mechanism for it)",
+                    algorithm.signature
+                ),
+            })?;
     let key = provider.load_key(
         config.key_label.as_deref(),
         config.key_id.as_deref(),
@@ -155,10 +193,18 @@ pub fn pkcs11_signer(
             algorithm.key
         )));
     }
-    ProviderSigner::new(
+    let report = Pkcs11KeyReport {
+        token: provider.token().to_string(),
+        signing_mechanisms: provider.signing_mechanism_count(),
+        mechanism,
+        key_algorithm: key.algorithm(),
+        rsa_bits: key.public_key().rsa_bits(),
+    };
+    let signer = ProviderSigner::new(
         std::sync::Arc::new(provider),
         key,
         algorithm.signature,
         policy,
-    )
+    )?;
+    Ok((signer, report))
 }

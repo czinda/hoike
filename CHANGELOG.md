@@ -9,7 +9,11 @@ qualification or any certification. See
 [`docs/delivery-gap-analysis-2026-12-15.md`](docs/delivery-gap-analysis-2026-12-15.md)
 for what is built versus what is qualified.
 
-## [Unreleased] — 0.3.0
+## [Unreleased] — 0.3.1
+
+Version 0.3.0 was prepared but never tagged; everything below ships as 0.3.1.
+Crates, the web UI package, the RPM spec and the security targets declare
+0.3.1.
 
 Release-readiness and operability work (phases 1 and 2 of the delivery gap
 analysis). The OCSP data plane's decisions are unchanged: request parsing,
@@ -28,6 +32,13 @@ added below — alongside a clean `cargo clippy --all-features -D warnings`,
   bits are accepted. RSASSA-PSS identifiers carry full RFC 4055 parameters.
   Demo keys remain P-256/ML-DSA only and are refused, not substituted, for
   the new algorithms.
+- **`hoike check` and `hoike serve` probe PKCS#11 tokens.** For each signing
+  CA with a PKCS#11 key, `hoike check` opens the token, reports the mechanism
+  `sig_alg` will use, locates the key, verifies an on-token self-test
+  signature, applies `[crypto]` policy and confirms `responder_cert`
+  certifies the key; any failure exits 1. `hoike serve` runs the same probe
+  at startup and refuses to start on failure. Mechanism discovery now asks
+  the token only about the mechanisms Hoike can use.
 - **Live nonce signing for every algorithm.** `nonce_policy = "live"` now
   works with every `sig_alg` on file and PKCS#11 keys (previously ECDSA P-256
   only), using the same provider path, mechanisms and `[crypto]` policy as

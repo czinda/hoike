@@ -517,7 +517,10 @@ public key on the token or configure `responder_cert`. Sessions are pooled
 (`session_pool_size`, default 4); a lost session or stale key handle is
 reopened and retried once, and the event is written to the audit log
 (`pkcs11_session_recovered`, alongside `pkcs11_provider_opened` and
-`pkcs11_key_loaded`). The CI suite runs this against SoftHSM2 for ECDSA and
+`pkcs11_key_loaded`). `hoike check` runs all of this for each signing CA —
+printing the token, key type and chosen mechanism — and exits 1 if the token
+cannot serve the configuration; `hoike serve` does the same at startup. The
+check logs in and makes one signature per key. The CI suite runs this against SoftHSM2 for ECDSA and
 RSA; hardware ML-DSA and vendor HSMs are not qualified by that test. RSASSA-PSS uses MGF1
 over the same digest with a salt as long as the digest. Verification — of OCSP
 responses (`ahu verify`) and of CRL sources — accepts ECDSA on all three
