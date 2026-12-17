@@ -3,6 +3,9 @@
 - **Date:** 2026-12-15
 - **Baseline:** `ef453a4` (branch `claude/busy-allen-3roqu4`), workspace v0.2.0
 
+> **Plans (2026-12-17):** every item still open below has a plan and a tracking
+> issue in [`docs/delivery-plans/`](delivery-plans/README.md).
+>
 > **Phase 1 status (same day):** the release-readiness phase in §4 is
 > implemented except for cutting the tag itself. Closed: **A2, A3, A4, A5,
 > A6, B1, B2, B3, B5, F1, F2, D6**, and **F3** by the documentation exit.
