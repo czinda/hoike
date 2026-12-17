@@ -1,6 +1,6 @@
 [package]
 name = "hoike-server"
-version = "0.3.1"
+version = "0.3.2"
 description = "HTTP request path for hoike OCSP responder"
 license = "GPL-3.0-or-later"
 edition.workspace = true

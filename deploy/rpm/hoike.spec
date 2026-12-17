@@ -1,4 +1,4 @@
-%global crate_version 0.3.1
+%global crate_version 0.3.2
 
 # hoike builds with the shipped feature set, not cargo's defaults: a plain
 # `cargo build --release` produces a responder with no management plane at all
@@ -128,6 +128,10 @@ install -Dpm 0644 deploy/grafana/hoike-dashboard.json \
 %{_bindir}/ahu
 
 %changelog
+* Thu Dec 17 2026 hoike maintainers <noreply@example.invalid> - 0.3.2-1
+- Version 0.3.2: ML-DSA and RSA bundle-seal keys, `[crypto]` policy applied to
+  the seal key, and ML-DSA signing keys in the encoding OpenSSL writes.
+
 * Thu Dec 17 2026 hoike maintainers <noreply@example.invalid> - 0.3.1-1
 - Version 0.3.1: RSA, P-384 and P-521 OCSP signing, PKCS#11 signing and live
   nonce signing for every algorithm, and token probing in `hoike check`.

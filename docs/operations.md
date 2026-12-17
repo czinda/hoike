@@ -556,6 +556,19 @@ rejects a configuration file that contains a `[crypto]` section, so remove it
 either direction: a 0.3.0 edge serves a bundle a 0.3.1 signer produced, since
 an edge does not verify the OCSP signatures it serves.
 
+**0.3.1 → 0.3.2 and back.** 0.3.2 adds ML-DSA and RSA seal keys and the
+`seal_alg` setting (§11). A 0.3.1 configuration with a P-256 seal runs
+unchanged under the `compatibility` and `enterprise` policies. Under
+`high-assurance`, `cnsa-1.0`, `pqc-only` or `cnsa-2.0` it does not: the policy
+now covers the seal key and refuses P-256, so provision a conforming seal key
+first (§11, "Changing the seal key or algorithm"). Backing out has two
+one-way parts. A 0.3.1 binary rejects a configuration that contains
+`seal_alg`, and it cannot load an ML-DSA or RSA seal key. And a 0.3.1 edge
+does not admit a bundle sealed with ML-DSA or RSA: once a signer has moved
+its seal off P-256, every edge that receives its bundles stays on 0.3.2 or
+later, or the signer goes back to its P-256 seal key first (the old pin must
+still be configured on the edges).
+
 ### The two migrations that are not automatic
 
 **Dogtag mirror checkpoints.** A signer using a 389 DS feed keeps its issuance
@@ -662,8 +675,9 @@ draining. This guard applies only where `responder_cert` is configured.
 
 ### Changing the seal key or algorithm
 
-The seal key may be ECDSA P-256, ML-DSA-44/65/87 or RSA (README, "Seal keys
-and algorithms"). Moving between them — P-256 to ML-DSA-87 for a
+Seal keys other than ECDSA P-256 arrive in 0.3.2; earlier artifacts do not
+have them. The seal key may be ECDSA P-256, ML-DSA-44/65/87 or RSA (README,
+"Seal keys and algorithms"). Moving between them — P-256 to ML-DSA-87 for a
 post-quantum mandate, P-256 to RSA for a classical-only one — is a seal-key
 rotation. Nothing about it reaches a relying party: they never see the seal.
 What it can do is stop every edge admitting bundles at once, so the order
@@ -735,7 +749,7 @@ This is what changing them does to a running deployment.
 **Where each setting acts.** `sig_alg` (per CA) selects the OCSP response
 signature, and the signing key's type must match it exactly. `[crypto] policy`
 is a **signer-side** control: it is checked on every signing pass — for the
-signing key and, since the release after 0.3.1, the seal key — and when a
+signing key and, since 0.3.2, the seal key — and when a
 live-nonce key is loaded. It is not applied to bundles a node admits or
 serves, or to CRL verification. Setting a strict policy on an
 edge changes nothing — an edge with `policy = "cnsa-2.0"` goes on serving an

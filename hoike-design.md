@@ -7,7 +7,7 @@
 **Companion:** `ahu-format-spec.md`
 
 > **Implementation status:** Most features described here are implemented as
-> of v0.3.1; the per-section status notes below give the release each landed
+> of v0.3.2; the per-section status notes below give the release each landed
 > in. For remaining gaps, see [README.md](README.md) — specifically the
 > Known Limitations section. v0.3.1 added a crypto provider layer that this
 > document does not otherwise describe: OCSP signing with ECDSA P-256/P-384/P-521,

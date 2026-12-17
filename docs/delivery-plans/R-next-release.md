@@ -10,6 +10,14 @@
 > tagged on `70ce45b` on 2026-12-17. What follows is about the release after
 > it.
 
+> *Updated 2026-12-17 (later).* The owner chose **0.3.2 now**, with what is
+> on `main`: the ML-DSA key-loading fix and, merged since this plan was
+> written, ML-DSA and RSA seal keys with `[crypto]` policy applied to the seal
+> key. C11, C12, C17 and C18 are **not** in 0.3.2; they are listed in its
+> changelog as known issues carried forward and wait for the next release.
+> Checklist steps 2 to 4 are done in the release pull request. Steps 5 to 8 —
+> the tag, post-publish verification, the site and closing the issue — remain.
+
 ## State
 
 `v0.3.1` is published. `main` is five commits past the tag (`70ce45b..d7dd932`)
