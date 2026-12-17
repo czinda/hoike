@@ -784,8 +784,8 @@ fn sig_alg_accepts_every_registered_algorithm() {
 }
 
 /// The new classical algorithms sign pre-computed responses with a file key
-/// or a PKCS#11 key. Demo keys and live nonce signing are refused rather than
-/// substituted.
+/// or a PKCS#11 key, and sign live nonce responses with the same keys. Demo
+/// keys are refused rather than substituted.
 #[test]
 fn new_algorithms_accept_file_and_pkcs11_keys_only() {
     let pkcs11 = "type = \"pkcs11\"\nmodule = \"/usr/lib/softhsm/libsofthsm2.so\"\nkey_label = \"k\"\nsession_pool_size = 2";
@@ -806,21 +806,33 @@ fn new_algorithms_accept_file_and_pkcs11_keys_only() {
             err.contains("requires a file-based or PKCS#11 signing key"),
             "{alg}: {err}"
         );
+        // Live nonce signing follows the same matrix.
         for signing in [FILE_KEY, pkcs11] {
-            let err = crypto_agility_config(
+            crypto_agility_config(
                 "",
                 &format!("sig_alg = \"{alg}\"\nnonce_policy = \"live\""),
                 signing,
             )
             .validate_for_mode()
-            .unwrap_err()
-            .to_string();
-            assert!(
-                err.contains("nonce_policy=live is not yet supported"),
-                "{alg}: {err}"
-            );
+            .unwrap_or_else(|e| panic!("{alg} live: {e}"));
         }
     }
+    crypto_agility_config(
+        "",
+        "sig_alg = \"ml-dsa-65\"\nnonce_policy = \"live\"",
+        pkcs11,
+    )
+    .validate_for_mode()
+    .unwrap();
+    let err = crypto_agility_config(
+        "",
+        "sig_alg = \"ml-dsa-65\"\nnonce_policy = \"live\"",
+        "type = \"demo\"",
+    )
+    .validate_for_mode()
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("demo live key is ecdsa-p256 only"), "{err}");
     let err = crypto_agility_config(
         "",
         "",

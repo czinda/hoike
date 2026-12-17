@@ -155,10 +155,12 @@ where
     ocsp_response.to_der().map_err(SignError::Der)
 }
 
-/// DER-encoded ECDSA signature produced by either live signer backend.
+/// Signature bytes produced by a live signer backend, exactly as they go into
+/// the response's signature BIT STRING (a DER ECDSA-Sig-Value for ECDSA, the
+/// raw signature for RSA and ML-DSA).
 ///
-/// Both backends emit an ECDSA-Sig-Value DER SEQUENCE; this wrapper gives them
-/// one concrete `Sig` type so `sign_live_response` can be called with either.
+/// The name predates the provider backend; it gives every backend one
+/// concrete `Sig` type so `sign_live_response` can be called with any.
 #[derive(Clone)]
 pub struct LiveEcdsaSignature {
     der_bytes: Vec<u8>,
@@ -195,27 +197,33 @@ impl SignatureBitStringEncoding for LiveEcdsaSignature {
     }
 }
 
-/// On-demand signer backing: a software P-256 key or a PKCS#11 HSM key.
+/// On-demand signer backing.
 ///
-/// The enum implements the exact trait set `sign_live_response` requires, so
-/// `nonce_policy = "live"` works with `[ca.signing_key] type = "pkcs11"` —
-/// the same HSM keys the pre-signed batch path uses.
+/// * `Software` — an in-process P-256 key (file or demo), unchanged.
+/// * `Provider` — a key bound to one signature algorithm through the crypto
+///   provider layer: every PKCS#11 key, and file keys of every algorithm
+///   other than ECDSA P-256. The same keys and algorithms the pre-signed
+///   batch path uses; a hardware key never signs in software.
 pub enum LiveSignerKey {
     Software(p256::ecdsa::SigningKey),
-    #[cfg(feature = "pkcs11")]
-    Pkcs11(crate::pkcs11::Pkcs11SignerBridge),
+    Provider(crate::crypto::ProviderSigner),
 }
 
 impl LiveSignerKey {
-    /// The verifying key, when the backing key is software.
-    ///
-    /// `None` for HSM-backed keys — the private key never leaves the module,
-    /// so callers verify key identity by signing (see `load_live_material`).
+    /// The P-256 verifying key of a `Software` key; `None` for provider
+    /// keys (use [`LiveSignerKey::public_key`]).
     pub fn verifying_key(&self) -> Option<p256::ecdsa::VerifyingKey> {
         match self {
             Self::Software(key) => Some(*key.verifying_key()),
-            #[cfg(feature = "pkcs11")]
-            Self::Pkcs11(_) => None,
+            Self::Provider(_) => None,
+        }
+    }
+
+    /// The public key of a provider-backed key.
+    pub fn public_key(&self) -> Option<&crate::crypto::PublicKey> {
+        match self {
+            Self::Software(_) => None,
+            Self::Provider(signer) => Some(signer.public_key()),
         }
     }
 }
@@ -233,12 +241,14 @@ impl signature::Signer<LiveEcdsaSignature> for LiveSignerKey {
                     der_bytes: der.as_bytes().to_vec(),
                 })
             }
-            #[cfg(feature = "pkcs11")]
-            Self::Pkcs11(bridge) => {
-                let sig: crate::pkcs11::Pkcs11EcdsaSignature = bridge.try_sign(msg)?;
-                Ok(LiveEcdsaSignature {
-                    der_bytes: sig.into(),
-                })
+            Self::Provider(signer) => {
+                // A failure here (token gone, mechanism rejected) is an
+                // error to the caller; nothing else signs in its place.
+                let der_bytes = signer.sign_message(msg).map_err(|e| {
+                    tracing::warn!(error = %e, "live signing failed");
+                    signature::Error::new()
+                })?;
+                Ok(LiveEcdsaSignature { der_bytes })
             }
         }
     }
@@ -252,9 +262,8 @@ impl DynSignatureAlgorithmIdentifier for LiveSignerKey {
                 oid: const_oid::ObjectIdentifier::new_unwrap(crate::ECDSA_WITH_SHA256_OID),
                 parameters: None,
             }),
-            #[cfg(feature = "pkcs11")]
-            Self::Pkcs11(bridge) => {
-                DynSignatureAlgorithmIdentifier::signature_algorithm_identifier(bridge)
+            Self::Provider(signer) => {
+                DynSignatureAlgorithmIdentifier::signature_algorithm_identifier(signer)
             }
         }
     }
@@ -267,129 +276,138 @@ pub struct LiveSigningMaterial {
     pub responder_cert_der: Option<Vec<u8>>,
 }
 
+/// [`load_live_material_with_policy`] under the `compatibility` profile.
 pub fn load_live_material(
     ca: &hoike_core::config::CaConfig,
 ) -> std::result::Result<LiveSigningMaterial, String> {
+    load_live_material_with_policy(ca, &crate::crypto::CryptoPolicy::compatibility())
+}
+
+/// Load and validate the live signing key and responder identity for a CA.
+///
+/// The key must be of the type `sig_alg` names, `policy` must allow the
+/// combination, and the key must be the one the responder certificate (or,
+/// for CA-direct signing, the configured issuer key) certifies. A PKCS#11
+/// key is used through the token's own mechanisms or not at all.
+pub fn load_live_material_with_policy(
+    ca: &hoike_core::config::CaConfig,
+    policy: &crate::crypto::CryptoPolicy,
+) -> std::result::Result<LiveSigningMaterial, String> {
+    use crate::crypto::PublicKey;
     use hoike_core::config::SigningKeyConfig;
-    let key = match &ca.signing_key {
-        Some(SigningKeyConfig::File { path }) => {
-            LiveSignerKey::Software(crate::load_ecdsa_p256_key(path).map_err(|e| e.to_string())?)
+
+    let algorithm = crate::crypto::signing_algorithm(&ca.sig_alg).map_err(|e| e.to_string())?;
+    policy
+        .check_signing_kind(algorithm.signature, algorithm.key)
+        .map_err(|e| e.to_string())?;
+
+    let cert_der = crate::orchestrate::load_responder_cert(ca)?;
+    let certificate = cert_der
+        .as_deref()
+        .map(|bytes| CertificateForLive::from_der(bytes).map_err(|e| e.to_string()))
+        .transpose()?;
+    // The key the responses will be attributed to: the responder
+    // certificate's, or the issuer's for CA-direct signing.
+    let responder_key_bytes = match &certificate {
+        Some(cert) => {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(|e| e.to_string())?
+                .as_secs();
+            let validity = &cert.tbs_certificate.validity;
+            if now < validity.not_before.to_unix_duration().as_secs()
+                || now >= validity.not_after.to_unix_duration().as_secs()
+            {
+                return Err("live responder certificate is outside its validity period".into());
+            }
+            cert.tbs_certificate
+                .subject_public_key_info
+                .subject_public_key
+                .as_bytes()
+                .ok_or_else(|| "responder public key has unused bits".to_string())?
+                .to_vec()
         }
-        Some(SigningKeyConfig::Demo) => LiveSignerKey::Software(crate::demo_ecdsa_p256_key()),
+        None => crate::orchestrate::decode_issuer_key(ca)?,
+    };
+    let mismatch = || -> String {
+        if certificate.is_some() {
+            "live signing key does not match responder certificate".into()
+        } else {
+            "CA-direct signing key does not match issuer key".into()
+        }
+    };
+    let is_demo = matches!(ca.signing_key, Some(SigningKeyConfig::Demo));
+    // The expected public key, typed. Demo CA-direct signing has no
+    // meaningful issuer key to compare against and is not checked.
+    let expected = if is_demo && certificate.is_none() {
+        None
+    } else {
+        Some(match &certificate {
+            Some(cert) => PublicKey::from_spki(&cert.tbs_certificate.subject_public_key_info)
+                .map_err(|e| format!("responder certificate key: {e}"))?,
+            None => PublicKey::new(algorithm.key, responder_key_bytes.clone())
+                .map_err(|e| format!("CA-direct issuer key: {e}"))?,
+        })
+    };
+
+    let software_p256 = |key: p256::ecdsa::SigningKey| -> std::result::Result<_, String> {
+        if ca.sig_alg != "ecdsa-p256" {
+            return Err(format!(
+                "live signing with sig_alg '{}' requires a file-based or PKCS#11 signing key",
+                ca.sig_alg
+            ));
+        }
+        if expected.is_some() {
+            let certified = p256::ecdsa::VerifyingKey::from_sec1_bytes(&responder_key_bytes)
+                .map_err(|e| e.to_string())?;
+            if certified != *key.verifying_key() {
+                return Err(mismatch());
+            }
+        }
+        Ok(LiveSignerKey::Software(key))
+    };
+    let provider = |signer: crate::crypto::ProviderSigner| -> std::result::Result<_, String> {
+        if expected.as_ref() != Some(signer.public_key()) {
+            return Err(mismatch());
+        }
+        Ok(LiveSignerKey::Provider(signer))
+    };
+
+    let key = match &ca.signing_key {
+        Some(SigningKeyConfig::File { path }) if ca.sig_alg == "ecdsa-p256" => {
+            software_p256(crate::load_ecdsa_p256_key(path).map_err(|e| e.to_string())?)?
+        }
+        Some(SigningKeyConfig::File { path }) => provider(
+            crate::crypto::software_file_signer(path, &ca.sig_alg, policy)
+                .map_err(|e| e.to_string())?,
+        )?,
+        Some(SigningKeyConfig::Demo) => software_p256(crate::demo_ecdsa_p256_key())?,
         #[cfg(feature = "pkcs11")]
         Some(SigningKeyConfig::Pkcs11 { .. }) => {
             let pkcs11_config = crate::orchestrate::resolve_pkcs11_config(ca)?;
-            let signer = crate::Pkcs11Signer::new(&pkcs11_config).map_err(|e| e.to_string())?;
-            LiveSignerKey::Pkcs11(crate::Pkcs11SignerBridge::new(signer))
+            // The token's own public key object is tried first; the expected
+            // key is offered for tokens that expose none. Either way the key
+            // is accepted only if a signature made on the token verifies
+            // under it, and it must then equal the expected key.
+            let candidates: Vec<PublicKey> = expected.iter().cloned().collect();
+            provider(
+                crate::crypto::pkcs11_signer(&pkcs11_config, &ca.sig_alg, policy, &candidates)
+                    .map_err(|e| format!("PKCS#11 live signing key: {e}"))?,
+            )?
         }
         _ => {
             return Err(
-                "live signing requires an ECDSA file, PKCS#11 key (pkcs11 feature), \
+                "live signing requires a file key, PKCS#11 key (pkcs11 feature), \
                  or explicit demo key"
                     .into(),
             );
         }
-    };
-    let cert_der = crate::orchestrate::load_responder_cert(ca)?;
-    let responder_key_bytes = if let Some(bytes) = &cert_der {
-        let cert = CertificateForLive::from_der(bytes).map_err(|e| e.to_string())?;
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_err(|e| e.to_string())?
-            .as_secs();
-        if now
-            < cert
-                .tbs_certificate
-                .validity
-                .not_before
-                .to_unix_duration()
-                .as_secs()
-            || now
-                >= cert
-                    .tbs_certificate
-                    .validity
-                    .not_after
-                    .to_unix_duration()
-                    .as_secs()
-        {
-            return Err("live responder certificate is outside its validity period".into());
-        }
-        let bytes = cert
-            .tbs_certificate
-            .subject_public_key_info
-            .subject_public_key
-            .as_bytes()
-            .ok_or_else(|| "responder public key has unused bits".to_string())?;
-        let certificate_key =
-            p256::ecdsa::VerifyingKey::from_sec1_bytes(bytes).map_err(|e| e.to_string())?;
-        match &key {
-            LiveSignerKey::Software(software_key) => {
-                if certificate_key != *software_key.verifying_key() {
-                    return Err("live signing key does not match responder certificate".into());
-                }
-            }
-            // An HSM key has no extractable verifying key: prove the match by
-            // signing a preflight message and verifying it with the cert's
-            // public key.
-            #[cfg(feature = "pkcs11")]
-            LiveSignerKey::Pkcs11(_) => {
-                verify_hsm_key_matches(&key, &certificate_key)?;
-            }
-        }
-        bytes.to_vec()
-    } else {
-        let bytes = crate::orchestrate::decode_issuer_key(ca)?;
-        if !matches!(ca.signing_key, Some(SigningKeyConfig::Demo)) {
-            let issuer_key = p256::ecdsa::VerifyingKey::from_sec1_bytes(&bytes)
-                .map_err(|e| format!("CA-direct issuer key: {e}"))?;
-            match &key {
-                LiveSignerKey::Software(software_key) => {
-                    if issuer_key != *software_key.verifying_key() {
-                        return Err("CA-direct signing key does not match issuer key".into());
-                    }
-                }
-                #[cfg(feature = "pkcs11")]
-                LiveSignerKey::Pkcs11(_) => {
-                    verify_hsm_key_matches(&key, &issuer_key).map_err(|_| {
-                        "CA-direct signing key does not match issuer key".to_string()
-                    })?;
-                }
-            }
-        }
-        bytes
     };
     Ok(LiveSigningMaterial {
         key,
         responder_key_bytes,
         responder_cert_der: cert_der,
     })
-}
-
-/// Prove an HSM-backed live signing key matches a known public key.
-///
-/// The private key never leaves the HSM, so the software-key equality check is
-/// impossible. Instead, sign a fixed preflight message through the same
-/// `Signer` path live signing uses and verify the signature with the public
-/// key — a mismatch fails exactly like the software path would.
-#[cfg(feature = "pkcs11")]
-fn verify_hsm_key_matches(
-    key: &LiveSignerKey,
-    public_key: &p256::ecdsa::VerifyingKey,
-) -> std::result::Result<(), String> {
-    // LiveSignerKey signs via signature v2; VerifyingKey verifies via v3.
-    use p256::ecdsa::signature::Verifier as _;
-    use signature::Signer as _;
-
-    const PREFLIGHT_MESSAGE: &[u8] = b"hoike live-signing material preflight";
-
-    let signature: LiveEcdsaSignature = key
-        .try_sign(PREFLIGHT_MESSAGE)
-        .map_err(|e| format!("HSM preflight signing failed: {e}"))?;
-    let der_signature = p256::ecdsa::DerSignature::from_bytes(signature.as_ref())
-        .map_err(|e| format!("HSM preflight signature parse: {e}"))?;
-    public_key
-        .verify(PREFLIGHT_MESSAGE, &der_signature)
-        .map_err(|_| "live signing key does not match responder certificate".to_string())
 }
 
 /// Status and authenticated freshness from exactly one matching SingleResponse.

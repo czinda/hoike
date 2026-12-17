@@ -27,7 +27,11 @@ added below — alongside a clean `cargo clippy --all-features -D warnings`,
   signing keys, alongside `ecdsa-p256` and ML-DSA. RSA keys from 2048 to 8192
   bits are accepted. RSASSA-PSS identifiers carry full RFC 4055 parameters.
   Demo keys remain P-256/ML-DSA only and are refused, not substituted, for
-  the new algorithms; live nonce signing remains P-256 only.
+  the new algorithms.
+- **Live nonce signing for every algorithm.** `nonce_policy = "live"` now
+  works with every `sig_alg` on file and PKCS#11 keys (previously ECDSA P-256
+  only), using the same provider path, mechanisms and `[crypto]` policy as
+  batch signing. The demo key stays P-256 only.
 - **PKCS#11 signing for every algorithm.** HSM keys now sign `ecdsa-p384`,
   `ecdsa-p521`, RSA PKCS#1 v1.5 and RSASSA-PSS as well as `ecdsa-p256` and
   ML-DSA, through a `pkcs11` crypto provider: signing mechanisms are

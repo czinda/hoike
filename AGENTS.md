@@ -110,7 +110,9 @@ cargo run --bin hoike -- query --url http://localhost:2560 --serial 0A --issuer-
   every algorithm goes through `crypto/providers/pkcs11.rs` (`Pkcs11Provider`:
   mechanism discovery, combined-then-raw mechanism choice, session pool with
   one-shot recovery, public key bound by an on-token self-test signature, no
-  software fallback); `tests/pkcs11_softhsm.rs` runs it against SoftHSM2 and
+  software fallback). Live nonce signing (`live.rs::load_live_material_with_policy`)
+  uses `LiveSignerKey::Provider` for every PKCS#11 key and every non-P-256 file
+  key, with the same algorithm and policy as batch signing; `tests/pkcs11_softhsm.rs` runs it against SoftHSM2 and
   skips when SoftHSM2 is absent unless `HOIKE_REQUIRE_SOFTHSM` is set (CI). New signature algorithms get a
   registry row and provider support — do not add per-algorithm wrapper types or
   OID string matches elsewhere.
@@ -216,10 +218,11 @@ cargo run --bin hoike -- query --url http://localhost:2560 --serial 0A --issuer-
   the timestamp feed only. The changelog and syncrepl feeds accept the setting but have
   no periodic full-poll backstop — their reconciliation triggers are gap detection,
   feed failure, and migration.
-- **Crypto agility remainder**: demo keys, live nonce signing (software and
-  PKCS#11) and the dual-algorithm CLI path are still P-256/ML-DSA only via the
-  original bridges (`ecdsa_bridge.rs`, `ml_dsa_bridge.rs`, `pkcs11.rs`); config
-  validation refuses other algorithms there. Hardware ML-DSA and vendor HSMs are
+- **Crypto agility remainder**: demo keys and the dual-algorithm CLI path are
+  still P-256/ML-DSA only via the original bridges (`ecdsa_bridge.rs`,
+  `ml_dsa_bridge.rs`); the demo live key is P-256 only; config validation
+  refuses other algorithms there. The legacy `Pkcs11Signer` bridges in
+  `pkcs11.rs` are no longer used by the signer or live paths. Hardware ML-DSA and vendor HSMs are
   not exercised by tests (SoftHSM2 has no ML-DSA). CMS seals are P-256 or ML-DSA (the `ahu` verifier knows
   only those). No OpenSSL provider, no FIPS mode (`FipsStatus` is always
   `NotValidated`), no Ed25519/Ed448/SLH-DSA. See `docs/crypto-inventory-2026-12-16.md`.

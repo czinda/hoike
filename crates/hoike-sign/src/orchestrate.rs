@@ -441,7 +441,7 @@ pub fn sign_ca_scope(
 
     // Also protect on-demand generation against invalid live key/cert replacements.
     if ca_config.nonce_policy == "live" {
-        crate::live::load_live_material(ca_config)?;
+        crate::live::load_live_material_with_policy(ca_config, &policy)?;
     }
     let responder_cert_der = load_responder_cert(ca_config)?;
     let (seal_key, seal_cert_der) = load_seal_materials(ca_config)?;

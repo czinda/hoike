@@ -473,10 +473,14 @@ guide for source-bound snapshot/cookie checkpoints and full-refresh requirements
 The live/seal backend matrix is deliberately narrow: configured bundle seals
 are P-256 software keys (`seal_key` PKCS#8 file; ML-DSA seals remain available
 through the library and `ahu apply --seal-key` path), batch OCSP signing
-covers the algorithms in the table below, and live nonce signing covers the
-configured ECDSA P-256 key. Live nonce signing with any other algorithm and
-HSM-backed seal keys are separate extensions, not implied by the signing
-key's backend.
+covers the algorithms in the table below, and live nonce signing
+(`nonce_policy = "live"`) uses the same key and `sig_alg` as batch signing for
+file and PKCS#11 keys — the demo key signs live responses with ECDSA P-256
+only. The live key must be the one `responder_cert` (or, for CA-direct
+signing, the configured issuer key) certifies, and `[crypto] policy` applies
+to it. Live requests for one CA are signed one at a time, so an HSM's signing
+latency bounds that CA's nonce throughput. HSM-backed seal keys are a separate
+extension, not implied by the signing key's backend.
 
 ### Signature algorithms and cryptographic policy
 

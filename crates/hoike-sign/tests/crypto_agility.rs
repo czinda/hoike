@@ -18,8 +18,8 @@ use std::process::Command;
 
 use der::{Decode, Encode};
 use hoike_sign::crypto::{
-    CryptoError, CryptoPolicy, DigestAlgorithm, SignatureAlgorithm, SoftwareProvider,
-    signing_algorithm, verify_with_spki,
+    CryptoError, CryptoPolicy, CryptoProvider, DigestAlgorithm, SignatureAlgorithm,
+    SoftwareProvider, signing_algorithm, verify_with_spki,
 };
 use hoike_sign::source::unix_now;
 use hoike_sign::{
@@ -220,6 +220,77 @@ fn fresh_seal_cert(key: &p256::ecdsa::SigningKey) -> Vec<u8> {
     cert.to_der().unwrap()
 }
 
+/// Live nonce signing with the scope's configured key: the response carries
+/// the nonce and the configured algorithm, and verifies in Hoike and OpenSSL.
+fn assert_live_nonce_signing(
+    dir: &Path,
+    ca: &hoike_core::config::CaConfig,
+    cert_pem: &Path,
+    policy: &CryptoPolicy,
+) {
+    use hoike_sign::live::{
+        LiveCertStatus, LiveEcdsaSignature, load_live_material_with_policy, sign_live_response,
+    };
+    let sig_alg = ca.sig_alg.as_str();
+    let mut material = load_live_material_with_policy(ca, policy)
+        .unwrap_or_else(|e| panic!("{sig_alg}: live material: {e}"));
+    let cert_id = x509_ocsp::CertId {
+        hash_algorithm: spki::AlgorithmIdentifierOwned {
+            oid: der::asn1::ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.2.1"),
+            parameters: None,
+        },
+        issuer_name_hash: der::asn1::OctetString::new(vec![0xAA; 32]).unwrap(),
+        issuer_key_hash: der::asn1::OctetString::new(vec![0xBB; 32]).unwrap(),
+        serial_number: x509_cert::serial_number::SerialNumber::new(&[7u8]).unwrap(),
+    };
+    let nonce = [0x5a_u8; 32];
+    let response = sign_live_response::<_, LiveEcdsaSignature>(
+        &cert_id.to_der().unwrap(),
+        LiveCertStatus::Good,
+        &nonce,
+        &material.responder_key_bytes,
+        &mut material.key,
+        unix_now().unwrap(),
+        3600,
+        material.responder_cert_der.as_deref(),
+    )
+    .unwrap_or_else(|e| panic!("{sig_alg}: live signing: {e}"));
+    assert_eq!(
+        verify_ocsp_response_signature_with_policy(&response, policy)
+            .unwrap_or_else(|e| panic!("{sig_alg}: live response: {e}")),
+        Some(signing_algorithm(sig_alg).unwrap().signature)
+    );
+    let parsed = x509_ocsp::OcspResponse::from_der(&response).unwrap();
+    let basic =
+        x509_ocsp::BasicOcspResponse::from_der(parsed.response_bytes.unwrap().response.as_bytes())
+            .unwrap();
+    assert_eq!(basic.nonce().unwrap().0.as_bytes(), &nonce);
+    if !sig_alg.starts_with("ml-dsa") {
+        let file = format!("{sig_alg}-live.ocsp.der");
+        std::fs::write(dir.join(&file), &response).unwrap();
+        let out = Command::new("openssl")
+            .args([
+                "ocsp",
+                "-respin",
+                &file,
+                "-VAfile",
+                cert_pem.to_str().unwrap(),
+            ])
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            text.contains("Response verify OK"),
+            "{sig_alg} live: {text}"
+        );
+    }
+}
+
 fn responses(bundle_path: &Path) -> Vec<Vec<u8>> {
     let bundle = ahu::Bundle::from_file(bundle_path).unwrap();
     bundle
@@ -267,6 +338,14 @@ fn every_classical_algorithm_signs_responses_openssl_verifies() {
             unix_now().unwrap(),
         )
         .unwrap_or_else(|e| panic!("{sig_alg}: bundle admission: {e}"));
+
+        // The same key signs live nonce responses with the same algorithm.
+        assert_live_nonce_signing(
+            dir.path(),
+            &scope.config.ca[0],
+            &cert_pem,
+            &CryptoPolicy::compatibility(),
+        );
 
         let expected = signing_algorithm(sig_alg).unwrap().signature;
         let all = responses(&scope.bundle_path);
@@ -347,6 +426,62 @@ fn ml_dsa_file_keys_sign_through_the_provider_path() {
         sign_and_write_scope(&scope.config, &scope.sources, &scope.config.ca[0])
             .unwrap_or_else(|e| panic!("{sig_alg}: {e}"));
         assert_eq!(responses(&scope.bundle_path).len(), 2, "{sig_alg}");
+
+        // Live nonce signing with the same key, CA-direct: the key must be
+        // the configured issuer key, and the signature verifies under it.
+        {
+            use base64::Engine;
+            use hoike_sign::live::{
+                LiveCertStatus, LiveEcdsaSignature, load_live_material, sign_live_response,
+            };
+            let mut ca = scope.config.ca[0].clone();
+            let err = load_live_material(&ca).err().unwrap();
+            assert!(err.contains("issuer key"), "{sig_alg}: {err}");
+            let signer = hoike_sign::crypto::software_file_signer(
+                &key_path,
+                sig_alg,
+                &CryptoPolicy::compatibility(),
+            )
+            .unwrap();
+            ca.issuer_key_bytes_b64 = Some(
+                base64::engine::general_purpose::STANDARD.encode(signer.public_key().as_bytes()),
+            );
+            let mut material = load_live_material(&ca).unwrap();
+            let cert_id = x509_ocsp::CertId {
+                hash_algorithm: spki::AlgorithmIdentifierOwned {
+                    oid: der::asn1::ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.2.1"),
+                    parameters: None,
+                },
+                issuer_name_hash: der::asn1::OctetString::new(vec![0xAA; 32]).unwrap(),
+                issuer_key_hash: der::asn1::OctetString::new(vec![0xBB; 32]).unwrap(),
+                serial_number: x509_cert::serial_number::SerialNumber::new(&[7u8]).unwrap(),
+            };
+            let response = sign_live_response::<_, LiveEcdsaSignature>(
+                &cert_id.to_der().unwrap(),
+                LiveCertStatus::Good,
+                &[0x11; 16],
+                &material.responder_key_bytes,
+                &mut material.key,
+                unix_now().unwrap(),
+                3600,
+                None,
+            )
+            .unwrap();
+            let parsed = x509_ocsp::OcspResponse::from_der(&response).unwrap();
+            let basic = x509_ocsp::BasicOcspResponse::from_der(
+                parsed.response_bytes.unwrap().response.as_bytes(),
+            )
+            .unwrap();
+            let algorithm = signing_algorithm(sig_alg).unwrap().signature;
+            SoftwareProvider::new()
+                .verify(
+                    signer.public_key(),
+                    &algorithm,
+                    &basic.tbs_response_data.to_der().unwrap(),
+                    basic.signature.raw_bytes(),
+                )
+                .unwrap_or_else(|e| panic!("{sig_alg}: live response: {e}"));
+        }
 
         // The wrong parameter set for the configured sig_alg is refused.
         let other = if sig_alg == "ml-dsa-87" {

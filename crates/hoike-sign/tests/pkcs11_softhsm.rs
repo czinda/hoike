@@ -5,7 +5,8 @@
 //! raw `CKM_ECDSA` mechanism, RSA PKCS#1 v1.5 and RSASSA-PSS through both the
 //! combined (`CKM_SHA*_RSA_PKCS[_PSS]`) and raw (`CKM_RSA_PKCS[_PSS]`)
 //! mechanisms — plus mechanism discovery, key lookup, the fail-closed cases,
-//! session recovery, pool concurrency and the configured orchestration path.
+//! session recovery, pool concurrency, the configured orchestration path and
+//! live nonce signing.
 //!
 //! Skipped (with a note on stderr; a failure when `HOIKE_REQUIRE_SOFTHSM` is
 //! set, as in CI) when `softhsm2-util`, `pkcs11-tool`, the
@@ -327,10 +328,84 @@ session_pool_size = 2
     )
     .unwrap();
     let config = hoike_core::Config::from_file(&config_path).unwrap();
-    hoike_core::StateStore::initialize(&config.storage.state_db.join("state.json")).unwrap();
+    let state_file = config.storage.state_db.join("state.json");
+    if !state_file.exists() {
+        hoike_core::StateStore::initialize(&state_file).unwrap();
+    }
     let mut sources = PersistentSources::new();
     sources.insert("test".to_string(), Box::new(MockSource));
     (config, sources, bundle_path)
+}
+
+/// Live nonce signing with the scope's configured key: the response carries
+/// the nonce and the configured algorithm, and verifies in Hoike and OpenSSL.
+fn assert_live_nonce_signing(
+    dir: &Path,
+    ca: &hoike_core::config::CaConfig,
+    cert_pem: &Path,
+    policy: &CryptoPolicy,
+) {
+    use hoike_sign::live::{
+        LiveCertStatus, LiveEcdsaSignature, load_live_material_with_policy, sign_live_response,
+    };
+    let sig_alg = ca.sig_alg.as_str();
+    let mut material = load_live_material_with_policy(ca, policy)
+        .unwrap_or_else(|e| panic!("{sig_alg}: live material: {e}"));
+    let cert_id = x509_ocsp::CertId {
+        hash_algorithm: spki::AlgorithmIdentifierOwned {
+            oid: der::asn1::ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.2.1"),
+            parameters: None,
+        },
+        issuer_name_hash: der::asn1::OctetString::new(vec![0xAA; 32]).unwrap(),
+        issuer_key_hash: der::asn1::OctetString::new(vec![0xBB; 32]).unwrap(),
+        serial_number: x509_cert::serial_number::SerialNumber::new(&[7u8]).unwrap(),
+    };
+    let nonce = [0x5a_u8; 32];
+    let response = sign_live_response::<_, LiveEcdsaSignature>(
+        &cert_id.to_der().unwrap(),
+        LiveCertStatus::Good,
+        &nonce,
+        &material.responder_key_bytes,
+        &mut material.key,
+        unix_now().unwrap(),
+        3600,
+        material.responder_cert_der.as_deref(),
+    )
+    .unwrap_or_else(|e| panic!("{sig_alg}: live signing: {e}"));
+    assert_eq!(
+        verify_ocsp_response_signature_with_policy(&response, policy)
+            .unwrap_or_else(|e| panic!("{sig_alg}: live response: {e}")),
+        Some(signing_algorithm(sig_alg).unwrap().signature)
+    );
+    let parsed = x509_ocsp::OcspResponse::from_der(&response).unwrap();
+    let basic =
+        x509_ocsp::BasicOcspResponse::from_der(parsed.response_bytes.unwrap().response.as_bytes())
+            .unwrap();
+    assert_eq!(basic.nonce().unwrap().0.as_bytes(), &nonce);
+    if !sig_alg.starts_with("ml-dsa") {
+        let file = format!("{sig_alg}-live.ocsp.der");
+        std::fs::write(dir.join(&file), &response).unwrap();
+        let out = Command::new("openssl")
+            .args([
+                "ocsp",
+                "-respin",
+                &file,
+                "-VAfile",
+                cert_pem.to_str().unwrap(),
+            ])
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            text.contains("Response verify OK"),
+            "{sig_alg} live: {text}"
+        );
+    }
 }
 
 fn responses(bundle_path: &Path) -> Vec<Vec<u8>> {
@@ -692,6 +767,8 @@ fn softhsm_token_signs_every_supported_algorithm() {
         let signed = sign_and_write_scope(&config, &sources, &config.ca[0])
             .unwrap_or_else(|e| panic!("{sig_alg}: {e}"));
         assert_eq!(signed.entry_count, 2);
+        // Live nonce signing uses the same token key and mechanism.
+        assert_live_nonce_signing(dir, &config.ca[0], &cert_pem, &policy);
         let all = responses(&bundle_path);
         assert_eq!(all.len(), 2);
         for (i, response) in all.iter().enumerate() {
@@ -730,4 +807,26 @@ fn softhsm_token_signs_every_supported_algorithm() {
         "{err}"
     );
     assert!(!bundle_path.exists());
+    assert!(hoike_sign::live::load_live_material_with_policy(&config.ca[0], &policy).is_err());
+
+    // Live signing refuses a token key the responder certificate does not
+    // certify, and a key the policy forbids.
+    let (mut config, _, _) = hsm_scope(&token, "ecdsa-p384", "p384", Some(&wrong_cert));
+    hoike_sign::live::load_live_material_with_policy(&config.ca[0], &policy).unwrap();
+    let pqc_only = CryptoPolicy::profile("pqc-only").unwrap();
+    let err = hoike_sign::live::load_live_material_with_policy(&config.ca[0], &pqc_only)
+        .err()
+        .unwrap();
+    assert!(err.contains("policy"), "{err}");
+    let p256_signer = token.signer("p256", "ecdsa-p256").unwrap();
+    let (_, p256_cert) = token_certificate(dir, "ecdsa-p256", &p256_signer);
+    drop(p256_signer);
+    config.ca[0].responder_cert = Some(p256_cert);
+    let err = hoike_sign::live::load_live_material_with_policy(&config.ca[0], &policy)
+        .err()
+        .unwrap();
+    assert!(
+        err.contains("does not match responder certificate"),
+        "{err}"
+    );
 }

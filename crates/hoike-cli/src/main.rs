@@ -348,10 +348,11 @@ async fn run_server(config_path: PathBuf) {
 
     // A distinct signer is required for every live CA.
     for ca in config.ca.iter().filter(|ca| ca.nonce_policy == "live") {
-        let live = load_live_signer(ca).unwrap_or_else(|e| {
-            eprintln!("Failed to load live signer for {}: {e}", ca.label);
-            std::process::exit(1);
-        });
+        let live = hoike_server::LiveSignerState::from_config_with_crypto(ca, &config.crypto)
+            .unwrap_or_else(|e| {
+                eprintln!("Failed to load live signer for {}: {e}", ca.label);
+                std::process::exit(1);
+            });
         app_state = app_state.with_live_signer_for(&ca.label, live);
     }
 

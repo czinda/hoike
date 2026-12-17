@@ -765,12 +765,6 @@ impl Config {
                         ca.label, ca.sig_alg
                     )));
                 }
-                if ca.nonce_policy == "live" {
-                    return Err(crate::error::CoreError::Config(format!(
-                        "CA '{}': nonce_policy=live is not yet supported with {} signing",
-                        ca.label, ca.sig_alg
-                    )));
-                }
             }
             if !valid_sig_algs.contains(&ca.sig_alg.as_str()) {
                 return Err(crate::error::CoreError::Config(format!(
@@ -780,9 +774,15 @@ impl Config {
                     valid_sig_algs.join(", ")
                 )));
             }
-            if ca.is_ml_dsa() && ca.nonce_policy == "live" {
+            // Live nonce signing follows the batch matrix: any algorithm
+            // with a file or PKCS#11 key; the demo key is P-256 only.
+            if ca.is_ml_dsa()
+                && ca.nonce_policy == "live"
+                && matches!(&ca.signing_key, Some(SigningKeyConfig::Demo))
+            {
                 return Err(crate::error::CoreError::Config(format!(
-                    "CA '{}': nonce_policy=live is not yet supported with {} signing",
+                    "CA '{}': nonce_policy=live with {} requires a file-based or PKCS#11 \
+                     signing key (the demo live key is ecdsa-p256 only)",
                     ca.label, ca.sig_alg
                 )));
             }
