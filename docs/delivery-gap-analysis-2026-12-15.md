@@ -411,6 +411,18 @@ validation should reject anything but `edge`, `signer` and `combined`; until
 then the `Mode:` line of `hoike check` and the bundle-age alerts are the
 detection.
 
+**C18 — `hoike check` does not evaluate `[crypto]` policy for file keys.** 🟡
+*(found 2026-12-17 on 0.3.1, open)* The PKCS#11 probe applies the policy, so a
+violating HSM key fails `hoike check`. A file key is not checked: with an
+ECDSA P-384 file key and `policy = "cnsa-2.0"`, `hoike check` exits 0 and
+prints nothing about the policy, and `hoike serve` then exits 1 with `Initial
+signer pass failed: … cryptographic policy 'cnsa-2.0' forbids …`. The same
+applies to `allow_sha1_certid = false` with `certid_compat = "dual"`. Because a
+failed initial pass ends the process, a combined node with a perfectly valid
+bundle on disk stops serving. `hoike check` should run the same
+key/algorithm/CertID policy checks the signing pass does; until then
+`docs/operations.md` §11 tells operators the restart is the test.
+
 ### D. Operability — high
 
 **D1 — There is no operations documentation.** `docs/` contains five audit and

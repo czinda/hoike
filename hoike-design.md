@@ -6,9 +6,14 @@
 **Author:** Chris Zinda
 **Companion:** `ahu-format-spec.md`
 
-> **Implementation status:** Most features described here are implemented in
-> v0.2.0. For remaining gaps, see [README.md](README.md) — specifically the
-> Known Limitations section. Broadcast authentication for gossip is
+> **Implementation status:** Most features described here are implemented as
+> of v0.3.1; the per-section status notes below give the release each landed
+> in. For remaining gaps, see [README.md](README.md) — specifically the
+> Known Limitations section. v0.3.1 added a crypto provider layer that this
+> document does not otherwise describe: OCSP signing with ECDSA P-256/P-384/P-521,
+> RSA PKCS#1 v1.5, RSASSA-PSS and ML-DSA from file or PKCS#11 keys, and a
+> signer-side `[crypto]` policy
+> ([docs/crypto-inventory-2026-12-16.md](docs/crypto-inventory-2026-12-16.md)). Broadcast authentication for gossip is
 > implemented (Ed25519-signed, named-origin, explicit `auth_mode`); gossip
 > payload confidentiality, SWIM liveness authentication, and automatic bundle
 > pull-on-announce remain planned. Full PKIX seal chain validation and several
@@ -216,6 +221,14 @@ seconds present, no fractional seconds:
 - `thisUpdate` — when the status was known correct, i.e. the snapshot instant.
 - `nextUpdate` — REQUIRED under this profile. Never omit it.
 - `producedAt` — when signed. Usually equal to `thisUpdate`.
+
+> **As implemented:** the snapshot instant is the source's, not the signer's.
+> For a directory source it is the moment the mirror was read, so `thisUpdate`
+> and `producedAt` agree. For a CRL source it is the CRL's own `thisUpdate`:
+> re-signing an unchanged CRL advances `producedAt` and the epoch but not the
+> validity window, and no response outlives its source's `nextUpdate`
+> (a directory snapshot is given 24 hours). `docs/operations.md` §1 works
+> through what that does to the outage budget.
 
 **Jitter.** Clients refresh at `nextUpdate`, so identical `nextUpdate` values
 across millions of responses produce a synchronized stampede. Spread
@@ -511,7 +524,7 @@ the far side of an air gap confirm what they received before importing it.
 
 ## 9. Observability
 
-> **Status (v0.2.0): implemented.** All series below are registered in
+> **Status: implemented in v0.2.0, extended since.** All series below are registered in
 > `hoike-server/src/obs.rs` and exposed on `GET /metrics` (Prometheus text
 > format) via the `server.metrics_listen` private listener when built with
 > `--features metrics`. A structured audit log (`tracing` target `audit`) records
