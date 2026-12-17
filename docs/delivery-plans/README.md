@@ -5,14 +5,14 @@ One plan and one issue for every item the
 open, unbuilt or unqualified. Source register:
 [`docs/delivery-gap-analysis-2026-12-15.md`](../delivery-gap-analysis-2026-12-15.md).
 
-- **Written:** 2026-12-17, against `main` at `d7dd932` (0.3.1, untagged).
+- **Written:** 2026-12-17, against `main` at `d7dd932`, five commits past the `v0.3.1` tag.
 - Every plan was checked against the code at that commit; file and line
   references are from it and will drift.
 - Sizes: **S** under a week, **M** one to two weeks, **L** more. They are
   estimates for one engineer and include tests and documentation.
 - Items the page lists as closed or decided are not here: C14 (glibc floor
   stays at 2.38), C15 (musl cannot `dlopen`; inherent), C16 (licence texts,
-  fixed for the next release).
+  fixed in 0.3.1).
 
 ## Open defects
 
@@ -59,7 +59,7 @@ Each plan has a build path and a retire path. "L / S" is build / retire.
 
 | ID | Item | Plan | Issue | Size | Decision needed |
 |---|---|---|---|---|---|
-| R1 | 0.3.1 merged, not tagged | [R-release-0.3.1.md](R-release-0.3.1.md) | [czinda/hoike#35](https://github.com/czinda/hoike/issues/35) | S | Scope of 0.3.1; the tag is the owner's |
+| R1 | Next release: the ML-DSA key-loading fix is on `main` only | [R-next-release.md](R-next-release.md) | [czinda/hoike#35](https://github.com/czinda/hoike/issues/35) | S | Scope and number; the tag is the owner's |
 
 ## The five open decisions
 
@@ -76,9 +76,10 @@ the options; the recommendations are:
 
 ## Suggested order
 
-**Now — small, no decisions, and they change what 0.3.1 ships with**
+**Now — small, no decisions, and they belong in the next patch release**
 
-1. C18, C17, C12, C11 (about a week together), then tag 0.3.1 (R1).
+1. C18, C17, C12, C11 (about a week together), then cut 0.3.2 (R1), which
+   also ships the ML-DSA key-loading fix that is on `main` only.
 2. B4 work items 1–2 and 5–6 (PatternFly range, exact pin, stale references).
 3. G1 — the status file — so everything after it updates one place.
 

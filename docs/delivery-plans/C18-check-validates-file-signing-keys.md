@@ -1,7 +1,7 @@
 # C18 — `hoike check` does not load file signing keys or apply `[crypto]` policy to them
 
 - **Tracking:** [czinda/hoike#14](https://github.com/czinda/hoike/issues/14)
-- **Class:** open defect (0.3.1) · **Severity:** medium-high (a combined node stops serving) · **Size:** M (2–3 days)
+- **Class:** open defect (introduced with `[crypto]` policy in 0.3.1) · **Severity:** medium-high (a combined node stops serving) · **Size:** M (2–3 days)
 - **Decision needed:** none
 - **Verified at:** `d7dd932`
 
