@@ -17,6 +17,7 @@ pub mod algorithm;
 pub mod encoding;
 pub mod error;
 pub mod key;
+pub(crate) mod ml_dsa_key;
 pub mod policy;
 pub mod provider;
 pub mod providers;

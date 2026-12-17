@@ -191,28 +191,28 @@ impl MlDsaSignerVariant {
 /// Load an ML-DSA signer from PKCS#8 DER bytes, auto-detecting the parameter set
 /// from the AlgorithmIdentifier OID (RFC 9881).
 pub fn load_ml_dsa_signer_from_pkcs8_der(der_bytes: &[u8]) -> Result<MlDsaSignerVariant, String> {
-    use ml_dsa::pkcs8::DecodePrivateKey;
+    use crate::crypto::ml_dsa_key::{algorithm_oid, signing_key};
 
-    if let Ok(sk) = mldsa::SigningKey::<mldsa::MlDsa44>::from_pkcs8_der(der_bytes) {
-        return Ok(MlDsaSignerVariant::MlDsa44(MlDsaSigner::new(
-            sk,
+    let oid = algorithm_oid(der_bytes)
+        .map_err(|e| format!("key is not a PKCS#8 ML-DSA private key: {e}"))?;
+    let bad = |e: String| format!("ML-DSA private key: {e}");
+    match oid.as_str() {
+        ML_DSA_44_OID => Ok(MlDsaSignerVariant::MlDsa44(MlDsaSigner::new(
+            signing_key(der_bytes).map_err(bad)?,
             ML_DSA_44_OID,
-        )));
-    }
-    if let Ok(sk) = mldsa::SigningKey::<mldsa::MlDsa65>::from_pkcs8_der(der_bytes) {
-        return Ok(MlDsaSignerVariant::MlDsa65(MlDsaSigner::new(
-            sk,
+        ))),
+        ML_DSA_65_OID => Ok(MlDsaSignerVariant::MlDsa65(MlDsaSigner::new(
+            signing_key(der_bytes).map_err(bad)?,
             ML_DSA_65_OID,
-        )));
-    }
-    if let Ok(sk) = mldsa::SigningKey::<mldsa::MlDsa87>::from_pkcs8_der(der_bytes) {
-        return Ok(MlDsaSignerVariant::MlDsa87(MlDsaSigner::new(
-            sk,
+        ))),
+        ML_DSA_87_OID => Ok(MlDsaSignerVariant::MlDsa87(MlDsaSigner::new(
+            signing_key(der_bytes).map_err(bad)?,
             ML_DSA_87_OID,
-        )));
+        ))),
+        other => Err(format!(
+            "key algorithm {other} is not ML-DSA-44, ML-DSA-65 or ML-DSA-87"
+        )),
     }
-
-    Err("key does not contain a valid ML-DSA-44, ML-DSA-65, or ML-DSA-87 PKCS#8 private key".into())
 }
 
 pub fn ml_dsa_signature_size(variant: &str) -> usize {

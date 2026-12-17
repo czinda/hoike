@@ -340,6 +340,143 @@ jobs:
         run: ./scripts/enclave-smoke.sh
 
   # ──────────────────────────────────────────────
+  # 3b-2. SQL mirror backends against live servers
+  # ──────────────────────────────────────────────
+  # The PostgreSQL and MariaDB issuance-mirror backends are optional features
+  # (`mirror-postgres`, `mirror-mariadb`) that no other job's test run enables,
+  # and their store tests need a real server. They used to be `#[ignore]`d and
+  # ran nowhere. This job runs the whole mirror suite against service
+  # containers at the oldest and newest server lines it names;
+  # HOIKE_REQUIRE_SQL_MIRRORS turns a missing DSN into a failure, so the job
+  # cannot pass by skipping. The backends connect cleartext only (the TLS
+  # connector is not built), hence the explicit opt-outs in the DSNs.
+  sql-mirrors:
+    name: SQL mirrors (PostgreSQL ${{ matrix.postgres }}, MariaDB ${{ matrix.mariadb }})
+    runs-on: ubuntu-latest
+    needs: check
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - postgres: "14"
+            mariadb: "10.11"
+          - postgres: "17"
+            mariadb: "11.4"
+    env:
+      RUSTUP_TOOLCHAIN: "1.97"
+    services:
+      postgres:
+        image: postgres:${{ matrix.postgres }}
+        env:
+          POSTGRES_USER: hoike
+          POSTGRES_PASSWORD: hoike-ci
+          POSTGRES_DB: hoike_mirror
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U hoike -d hoike_mirror"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+      mariadb:
+        image: mariadb:${{ matrix.mariadb }}
+        env:
+          MARIADB_USER: hoike
+          MARIADB_PASSWORD: hoike-ci
+          MARIADB_DATABASE: hoike_mirror
+          MARIADB_RANDOM_ROOT_PASSWORD: "1"
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd "healthcheck.sh --connect --innodb_initialized"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.97"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: sql-mirrors
+      - name: Mirror suite against live PostgreSQL and MariaDB
+        env:
+          HOIKE_REQUIRE_SQL_MIRRORS: "1"
+          HOIKE_TEST_PG_DSN: postgres://hoike:hoike-ci@127.0.0.1:5432/hoike_mirror?sslmode=disable
+          HOIKE_TEST_MY_DSN: mysql://hoike:hoike-ci@127.0.0.1:3306/hoike_mirror?ssl-mode=DISABLED
+          # Plain output: the checks below match test result lines.
+          CARGO_TERM_COLOR: never
+        run: |
+          cargo test -p hoike-sign --locked --features mirror-postgres,mirror-mariadb mirror:: -- --color never 2>&1 | tee sql-mirrors.txt
+          test "${PIPESTATUS[0]}" -eq 0
+          # Ten live tests, five per backend; fail if any was skipped or filtered.
+          test "$(grep -cE '^test mirror::(postgres|mariadb)::tests::live_.* \.\.\. ok$' sql-mirrors.txt)" -eq 10
+          if grep -q 'SKIPPED' sql-mirrors.txt; then exit 1; fi
+
+  # ──────────────────────────────────────────────
+  # 3b-3. ML-DSA against independent implementations
+  # ──────────────────────────────────────────────
+  # The runner image's OpenSSL (3.0) has no ML-DSA and SoftHSM2 has no
+  # CKM_ML_DSA, so in the jobs above ML-DSA is checked only by Hoike's own
+  # verifier. This job runs where both gaps close: Debian 13 ships OpenSSL
+  # 3.5, and Kryoptic — built here from its published crate, pinned by
+  # checksum — is a PKCS#11 token with ML-DSA. OpenSSL generates the keys and
+  # verifies every response; Kryoptic holds ML-DSA-44/65/87 keys and signs
+  # through the same provider path an HSM deployment uses. The REQUIRE
+  # variables turn a skip into a failure. Kryoptic links the system libcrypto
+  # and libsqlite3, hence their -dev packages below.
+  pqc:
+    name: ML-DSA interop (OpenSSL 3.5, Kryoptic)
+    runs-on: ubuntu-latest
+    needs: check
+    container: debian:trixie
+    env:
+      RUSTUP_TOOLCHAIN: "1.97"
+      KRYOPTIC_VERSION: "1.5.5"
+      KRYOPTIC_SHA256: be84b6ce029b23da0698dc305e6867cdc15d186c7b5c335aaff82928e9eb8c87
+    steps:
+      - name: Install build dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates curl git build-essential cmake pkg-config \
+            openssl libssl-dev libsqlite3-dev clang libclang-dev
+          openssl version
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.97"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: pqc
+      - name: Build the Kryoptic PKCS#11 module
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/kryoptic"
+          cd "$RUNNER_TEMP/kryoptic"
+          curl -fsSL -o kryoptic.crate \
+            "https://crates.io/api/v1/crates/kryoptic/${KRYOPTIC_VERSION}/download"
+          echo "${KRYOPTIC_SHA256}  kryoptic.crate" | sha256sum -c -
+          tar xzf kryoptic.crate
+          cd "kryoptic-${KRYOPTIC_VERSION}"
+          cargo build --release --locked --features pqc
+          test -f target/release/libkryoptic_pkcs11.so
+          echo "HOIKE_KRYOPTIC_MODULE=$PWD/target/release/libkryoptic_pkcs11.so" >> "$GITHUB_ENV"
+      - name: ML-DSA against OpenSSL and on a Kryoptic token
+        shell: bash
+        env:
+          HOIKE_REQUIRE_OPENSSL_MLDSA: "1"
+          HOIKE_REQUIRE_KRYOPTIC: "1"
+          # Plain output: the checks below match test result lines.
+          CARGO_TERM_COLOR: never
+        run: |
+          cargo test -p hoike-sign --locked --features pkcs11 \
+            --test crypto_agility --test pkcs11_kryoptic -- --color never 2>&1 | tee pqc.txt
+          # Fail if any of the three was renamed, filtered out or not run.
+          for t in ml_dsa_interoperates_with_openssl \
+                   authenticates_openssl_issued_ml_dsa_crls \
+                   kryoptic_token_signs_ml_dsa_and_classical_algorithms; do
+            grep -qE "^test ${t} \.\.\. ok$" pqc.txt
+          done
+
+  # ──────────────────────────────────────────────
   # 3c. Deployment assets
   # ──────────────────────────────────────────────
   # The units and alert rules in deploy/ are shipped artifacts, so they are
@@ -516,7 +653,7 @@ jobs:
   publish-image:
     name: Publish tested image
     runs-on: ubuntu-latest
-    needs: [check, test, build, enclave, deploy-assets, platform, audit, container]
+    needs: [check, test, build, enclave, sql-mirrors, pqc, deploy-assets, platform, audit, container]
     if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
     permissions:
       contents: read

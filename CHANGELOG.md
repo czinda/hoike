@@ -13,9 +13,10 @@ for what is built versus what is qualified.
 
 Cryptographic agility: more signature algorithms, on file keys and on HSMs.
 The ahu bundle format is unchanged and existing configurations parse
-unchanged. Both test suites pass — 373 on default features and 427 with
-`tls,metrics,pkcs11,dogtag-sync` (the PKCS#11 test against SoftHSM2).
-Hardware ML-DSA and vendor HSMs are not exercised by these tests.
+unchanged. Both test suites pass — 377 on default features and 432 with
+`tls,metrics,pkcs11,dogtag-sync` (the PKCS#11 tests against SoftHSM2 and
+Kryoptic). ML-DSA on a token is exercised on Kryoptic, a software token;
+vendor HSMs are not exercised by these tests.
 
 ### Added
 
@@ -77,6 +78,26 @@ Hardware ML-DSA and vendor HSMs are not exercised by these tests.
   it, and the Security Audit job fails a dependency change that does not.
 - README **Which release artifact**: which archive runs on which distribution,
   and that the musl build cannot sign through PKCS#11.
+- **ML-DSA is tested against independent implementations.** Until now ML-DSA
+  responses were checked only by Hoike's own verifier, and no test put an
+  ML-DSA key on a token. A new CI job (`pqc`, Debian 13) does both. Against
+  OpenSSL 3.5: OpenSSL generates ML-DSA-44/65/87 keys and certificates,
+  Hoike signs with them, and `openssl ocsp` verifies every response, batch
+  and live nonce; Hoike authenticates ML-DSA CRLs OpenSSL signed and rejects
+  an altered one. Against Kryoptic 1.5.5, a PKCS#11 token with `CKM_ML_DSA`:
+  keys are generated on the token and taken through mechanism discovery, the
+  startup probe, batch and live nonce signing and `[crypto] policy`, with
+  P-256, P-384 and RSA keys repeated there as a second PKCS#11
+  implementation beside SoftHSM2.
+- **The PostgreSQL and MariaDB mirror tests run.** The ten live-database
+  tests were `#[ignore]`d and no CI job enabled their features, so they had
+  never run in CI. A new job (`sql-mirrors`) runs the mirror suite against
+  PostgreSQL 14 and 17 and MariaDB 10.11 and 11.4 service containers and
+  fails if any of the ten is skipped. Locally they run whenever
+  `HOIKE_TEST_PG_DSN` / `HOIKE_TEST_MY_DSN` are set.
+- README **Running tests** lists the tests that need outside software, what
+  each needs, and the `HOIKE_REQUIRE_*` variable that makes a skip a failure.
+  Both new jobs gate image publication.
 
 ### Changed
 
@@ -94,6 +115,20 @@ Hardware ML-DSA and vendor HSMs are not exercised by these tests.
   curve against the signature algorithm instead of assuming P-256.
 
 ### Fixed
+
+- **ML-DSA signing keys written by OpenSSL load.** `openssl genpkey
+  -algorithm ML-DSA-65` writes the private key in the `both` form of RFC 9881
+  §6 — the 32-byte seed and the expanded key together — and Hoike read only
+  the bare `seed` form, so the file an operator is most likely to have was
+  refused — on 0.3.0 with `key does not contain a valid ML-DSA-44, ML-DSA-65,
+  or ML-DSA-87 PKCS#8 private key`. Both forms now load, for
+  ML-DSA-44, -65 and -87, in batch signing, live nonce signing and the
+  `hoike sign --pq-signing-key` path.
+  With the `both` form the seed must derive the expanded key stored beside
+  it, or the key is refused. A file holding only the expanded key
+  (`expandedKey`, OpenSSL's `priv-only`) is still refused, because no seed can
+  be recovered from it, and the error now says so and names the forms that
+  work.
 
 - **Release archives and the container image carry the licence texts.** The
   0.3.0 archives held `hoike` and `ahu` and nothing else, and the image held

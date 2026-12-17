@@ -10,28 +10,27 @@
 //!
 //! Skipped (with a note on stderr; a failure when `HOIKE_REQUIRE_SOFTHSM` is
 //! set, as in CI) when `softhsm2-util`, `pkcs11-tool`, the
-//! SoftHSM module or `openssl` is not installed. SoftHSM2 has no ML-DSA, so
-//! hardware ML-DSA is not covered here.
+//! SoftHSM module or `openssl` is not installed. SoftHSM2 has no ML-DSA;
+//! `pkcs11_kryoptic.rs` covers ML-DSA on a token.
 //!
 //! Everything runs in one test function: `SOFTHSM2_CONF` is process-global
 //! and must be set before the module is first loaded.
 #![cfg(feature = "pkcs11")]
 
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use cryptoki::mechanism::MechanismType;
-use der::{Decode, Encode};
-use hoike_sign::crypto::encoding::signature_algorithm_identifier;
 use hoike_sign::crypto::{
-    CryptoError, CryptoPolicy, CryptoProvider, Pkcs11Provider, ProviderSigner, PublicKey,
-    SoftwareProvider, pkcs11_signer, signing_algorithm,
+    CryptoError, CryptoPolicy, CryptoProvider, Pkcs11Provider, ProviderSigner, SoftwareProvider,
+    pkcs11_signer, signing_algorithm,
 };
-use hoike_sign::source::unix_now;
-use hoike_sign::{
-    CaIdentity, CertificateStatus, Epoch, PersistentSources, Pkcs11Config, RevocationSource,
-    StatusChange, StatusSnapshot, sign_and_write_scope, verify_ocsp_response_signature_with_policy,
+use hoike_sign::{sign_and_write_scope, verify_ocsp_response_signature_with_policy};
+
+mod pkcs11_support;
+use pkcs11_support::{
+    Token, assert_live_nonce_signing, hsm_scope, openssl_verifies, responses, run,
+    token_certificate, tool_available,
 };
 
 const PIN: &str = "648219";
@@ -50,371 +49,6 @@ fn softhsm_module() -> Option<PathBuf> {
     .iter()
     .map(PathBuf::from)
     .find(|p| p.exists())
-}
-
-fn tool_available(tool: &str, arg: &str) -> bool {
-    Command::new(tool).arg(arg).output().is_ok()
-}
-
-fn run(tool: &str, dir: &Path, args: &[&str]) -> String {
-    let out = Command::new(tool)
-        .args(args)
-        .current_dir(dir)
-        .env("SOFTHSM2_CONF", dir.join("softhsm2.conf"))
-        .output()
-        .unwrap_or_else(|e| panic!("run {tool}: {e}"));
-    let text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert!(out.status.success(), "{tool} {args:?} failed:\n{text}");
-    text
-}
-
-struct Token {
-    dir: tempfile::TempDir,
-    module: String,
-}
-
-impl Token {
-    fn pkcs11_tool(&self, args: &[&str]) -> String {
-        let mut full = vec!["--module", &self.module, "--login", "--pin", PIN];
-        full.extend_from_slice(args);
-        run("pkcs11-tool", self.dir.path(), &full)
-    }
-
-    fn keygen(&self, key_type: &str, label: &str, id: &str) {
-        self.pkcs11_tool(&[
-            "--keypairgen",
-            "--key-type",
-            key_type,
-            "--label",
-            label,
-            "--id",
-            id,
-        ]);
-    }
-
-    fn config(&self, label: Option<&str>, id: Option<&[u8]>) -> Pkcs11Config {
-        Pkcs11Config {
-            module_path: self.module.clone(),
-            slot_id: None,
-            token_label: Some(TOKEN.to_string()),
-            pin: PIN.to_string(),
-            key_label: label.map(str::to_owned),
-            key_id: id.map(<[u8]>::to_vec),
-            session_pool_size: 3,
-        }
-    }
-
-    fn signer(&self, label: &str, sig_alg: &str) -> Result<ProviderSigner, CryptoError> {
-        pkcs11_signer(
-            &self.config(Some(label), None),
-            sig_alg,
-            &CryptoPolicy::compatibility(),
-            &[],
-        )
-    }
-}
-
-/// `openssl dgst -verify` over a signature the token produced.
-fn openssl_verifies(dir: &Path, sig_alg: &str, public: &PublicKey, msg: &[u8], sig: &[u8]) {
-    let name = |ext: &str| format!("{sig_alg}.{ext}");
-    std::fs::write(dir.join(name("pub.der")), public.to_spki_der().unwrap()).unwrap();
-    std::fs::write(dir.join(name("msg")), msg).unwrap();
-    std::fs::write(dir.join(name("sig")), sig).unwrap();
-    let digest = match signing_algorithm(sig_alg).unwrap().signature.digest() {
-        Some(hoike_sign::crypto::DigestAlgorithm::Sha384) => "-sha384",
-        Some(hoike_sign::crypto::DigestAlgorithm::Sha512) => "-sha512",
-        _ => "-sha256",
-    };
-    let (pub_file, sig_file, msg_file) = (name("pub.der"), name("sig"), name("msg"));
-    let mut args = vec![
-        "dgst",
-        digest,
-        "-keyform",
-        "DER",
-        "-verify",
-        &pub_file,
-        "-signature",
-        &sig_file,
-    ];
-    if sig_alg.starts_with("rsa-pss") {
-        args.extend([
-            "-sigopt",
-            "rsa_padding_mode:pss",
-            "-sigopt",
-            "rsa_pss_saltlen:digest",
-            "-sigopt",
-            "rsa_mgf1_md:",
-        ]);
-        // The MGF1 digest equals the message digest.
-        let last = args.len() - 1;
-        args[last] = match digest {
-            "-sha384" => "rsa_mgf1_md:sha384",
-            "-sha512" => "rsa_mgf1_md:sha512",
-            _ => "rsa_mgf1_md:sha256",
-        };
-    }
-    args.push(&msg_file);
-    let text = run("openssl", dir, &args);
-    assert!(text.contains("Verified OK"), "{sig_alg}: {text}");
-}
-
-struct MockSource;
-
-impl RevocationSource for MockSource {
-    fn snapshot(&self, _ca: &CaIdentity) -> hoike_sign::Result<StatusSnapshot> {
-        let now = unix_now()?;
-        Ok(StatusSnapshot {
-            entries: [
-                (vec![0x01], CertificateStatus::Good),
-                (vec![0x02], CertificateStatus::Good),
-            ]
-            .into_iter()
-            .collect(),
-            this_update: now,
-            next_update: Some(now + 86400),
-            ..Default::default()
-        })
-    }
-    fn changes_since(
-        &self,
-        _ca: &CaIdentity,
-        _since: Epoch,
-    ) -> hoike_sign::Result<Vec<StatusChange>> {
-        Ok(vec![])
-    }
-    fn supports_streaming(&self) -> bool {
-        false
-    }
-}
-
-/// A certificate for the token key, self-signed *by the token*: an OpenSSL
-/// certificate for a throwaway key with the subject key replaced and the
-/// signature redone on the HSM.
-fn token_certificate(dir: &Path, sig_alg: &str, signer: &ProviderSigner) -> (PathBuf, PathBuf) {
-    let throwaway = format!("{sig_alg}.throwaway.pem");
-    run(
-        "openssl",
-        dir,
-        &[
-            "req",
-            "-x509",
-            "-newkey",
-            "ec",
-            "-pkeyopt",
-            "ec_paramgen_curve:P-256",
-            "-nodes",
-            "-keyout",
-            "throwaway.key",
-            "-subj",
-            "/CN=hoike hsm responder",
-            "-days",
-            "2",
-            "-addext",
-            "keyUsage=critical,digitalSignature",
-            "-outform",
-            "DER",
-            "-out",
-            &throwaway,
-        ],
-    );
-    let mut cert =
-        x509_cert::Certificate::from_der(&std::fs::read(dir.join(&throwaway)).unwrap()).unwrap();
-    let algorithm = signature_algorithm_identifier(signer.algorithm()).unwrap();
-    cert.tbs_certificate.subject_public_key_info =
-        spki::SubjectPublicKeyInfoOwned::from_der(&signer.public_key().to_spki_der().unwrap())
-            .unwrap();
-    cert.tbs_certificate.signature = algorithm.clone();
-    cert.signature_algorithm = algorithm;
-    let signature = signer
-        .sign_message(&cert.tbs_certificate.to_der().unwrap())
-        .unwrap();
-    cert.signature = der::asn1::BitString::from_bytes(&signature).unwrap();
-    let der_path = dir.join(format!("{sig_alg}.hsm.cert.der"));
-    let pem_path = dir.join(format!("{sig_alg}.hsm.cert.pem"));
-    std::fs::write(&der_path, cert.to_der().unwrap()).unwrap();
-    run(
-        "openssl",
-        dir,
-        &[
-            "x509",
-            "-inform",
-            "DER",
-            "-in",
-            der_path.to_str().unwrap(),
-            "-out",
-            pem_path.to_str().unwrap(),
-        ],
-    );
-    (pem_path, der_path)
-}
-
-fn fresh_seal_cert(key: &p256::ecdsa::SigningKey) -> Vec<u8> {
-    use p256::ecdsa::signature::Signer;
-    let mut cert =
-        x509_cert::Certificate::from_der(&hoike_sign::generate_seal_cert(key).unwrap()).unwrap();
-    let now = unix_now().unwrap();
-    let time = |seconds: u64| {
-        x509_cert::time::Time::UtcTime(
-            der::asn1::UtcTime::from_unix_duration(std::time::Duration::from_secs(seconds))
-                .unwrap(),
-        )
-    };
-    cert.tbs_certificate.validity = x509_cert::time::Validity {
-        not_before: time(now - 60),
-        not_after: time(now + 86400),
-    };
-    let sig: p256::ecdsa::Signature = key.sign(&cert.tbs_certificate.to_der().unwrap());
-    cert.signature = der::asn1::BitString::from_bytes(sig.to_der().as_bytes()).unwrap();
-    cert.to_der().unwrap()
-}
-
-/// A configured signer scope whose signing key is on the token.
-fn hsm_scope(
-    token: &Token,
-    sig_alg: &str,
-    key_label: &str,
-    responder_cert: Option<&Path>,
-) -> (hoike_core::Config, PersistentSources, PathBuf) {
-    use p256::pkcs8::EncodePrivateKey;
-    let dir = token.dir.path();
-    let seal_key = p256::ecdsa::SigningKey::from_bytes((&[0x5e; 32]).into()).unwrap();
-    let seal_key_path = dir.join("seal.p8");
-    std::fs::write(&seal_key_path, seal_key.to_pkcs8_der().unwrap().as_bytes()).unwrap();
-    let seal_cert_path = dir.join("seal.der");
-    std::fs::write(&seal_cert_path, fresh_seal_cert(&seal_key)).unwrap();
-    let bundle_path = dir.join(format!("{sig_alg}-{key_label}.ahu"));
-    let responder = responder_cert
-        .map(|p| format!("responder_cert = \"{}\"\n", p.display()))
-        .unwrap_or_default();
-    let config_path = dir.join(format!("{sig_alg}-{key_label}.toml"));
-    std::fs::write(
-        &config_path,
-        format!(
-            r#"
-[server]
-[storage]
-bundle_dir = "{dir}/bundles-{alg}-{key_label}"
-state_db = "{dir}/state-{alg}-{key_label}"
-seal_signer_pins = ["{seal_cert}"]
-[[ca]]
-label = "test"
-issuer_name_der_b64 = "bmFtZQ=="
-issuer_key_bytes_b64 = "a2V5"
-bundle_file = "{bundle}"
-sig_alg = "{alg}"
-certid_compat = "sha256"
-seal_key = "{seal_key}"
-seal_cert = "{seal_cert}"
-{responder}
-[ca.signing_key]
-type = "pkcs11"
-module = "{module}"
-token_label = "{TOKEN}"
-pin = "{PIN}"
-key_label = "{key_label}"
-session_pool_size = 2
-"#,
-            dir = dir.display(),
-            alg = sig_alg,
-            seal_cert = seal_cert_path.display(),
-            seal_key = seal_key_path.display(),
-            bundle = bundle_path.display(),
-            module = token.module,
-        ),
-    )
-    .unwrap();
-    let config = hoike_core::Config::from_file(&config_path).unwrap();
-    let state_file = config.storage.state_db.join("state.json");
-    if !state_file.exists() {
-        hoike_core::StateStore::initialize(&state_file).unwrap();
-    }
-    let mut sources = PersistentSources::new();
-    sources.insert("test".to_string(), Box::new(MockSource));
-    (config, sources, bundle_path)
-}
-
-/// Live nonce signing with the scope's configured key: the response carries
-/// the nonce and the configured algorithm, and verifies in Hoike and OpenSSL.
-fn assert_live_nonce_signing(
-    dir: &Path,
-    ca: &hoike_core::config::CaConfig,
-    cert_pem: &Path,
-    policy: &CryptoPolicy,
-) {
-    use hoike_sign::live::{
-        LiveCertStatus, LiveEcdsaSignature, load_live_material_with_policy, sign_live_response,
-    };
-    let sig_alg = ca.sig_alg.as_str();
-    let mut material = load_live_material_with_policy(ca, policy)
-        .unwrap_or_else(|e| panic!("{sig_alg}: live material: {e}"));
-    let cert_id = x509_ocsp::CertId {
-        hash_algorithm: spki::AlgorithmIdentifierOwned {
-            oid: der::asn1::ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.2.1"),
-            parameters: None,
-        },
-        issuer_name_hash: der::asn1::OctetString::new(vec![0xAA; 32]).unwrap(),
-        issuer_key_hash: der::asn1::OctetString::new(vec![0xBB; 32]).unwrap(),
-        serial_number: x509_cert::serial_number::SerialNumber::new(&[7u8]).unwrap(),
-    };
-    let nonce = [0x5a_u8; 32];
-    let response = sign_live_response::<_, LiveEcdsaSignature>(
-        &cert_id.to_der().unwrap(),
-        LiveCertStatus::Good,
-        &nonce,
-        &material.responder_key_bytes,
-        &mut material.key,
-        unix_now().unwrap(),
-        3600,
-        material.responder_cert_der.as_deref(),
-    )
-    .unwrap_or_else(|e| panic!("{sig_alg}: live signing: {e}"));
-    assert_eq!(
-        verify_ocsp_response_signature_with_policy(&response, policy)
-            .unwrap_or_else(|e| panic!("{sig_alg}: live response: {e}")),
-        Some(signing_algorithm(sig_alg).unwrap().signature)
-    );
-    let parsed = x509_ocsp::OcspResponse::from_der(&response).unwrap();
-    let basic =
-        x509_ocsp::BasicOcspResponse::from_der(parsed.response_bytes.unwrap().response.as_bytes())
-            .unwrap();
-    assert_eq!(basic.nonce().unwrap().0.as_bytes(), &nonce);
-    if !sig_alg.starts_with("ml-dsa") {
-        let file = format!("{sig_alg}-live.ocsp.der");
-        std::fs::write(dir.join(&file), &response).unwrap();
-        let out = Command::new("openssl")
-            .args([
-                "ocsp",
-                "-respin",
-                &file,
-                "-VAfile",
-                cert_pem.to_str().unwrap(),
-            ])
-            .current_dir(dir)
-            .output()
-            .unwrap();
-        let text = format!(
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        assert!(
-            text.contains("Response verify OK"),
-            "{sig_alg} live: {text}"
-        );
-    }
-}
-
-fn responses(bundle_path: &Path) -> Vec<Vec<u8>> {
-    let bundle = ahu::Bundle::from_file(bundle_path).unwrap();
-    bundle
-        .index
-        .iter()
-        .filter_map(|record| bundle.entry_bytes(record).map(<[u8]>::to_vec))
-        .collect()
 }
 
 /// (sig_alg, key label on the token).
@@ -488,6 +122,8 @@ fn softhsm_token_signs_every_supported_algorithm() {
     let token = Token {
         dir,
         module: module.to_str().unwrap().to_string(),
+        label: TOKEN.to_string(),
+        pin: PIN.to_string(),
     };
     let dir = token.dir.path();
     token.keygen("EC:prime256v1", "p256", "01");

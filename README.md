@@ -128,8 +128,19 @@ cargo test --workspace
 cargo test --workspace --features tls,metrics,pkcs11,dogtag-sync
 ```
 
-These are overlapping configurations, not two independent suites. Supply-chain
-checks run the same way CI runs them:
+These are overlapping configurations, not two independent suites. Some tests
+need software that is not always present, and skip with a note when it is
+missing. Each has a variable that turns the skip into a failure, which CI
+sets:
+
+| Tests | Need | Must-run variable |
+|---|---|---|
+| PKCS#11 against SoftHSM2 (`pkcs11_softhsm`) | `softhsm2`, `opensc`, `openssl` | `HOIKE_REQUIRE_SOFTHSM` |
+| PKCS#11 with ML-DSA against Kryoptic (`pkcs11_kryoptic`) | the Kryoptic module (`HOIKE_KRYOPTIC_MODULE` or a standard path) | `HOIKE_REQUIRE_KRYOPTIC` |
+| ML-DSA against OpenSSL (`crypto_agility`) | `openssl` 3.5 or later | `HOIKE_REQUIRE_OPENSSL_MLDSA` |
+| PostgreSQL and MariaDB mirrors (`mirror::`, features `mirror-postgres,mirror-mariadb`) | servers reachable at `HOIKE_TEST_PG_DSN` and `HOIKE_TEST_MY_DSN` | `HOIKE_REQUIRE_SQL_MIRRORS` |
+
+Supply-chain checks run the same way CI runs them:
 
 ```bash
 cargo audit --deny unsound --deny yanked
@@ -496,8 +507,10 @@ mode additionally requires a successful complete source refresh; see the migrati
 guide for source-bound snapshot/cookie checkpoints and full-refresh requirements.
 
 The live/seal backend matrix is deliberately narrow: configured bundle seals
-are P-256 software keys (`seal_key` PKCS#8 file; ML-DSA seals remain available
-through the library and `ahu apply --seal-key` path), batch OCSP signing
+are P-256 software keys (`seal_key` PKCS#8 file, and the same for
+`hoike sign --seal-key` and `ahu apply --seal-key`; an ML-DSA seal can be
+produced only through the library API, and the `ahu` verifier admits one),
+batch OCSP signing
 covers the algorithms in the table below, and live nonce signing
 (`nonce_policy = "live"`) uses the same key and `sig_alg` as batch signing for
 file and PKCS#11 keys — the demo key signs live responses with ECDSA P-256
