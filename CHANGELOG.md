@@ -116,6 +116,25 @@ Hardware ML-DSA and vendor HSMs are not exercised by these tests.
   back-out advice now excepts the 0.2.0 release, whose binaries are not
   qualified to read 0.3.0 state.
 
+- **Runbook: the outage budget for CRL sources was wrong.** `docs/operations.md`
+  gave `validity_secs − batch_interval` for every deployment. That holds for a
+  directory source. With a CRL source a response's `thisUpdate` is the CRL's
+  own, so re-signing an unchanged CRL does not move the window: the budget is
+  `validity_secs` minus the age of the newest CRL, and `validity_secs` must
+  exceed the CA's CRL publication interval. The runbook also now says that a
+  directory snapshot is good for 24 hours (so `validity_secs` above 86400 has
+  no effect there, and at 86400 the jitter is capped away), and that a signer
+  or combined node whose initial pass fails exits instead of serving the
+  bundle on disk. `hoike-design.md` records the same.
+
+- **Runbook covers the 0.3.1 cryptographic settings.** New in
+  `docs/operations.md` §11: what `sig_alg` and `[crypto]` policy govern (the
+  policy is signer-side and does not filter what an edge serves), how to
+  change a CA's algorithm, the order in which to tighten a policy and what a
+  violation looks like at startup, what `certid_compat = "sha256"` does to
+  SHA-1 CertID clients, and what to expect from the PKCS#11 probe and session
+  recovery. §9 records that a 0.3.0 binary rejects a `[crypto]` section.
+
 ## [0.3.0] — 2026-12-16
 
 ### Known issues in the 0.3.0 artifacts

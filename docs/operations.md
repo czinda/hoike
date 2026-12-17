@@ -32,12 +32,37 @@ is **82 800 seconds — 23 hours**. That is how long the signer, the CA database
 the directory server and the operator can all be unavailable before relying
 parties start seeing expired responses.
 
-Three corrections to that figure in practice:
+**That formula assumes the window starts when hoike signs, which is true for a
+directory source and not for a CRL source.** A response's `thisUpdate` is the
+source's own snapshot time, and `nextUpdate` is counted from it:
+
+| Source | `thisUpdate` is | What refills the budget |
+|---|---|---|
+| Directory (`dogtag-sync`) | The moment the signer read the mirror — effectively the generation time. | Every signing pass. The formula above applies. |
+| CRL | The CRL's own `thisUpdate`. | **A newer CRL from the CA.** Re-signing an unchanged CRL every `batch_interval` advances the epoch and `producedAt` but produces the same `thisUpdate` and the same `nextUpdate`. |
+
+So for a CRL source the budget at any instant is:
+
+```
+signer outage budget  =  validity_secs  −  (age of the newest CRL the signer has read)
+```
+
+and the number to design around is the CA's CRL publication interval, not
+`batch_interval`. `validity_secs` has to be comfortably longer than that
+interval. A CA that publishes a CRL every 24 hours, signed with the default
+`validity_secs = 86400`, leaves responses expiring at about the moment the
+next CRL arrives — a budget of zero. Once the newest CRL is older than
+`validity_secs`, the signer refuses to produce at all (`generated response
+would already be expired`); a running node logs `signer_generation_failed`
+and keeps serving what it has until that expires, and a signer or combined
+node *started* in that state exits (§14).
+
+Three further corrections apply in practice:
 
 | Factor | Effect |
 |---|---|
-| `jitter_secs` (default 7200) | A per-certificate offset (deterministic, from a hash of the serial), *added* to `nextUpdate` so a fleet does not expire in lockstep. It only ever extends the window, so the budget above is the floor, not the average. Confirm with `ahu inspect`: `next_update_max − next_update_min` equals `jitter_secs`. |
-| The source's own `nextUpdate` | A bundle's window is capped by the CRL's (or directory snapshot's) own `nextUpdate`. A CRL issued with a 6-hour `nextUpdate` caps your budget at 6 hours regardless of `validity_secs`. |
+| `jitter_secs` (default 7200) | A per-certificate offset (deterministic, from a hash of the serial), *added* to `nextUpdate` so a fleet does not expire in lockstep. It only ever extends the window, so the budget above is the floor, not the average — unless the source's `nextUpdate` (next row) cuts it off. Confirm with `ahu inspect`: `next_update_max − next_update_min` is `jitter_secs`, or less when capped. |
+| The source's own `nextUpdate` | No response outlives the source it came from. A CRL issued with a 6-hour `nextUpdate` caps your budget at 6 hours regardless of `validity_secs`. A directory snapshot is treated as good for 24 hours from the moment it was read, so with a `dogtag-sync` source `validity_secs` above 86400 has no effect, and at the default 86400 the jitter is capped away: every response in a generation carries the same `nextUpdate`. Lower `validity_secs` if you want the spread. |
 | `max_age_fraction` (default 0.5) | Downstream HTTP caches are told to hold a response for half its validity. It does not change the budget, but it does mean a client may serve a cached response for up to that long after you publish a correction. |
 
 Widening the budget means raising `validity_secs`, which lengthens the window
@@ -522,6 +547,15 @@ read state that 0.3.0 has written, so take a backup of the state directory
 Check `CHANGELOG.md` for the release you are moving to before upgrading a
 signer; a feature-set or configuration change is called out there.
 
+**0.3.0 → 0.3.1 and back.** 0.3.1 adds the `[crypto]` section, the
+non-P-256 `sig_alg` values, and the PKCS#11 `key_id` and `session_pool_size`
+settings (§11). None is required: a 0.3.0 configuration runs unchanged, under
+the `compatibility` policy. The settings are one-way, though. A 0.3.0 binary
+rejects a configuration file that contains a `[crypto]` section, so remove it
+(and any 0.3.1-only setting) before backing out. Bundles are not affected in
+either direction: a 0.3.0 edge serves a bundle a 0.3.1 signer produced, since
+an edge does not verify the OCSP signatures it serves.
+
 ### The two migrations that are not automatic
 
 **Dogtag mirror checkpoints.** A signer using a 389 DS feed keeps its issuance
@@ -624,6 +658,91 @@ logs `OCSP signing certificate has EXPIRED` and then fails each pass, an epoch
 that stops advancing (`HoikeEpochNotAdvancing`), and the budget from §1
 draining. This guard applies only where `responder_cert` is configured.
 
+### Signature algorithm and cryptographic policy (0.3.1)
+
+The README's "Signature algorithms and cryptographic policy" section is the
+reference for which `sig_alg` values, key types and policy profiles exist.
+This is what changing them does to a running deployment.
+
+**Where each setting acts.** `sig_alg` (per CA) selects the OCSP response
+signature, and the signing key's type must match it exactly. `[crypto] policy`
+is a **signer-side** control: it is checked on every signing pass and when a
+live-nonce key is loaded. It is not applied to bundles a node admits or
+serves, to CMS seals, or to CRL verification. Setting a strict policy on an
+edge changes nothing — an edge with `policy = "cnsa-2.0"` goes on serving an
+ECDSA bundle. Set it on signer and combined nodes.
+
+**Changing a CA's algorithm.** This is a signing-key rotation with one more
+line of configuration: install the new key and the responder certificate that
+certifies it, set `sig_alg`, restart the signer. The next generation is
+produced at the next epoch with the new algorithm and is admitted like any
+other; responses already published stay valid until their `nextUpdate`.
+hoike cannot tell you whether your relying parties verify the new algorithm.
+Confirm with the clients you actually run before switching a production CA,
+and read the signature algorithm off a served response afterwards:
+
+```bash
+openssl ocsp -issuer ca.pem -cert leaf.pem -url http://127.0.0.1:2560 -resp_text | grep 'Signature Algorithm'
+```
+
+The demo key signs ECDSA P-256 and ML-DSA only; every other algorithm needs a
+file or PKCS#11 key.
+
+**Tightening the policy.** A policy the CA's current key or algorithm violates
+stops that node signing — and, at startup, stops it altogether:
+
+```
+Initial signer pass failed: CA 'internal-ca': sig_alg ecdsa-p384: cryptographic policy 'cnsa-2.0' forbids sha384 in ecdsa-with-sha384 signatures
+```
+
+The process exits 1. A combined node therefore stops *serving* as well, even
+though the bundle on disk is still valid. So move the key and algorithm first,
+confirm a generation under the new algorithm, and tighten the policy last.
+
+What `hoike check` tells you beforehand depends on the key backend:
+
+| Key | `hoike check` on a policy violation |
+|---|---|
+| PKCS#11 | Reports it and exits 1 — the token probe applies the policy. |
+| File | **Exits 0 and says nothing.** The violation appears only when the node starts. |
+| Any, unknown profile name | Fails, naming the valid profiles. |
+
+`hoike check` does not load a file signing key at all, so the same holds for
+a key whose type does not match `sig_alg` (`key/algorithm mismatch: key is
+ec-p384 but sig_alg is ecdsa-p256`): check passes, start fails. For a file key
+there is no dry run: the restart is the test. Do it on a signer
+while the edges have budget (§1), keep the previous configuration to hand, and
+on a combined node treat it as a change that can take the responder down.
+
+**Turning off SHA-1 CertIDs.** `allow_sha1_certid = false` (implied by the
+`cnsa-1.0` and `cnsa-2.0` profiles) forbids `certid_compat = "dual"` and
+`"sha1"`; the signer refuses to start and names the fix:
+
+```
+Initial signer pass failed: CA 'internal-ca': certid_compat = "dual": cryptographic policy 'enterprise (customized)' forbids SHA-1 CertIDs (use certid_compat = "sha256")
+```
+
+With `certid_compat = "sha256"` the bundle carries SHA-256 CertIDs only, and a
+client that asks with a SHA-1 CertID is answered `unauthorized`. That is still
+what many clients send by default — `openssl ocsp` does unless given
+`-sha256`. Before switching, read `hoike_certid_hash_alg_total` on the edges
+to see what your relying parties actually send; if SHA-1 requests are a
+meaningful share, this change is an outage for them.
+
+**PKCS#11 keys.** `hoike check` and `hoike serve` open the token for every
+signing CA, log in, make one self-test signature per key, and print the
+token, key type and chosen mechanism; a token that cannot serve the
+configuration fails there rather than at the first pass. Run `hoike check`
+with the PIN available (`pin_env`) and expect it to touch the HSM. Sessions
+are pooled (`session_pool_size`, default 4). A lost session or stale key
+handle is reopened and retried once and recorded as
+`pkcs11_session_recovered` in the audit log: an occasional one after HSM
+maintenance is expected, a steady stream means the token or its network path
+is unhealthy. `pkcs11_provider_opened` and `pkcs11_key_loaded` mark each open.
+Live nonce signing for one CA is serialised, so the HSM's signing latency
+bounds that CA's nonce throughput. Hardware ML-DSA and vendor HSMs are not
+exercised by this repository's tests (§15).
+
 ---
 
 ## 12. Capacity
@@ -704,6 +823,21 @@ Collected from the sections above, for the person reading this at 3 a.m.:
   produces a duplicate entry key that only fails at load, not at signing.
 - `server.mode` is not validated: a typo of `signer` or `combined` runs as a
   serving-only node that never signs. Read the `Mode:` line of `hoike check`.
+- With a CRL source, a response's validity counts from the CRL's `thisUpdate`,
+  not from when hoike signed it. Re-signing does not extend it; a newer CRL
+  does. `validity_secs` must exceed the CA's CRL publication interval (§1).
+- A signer or combined node whose initial signing pass fails **exits** — it
+  does not fall back to serving the bundle already on disk. A CRL older than
+  `validity_secs` and a `[crypto]` policy the key violates both do this. A
+  failed pass on a node that is already running is only logged
+  (`signer_generation_failed`), and it keeps serving.
+- `hoike check` does not load file signing keys (0.3.1): a `[crypto]` policy
+  violation or a key that does not match `sig_alg` passes the check and then
+  refuses to start (§11). PKCS#11 keys are probed and do fail the check.
+- `[crypto]` policy is signer-side. It does not filter what an edge admits or
+  serves.
+- `certid_compat = "sha256"` answers `unauthorized` to SHA-1 CertID requests,
+  which is what `openssl ocsp` sends by default.
 - `.writer.lock` must never be deleted, and bounds writers on one host only.
   Never share a state directory between hosts.
 - `state.json` and `generations/` are one backup unit, restored to the same
