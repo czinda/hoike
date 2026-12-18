@@ -11,7 +11,9 @@
 # itself. Results go to WORKDIR/results.tsv and are compared with what each
 # scenario should produce; differences listed in known-differences.tsv are
 # reported and tolerated, anything else fails the run — including a listed
-# difference that no longer happens.
+# difference that no longer happens. In a `nonce_policy = "live"` scenario the
+# run also counts the answers that were signed on demand and fails if that is
+# not one per nonce-sending client.
 #
 # Environment:
 #   HOIKE_BIN              the hoike binary (default: target/release/hoike)
@@ -172,7 +174,10 @@ TOML
     fi
     "$HOIKE_BIN" init-state --config "$dir/hoike.toml" > "$dir/init.log" 2>&1 \
         || { cat "$dir/init.log"; echo "init-state failed" >&2; exit 2; }
-    "$HOIKE_BIN" serve --config "$dir/hoike.toml" > "$dir/serve.log" 2>&1 &
+    # The request handler logs each live-signed answer at debug level; the
+    # live scenario counts them below.
+    RUST_LOG="${RUST_LOG:-info,hoike_server::handlers=debug}" \
+        "$HOIKE_BIN" serve --config "$dir/hoike.toml" > "$dir/serve.log" 2>&1 &
     SERVE_PID=$!
     wait_ready "$url" || { cat "$dir/serve.log"; echo "hoike did not start for $name" >&2; exit 2; }
 
@@ -185,6 +190,26 @@ TOML
             printf '%s\t%s\t%s\t%s\n' "$name" "$id" "$case" "$observed" >> "$RESULTS"
         done
     done
+
+    # A node with `nonce_policy = "live"` signs on demand only for a request
+    # that carries a nonce and names a certificate its bundle holds. Every
+    # other request gets the pre-signed answer or an unsigned error, exactly
+    # as on a node without a live signer. So in the live scenario the answers
+    # that exercised live signing are: one per nonce-sending client (the
+    # `*-nonce` rows), for the revoked certificate. Count them, so the matrix
+    # cannot be read as more live coverage than was measured.
+    if [[ "$nonce" == live ]]; then
+        expected_live=0
+        for client in "${CLIENTS[@]}"; do
+            [[ "${client%%|*}" == *-nonce ]] && expected_live=$((expected_live + 1))
+        done
+        observed_live="$(grep -c 'signed live response with nonce' "$dir/serve.log" || true)"
+        echo "   live-signed answers: $observed_live (expected $expected_live: the revoked certificate, once per nonce-sending client)"
+        if [[ "$observed_live" != "$expected_live" ]]; then
+            echo "$name: live-signed answer count differs from the nonce-sending clients" >&2
+            stop; exit 1
+        fi
+    fi
     stop
 done
 
