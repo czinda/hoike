@@ -326,6 +326,14 @@ async fn run_server(config_path: PathBuf) {
         None
     };
 
+    // Install the Prometheus recorder (no-op unless built with --features
+    // metrics) before the initial signing pass and the first bundle load, so
+    // a startup signing failure and an initial-load failure are both counted,
+    // not just later ones.
+    if hoike_server::install_metrics() {
+        info!("Prometheus metrics recorder installed");
+    }
+
     // In signing modes, run an initial signing pass before loading bundles so
     // there's something to serve immediately (combined) or a fresh generation
     // on disk (signer).
@@ -335,16 +343,37 @@ async fn run_server(config_path: PathBuf) {
             "running initial bundle production"
         );
         if let Err(e) = hoike_sign::sign_and_write_all(&config, sources) {
-            eprintln!("Initial signer pass failed: {e}");
-            std::process::exit(1);
+            hoike_server::obs::record_signer_generation_failure("startup");
+            hoike_server::obs::audit!(
+                event = "signer_generation_failed",
+                trigger = "startup",
+                error = %e,
+                "initial signing pass failed"
+            );
+            if !config.is_combined() {
+                // A signer exists to produce bundles; with none produced it
+                // has nothing to do.
+                eprintln!("Initial signer pass failed: {e}");
+                std::process::exit(1);
+            }
+            // C18: a combined node also serves. Its signing material passed
+            // the preflight above, so this failure is the revocation source
+            // — unreachable, or its data expired. Taking the responder down
+            // with it would turn a source outage into an OCSP outage while a
+            // valid generation sits on disk. Keep serving that generation;
+            // the signer loop retries at the next `batch_interval`. If there
+            // is no generation to serve, the bundle load below fails and
+            // says so.
+            eprintln!(
+                "Initial signer pass failed: {e}\n\
+                 Continuing in combined mode: serving the generation already on disk. \
+                 The signer retries at the next batch_interval."
+            );
+            error!(
+                error = %e,
+                "initial signer pass failed; serving the generation already on disk"
+            );
         }
-    }
-
-    // Install the Prometheus recorder (no-op unless built with --features
-    // metrics) before the first bundle load so an initial-load failure is
-    // captured in `hoike_bundle_load_failures_total` too, not just later reloads.
-    if hoike_server::install_metrics() {
-        info!("Prometheus metrics recorder installed");
     }
 
     let state = hoike_core::ResponderState::load(config.clone(), writer_guard.clone())
@@ -972,6 +1001,7 @@ async fn run_signer_loop(
                 }
             }
             Err(e) => {
+                hoike_server::obs::record_signer_generation_failure("scheduled");
                 hoike_server::obs::audit!(
                     event = "signer_generation_failed",
                     trigger = "scheduled",
@@ -1083,6 +1113,7 @@ async fn urgent_revocation_pass(
                 }
             }
             Err(e) => {
+                hoike_server::obs::record_signer_generation_failure("urgent");
                 hoike_server::obs::audit!(
                     event = "signer_generation_failed",
                     ca = %ca.label,

@@ -271,6 +271,32 @@ groups:
             that approaches the generation interval leaves no room for a
             retry, and an off-cycle urgent revocation has to wait behind it.
 
+      - alert: HoikeSignerPassFailing
+        # A combined node keeps answering from its last generation when a
+        # signing pass fails, including the pass at startup, so a failed pass
+        # is no longer a dead process. The first half catches a failure in the
+        # last hour. The second half catches the pass at startup, which is
+        # counted before the first scrape and so never shows as an increase;
+        # it holds until a later pass on that node succeeds.
+        expr: >-
+          increase(hoike_signer_generation_failures_total[1h]) > 0
+          or
+          (
+            hoike_signer_generation_failures_total{trigger="startup"} > 0
+            unless on (job, instance)
+            hoike_signer_generation_duration_seconds_count > 0
+          )
+        labels:
+          severity: warning
+        annotations:
+          summary: "hoike signing passes are failing ({{ $labels.trigger }})"
+          description: >-
+            A signing pass did not produce a generation. The responder keeps
+            serving the last one until its window closes; the freshness alerts
+            say how long that is. Read the `signer_generation_failed` audit
+            event for the cause, usually the revocation source, and run
+            `hoike check` on the signer.
+
       - alert: HoikeGossipMembersDown
         expr: hoike_gossip_members{state="down"} > 0
         for: 10m

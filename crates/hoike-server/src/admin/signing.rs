@@ -48,6 +48,7 @@ pub async fn sign_ca(
     let signed = match hoike_sign::sign_and_write_scope(&state.admin.config, &sources, ca_config) {
         Ok(signed) => signed,
         Err(e) => {
+            crate::obs::record_signer_generation_failure("on_demand");
             crate::obs::audit!(
                 event = "signer_generation_failed",
                 ca = %label,
@@ -137,6 +138,7 @@ pub async fn sign_all(State(state): State<AppState>, auth: Authenticated) -> imp
     let signed = match hoike_sign::sign_and_write_all(&state.admin.config, &sources) {
         Ok(signed) => signed,
         Err(e) => {
+            crate::obs::record_signer_generation_failure("on_demand_all");
             crate::obs::audit!(
                 event = "signer_generation_failed",
                 trigger = "on_demand_all",
