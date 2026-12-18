@@ -1120,7 +1120,15 @@ mod tests {
     fn connect_err(dsn: &str, tls: &MirrorTls) -> String {
         match PostgresBackend::open(dsn, tls) {
             Ok(_) => panic!("{dsn} must not connect"),
-            Err(e) => e.to_string(),
+            Err(e) => {
+                let err = e.to_string();
+                // A server that is not there refuses nothing on purpose.
+                assert!(
+                    !err.to_ascii_lowercase().contains("connection refused"),
+                    "the lab server was not reachable, so this proves nothing: {err}"
+                );
+                err
+            }
         }
     }
 

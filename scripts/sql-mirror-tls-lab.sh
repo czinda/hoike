@@ -26,6 +26,10 @@ WORK="$(mkdir -p "${2:?work directory}" && cd "$2" && pwd)"
 PG_IMAGE="${PG_IMAGE:-postgres:17}"
 MARIADB_IMAGE="${MARIADB_IMAGE:-mariadb:11.4}"
 BASE_PORT="${BASE_PORT:-15400}"
+# `localhost` resolves to ::1 first on some hosts, and the MariaDB client
+# tries only the first address, so publish on both loopbacks where the host
+# has IPv6.
+V6=""; if [[ -e /proc/net/if_inet6 ]] && grep -q ' lo$' /proc/net/if_inet6; then V6=1; fi
 NAMES=(pg-tls pg-plain pg-expired my-tls my-plain my-expired)
 PREFIX="hoike-mirror-lab"
 
@@ -115,7 +119,7 @@ pg() { # pg NAME PORT CERT|-
     if [[ "$3" != - ]]; then
         tls=(-c ssl=on -c ssl_cert_file=/tls/server.crt -c ssl_key_file=/tls/server.key -c ssl_ca_file=/tls/ca.crt)
     fi
-    docker run -d --name "$PREFIX-$1" -p "127.0.0.1:$2:5432" \
+    docker run -d --name "$PREFIX-$1" -p "127.0.0.1:$2:5432" ${V6:+-p "[::1]:$2:5432"} \
         -e POSTGRES_USER=hoike -e POSTGRES_PASSWORD=hoike-ci -e POSTGRES_DB=hoike_mirror \
         -e LAB_CERT="$3" -v "$T:/lab:ro" -v "$WORK/pg-init.sh:/docker-entrypoint-initdb.d/lab.sh:ro" \
         --entrypoint sh "$PG_IMAGE" -c '
@@ -131,7 +135,7 @@ my() { # my NAME PORT CERT|-
     if [[ "$3" != - ]]; then
         tls=(--ssl-cert=/tls/server.crt --ssl-key=/tls/server.key --ssl-ca=/tls/ca.crt)
     fi
-    docker run -d --name "$PREFIX-$1" -p "127.0.0.1:$2:3306" \
+    docker run -d --name "$PREFIX-$1" -p "127.0.0.1:$2:3306" ${V6:+-p "[::1]:$2:3306"} \
         -e MARIADB_USER=hoike -e MARIADB_PASSWORD=hoike-ci -e MARIADB_DATABASE=hoike_mirror \
         -e MARIADB_RANDOM_ROOT_PASSWORD=1 \
         -e LAB_CERT="$3" -v "$T:/lab:ro" -v "$WORK/my-init.sql:/docker-entrypoint-initdb.d/lab.sql:ro" \

@@ -80,6 +80,9 @@ server versions.
   `tls-server-end-point` channel binding when the server offers it. The lab
   servers offer it, so the binding code ran, but no test presents a wrong
   binding to prove a mismatch is refused.
+- The MariaDB client connects to the first address a host name resolves to
+  and does not try the others. A name with both IPv6 and IPv4 addresses must
+  be reachable on the first one.
 - No certificate revocation checking (CRL or OCSP) on either connection.
 - The trust anchor is a CA bundle. Pinning one leaf certificate is not
   offered.
