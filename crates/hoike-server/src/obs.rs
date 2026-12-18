@@ -86,6 +86,11 @@ mod imp {
             "hoike_requests_total",
             "OCSP requests processed, by CA, HTTP method, and response status"
         );
+        describe_counter!(
+            "hoike_requests_multi_certid_total",
+            "OCSP requests carrying more than one CertID, by CA (of the first \
+             CertID) and handling (first|reject)"
+        );
         describe_histogram!(
             "hoike_request_duration_seconds",
             "OCSP request processing latency in seconds, by CA"
@@ -140,6 +145,28 @@ mod imp {
             )
             .increment(0);
         }
+        describe_counter!(
+            "hoike_signer_foreign_generation_total",
+            "Generations announced by another node for a CA this node signs, \
+             ahead of or forked from this node's own, by CA"
+        );
+        describe_gauge!(
+            "hoike_signer_state",
+            "1 for the state this signer is in (active|standby|stalled), 0 for the others"
+        );
+        describe_counter!(
+            "hoike_crl_fetch_total",
+            "Fetch attempts for a CRL source configured by URL, by CA and result \
+             (fetched|not_modified|error|rejected|replayed)"
+        );
+        describe_gauge!(
+            "hoike_crl_fetch_age_seconds",
+            "Seconds since the CRL host last answered with the CRL or 304, by CA"
+        );
+        describe_gauge!(
+            "hoike_crl_next_update_seconds",
+            "Seconds until the cached CRL's nextUpdate (negative once past), by CA"
+        );
         describe_gauge!(
             "hoike_gossip_members",
             "Known gossip fleet members by SWIM state (alive/suspect/down)"
@@ -152,6 +179,37 @@ mod imp {
             "ca" => ca.to_string(),
             "method" => method,
             "status" => status,
+        )
+        .increment(1);
+    }
+
+    pub fn record_foreign_signer(ca: &str) {
+        metrics::counter!("hoike_signer_foreign_generation_total", "ca" => ca.to_string())
+            .increment(1);
+    }
+
+    /// Export the signer's state, and the foreign-signer counter at zero for
+    /// every CA this node signs so a first sighting is an increase. Called on
+    /// each scrape.
+    pub fn update_signer_state(state: &'static str, signed_cas: &[String]) {
+        for name in ["active", "standby", "stalled"] {
+            metrics::gauge!("hoike_signer_state", "state" => name).set(if name == state {
+                1.0
+            } else {
+                0.0
+            });
+        }
+        for ca in signed_cas {
+            metrics::counter!("hoike_signer_foreign_generation_total", "ca" => ca.clone())
+                .increment(0);
+        }
+    }
+
+    pub fn record_multi_certid(ca: &str, handling: &'static str) {
+        metrics::counter!(
+            "hoike_requests_multi_certid_total",
+            "ca" => ca.to_string(),
+            "handling" => handling,
         )
         .increment(1);
     }
@@ -256,6 +314,33 @@ mod imp {
         metrics::gauge!("hoike_gossip_members", "state" => "down").set(down as f64);
     }
 
+    /// Refresh the CRL-by-URL series from the fetchers' own status. Called on
+    /// each scrape. Every result is exported, at zero until it happens, so a
+    /// first failure is an increase Prometheus can see.
+    pub fn update_crl_fetch(
+        statuses: &[(String, hoike_sign::crl_fetch::CrlFetchStatus)],
+        now: u64,
+    ) {
+        for (ca, status) in statuses {
+            for (result, count) in &status.counts {
+                metrics::counter!(
+                    "hoike_crl_fetch_total",
+                    "ca" => ca.clone(),
+                    "result" => *result,
+                )
+                .absolute(*count);
+            }
+            if let Some(at) = status.last_success {
+                metrics::gauge!("hoike_crl_fetch_age_seconds", "ca" => ca.clone())
+                    .set(now.saturating_sub(at) as f64);
+            }
+            if let Some(next_update) = status.cached_next_update {
+                metrics::gauge!("hoike_crl_next_update_seconds", "ca" => ca.clone())
+                    .set(next_update as f64 - now as f64);
+            }
+        }
+    }
+
     /// Refresh the bundle freshness gauges from the currently loaded scopes.
     /// Called on each `/metrics` scrape (collect-on-scrape), so the age and
     /// next-update figures are computed against the scrape-time clock.
@@ -291,6 +376,12 @@ mod imp {
     #[inline]
     pub fn record_request(_ca: &str, _method: &'static str, _status: &'static str) {}
     #[inline]
+    pub fn record_multi_certid(_ca: &str, _handling: &'static str) {}
+    #[inline]
+    pub fn record_foreign_signer(_ca: &str) {}
+    #[inline]
+    pub fn update_signer_state(_state: &'static str, _signed_cas: &[String]) {}
+
     pub fn record_request_duration(_ca: &str, _seconds: f64) {}
     #[inline]
     pub fn record_certid_alg(_ca: &str, _alg: &str) {}
@@ -312,6 +403,12 @@ mod imp {
     pub fn record_gossip_members(_alive: u64, _suspect: u64, _down: u64) {}
     #[inline]
     pub fn update_bundle_gauges(_scopes: &[ScopeDetail], _now: u64) {}
+
+    pub fn update_crl_fetch(
+        _statuses: &[(String, hoike_sign::crl_fetch::CrlFetchStatus)],
+        _now: u64,
+    ) {
+    }
 }
 
 pub use imp::*;

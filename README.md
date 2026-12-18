@@ -360,6 +360,12 @@ per state directory is enforced with an OS lock.
 mode = "edge"
 listen = "0.0.0.0:2560"
 max_request = 8192
+# multi_certid = "first"   # or "reject": malformedRequest for more than one CertID
+
+# [signer]                      # signer and combined nodes only
+# standby = false               # true: sign nothing until POST /api/admin/signer/activate
+# on_foreign_signer = "alert"   # or "stall": stop signing when another signer is seen (needs gossip)
+# chain_generations = false     # true: each generation names its predecessor; upgrade every edge first
 
 [storage]
 bundle_dir = "/var/lib/hoike/bundles"
@@ -495,7 +501,8 @@ seal_cert = "/etc/hoike/seal-signer.pem"
 
 [ca.source]
 type = "crl"
-path = "/var/lib/hoike/crls/enterprise.crl"
+path = "/var/lib/hoike/crls/enterprise.crl"   # a file, read on every pass — or:
+# url = "http://crl.pki.example/enterprise.crl"  # fetched by the signer (see below)
 issuer_cert = "/etc/hoike/issuer.der"
 
 [ca.signing_key]
@@ -505,6 +512,43 @@ token_label = "hoike-ocsp"
 key_label = "ocsp-signing"
 pin_env = "HOIKE_HSM_PIN"
 ```
+
+#### CRL by URL
+
+With `url` instead of `path` the signer fetches the CRL itself, on every
+signing pass and every urgent-revocation poll (at most once in ten seconds):
+
+```toml
+[ca.source]
+type = "crl"
+url = "http://crl.pki.example/enterprise.crl"   # exactly one of url | path
+issuer_cert = "/etc/hoike/issuer.der"
+# fetch_timeout_secs = 30         # total time for one fetch
+# max_bytes = 268435456           # largest CRL accepted (256 MiB)
+# ca_cert = "/etc/hoike/crl-host-ca.pem"   # https only: the only CA trusted for the CRL host
+```
+
+- The fetched bytes go through the same checks as a file: issuer, signature,
+  extensions and validity. Plain `http://` is acceptable for a CRL — it is
+  signed. The URL is operator configuration, never taken from a request or a
+  certificate.
+- The last accepted CRL is cached in `state_db/crl-cache/<label>.crl`. Requests
+  are conditional (`If-None-Match` / `If-Modified-Since`), so an unchanged CRL
+  costs a `304`.
+- **If the CRL host is down, signing continues from the cached CRL until its
+  `nextUpdate`.** After that a pass fails exactly as it does with a stale
+  file.
+- A fetched CRL is cached only if it verifies and is valid now, and is refused
+  if it is older than the cached one (by `cRLNumber`, else `thisUpdate`), so a
+  replayed CRL cannot un-revoke a certificate.
+- `hoike check` shows the URL and the cached CRL's remaining validity;
+  `hoike check --online` also fetches and verifies it, writing nothing.
+  `hoike sign --crl-url URL` fetches once for a one-shot bundle.
+- Metrics: `hoike_crl_fetch_total{ca,result}` (`fetched`, `not_modified`,
+  `error`, `rejected`, `replayed`), `hoike_crl_fetch_age_seconds{ca}`,
+  `hoike_crl_next_update_seconds{ca}`; alerts `HoikeCrlFetchFailing` and
+  `HoikeCrlExpiringSoon`. Audit events: `crl_fetched`, `crl_fetch_rejected`,
+  `crl_fetch_replayed`. The admin config view carries `crl_fetch` per CA.
 
 Build with `pkcs11` for that signing key, `dogtag-sync` for directory sources,
 and `tls` when configuring TLS/mTLS. A configured security feature that is not
@@ -902,7 +946,7 @@ are in [`docs/delivery-plans/`](docs/delivery-plans/README.md).
 | Signing | Delegated responder certificate, key-rotation monitoring | 0.2.0 | **Partly** | Five Linux client families validate EC and RSA delegated chains on pre-signed answers in CI; on live-signed answers, OpenSSL and Java with an EC chain only. Windows CryptoAPI, the client most sensitive to this, is untested. Rotation is not exercised against a real CA. Evidence: `crates/hoike-server/tests/e2e.rs`; `docs/interop-matrix.md`; CI: interop. | [#28](https://github.com/czinda/hoike/issues/28) |
 | Signing | `[crypto]` policy profiles | 0.3.1 | **No** | Enforced for signing and seal keys at `hoike check`, at startup and at each pass. Exercised by this project's tests only. Evidence: `crates/hoike-sign/tests/crypto_agility.rs`; `crates/hoike-sign/tests/signer_preflight.rs`; `crates/hoike-cli/tests/sign_materials.rs`. |  |
 | Signing | Response batching (`bucket_size`) | 0.2.0 | **No** | Library support only: no configuration key, and no published size curve. Evidence: `crates/hoike-sign/examples/bench_batching.rs`. | [#22](https://github.com/czinda/hoike/issues/22) |
-| Sources | CRL file source | 0.2.0 | **Partly** | Authenticates CRLs issued by OpenSSL. Reads a local file; does not fetch a URL. Evidence: `crates/hoike-sign/tests/crypto_agility.rs`; CI: test; CI: pqc. | [#19](https://github.com/czinda/hoike/issues/19) |
+| Sources | CRL source: file or URL | 0.2.0 | **Partly** | Authenticates CRLs issued by OpenSSL and Bouncy Castle. Fetching by URL is unreleased and tested against a test HTTP server only: no real CA's CRL host, not over TLS. Evidence: `crates/hoike-sign/tests/crypto_agility.rs`; `crates/hoike-sign/tests/crl_fetch.rs`; CI: test; CI: pqc. | [#19](https://github.com/czinda/hoike/issues/19) |
 | Sources | 389 DS retro changelog feed | 0.3.0 | **Partly** | Runs against 389 DS 2.5 and 3.1 in CI: incremental changes, deletions, a trimmed or broken changelog, a directory without the plugin, restart, TLS. The records are written by the tests in Dogtag's form; no Dogtag CA has been used. Scale beyond 2,500 records untested. Evidence: CI: dogtag-live (389 DS 2.5, 3.1); `crates/hoike-sign/tests/dogtag_live.rs`; `docs/qualification/389ds.md`. | [#24](https://github.com/czinda/hoike/issues/24) |
 | Sources | 389 DS `modifyTimestamp` feed | 0.3.0 | **Partly** | Runs against 389 DS 2.5 and 3.1 in CI: incremental changes, the same-second boundary, reconciliation of deletions, restart, TLS. Test-written Dogtag-form records; no Dogtag CA. Scale beyond 2,500 records untested. Evidence: CI: dogtag-live (389 DS 2.5, 3.1); `crates/hoike-sign/tests/dogtag_live.rs`; `docs/qualification/389ds.md`. | [#24](https://github.com/czinda/hoike/issues/24) |
 | Sources | 389 DS syncrepl (RFC 4533) feed | 0.2.0 | **Partly** | Runs against 389 DS 2.5 and 3.1 content synchronisation in CI. Needs the retro changelog to record `nsuniqueid:targetUniqueId`, and a bind without a size limit above 2,000 records. Test-written Dogtag-form records; no Dogtag CA. Evidence: CI: dogtag-live (389 DS 2.5, 3.1); `crates/hoike-sign/tests/dogtag_live.rs`; `docs/qualification/389ds.md`. | [#24](https://github.com/czinda/hoike/issues/24) |
@@ -911,7 +955,7 @@ are in [`docs/delivery-plans/`](docs/delivery-plans/README.md).
 | Sources | SQL issuance mirror: PostgreSQL | 0.3.0 | **Partly** | Live servers in CI, cleartext and TLS with a pinned CA. Managed and clustered databases untested. Evidence: CI: sql-mirrors (PostgreSQL 14, 17); `docs/qualification/sql-mirrors.md`. | [#25](https://github.com/czinda/hoike/issues/25) |
 | Sources | SQL issuance mirror: MariaDB | 0.3.0 | **Partly** | Live servers in CI, cleartext and TLS. The client also trusts public web roots, not only the pinned CA. Evidence: CI: sql-mirrors (MariaDB 10.11, 11.4); `docs/qualification/sql-mirrors.md`. | [#25](https://github.com/czinda/hoike/issues/25) |
 | Fleet | Gossip membership, signed generation announcements, fleet view | 0.2.0 | **No** | Loopback tests. An announcement is recorded; nothing is fetched. Channel not encrypted. Evidence: `crates/hoike-server/tests/gossip_announcements.rs`; `crates/hoike-cli/tests/gossip_startup.rs`. | [#21](https://github.com/czinda/hoike/issues/21) |
-| Fleet | Signer exclusion and failover | 0.2.0 | **No** | A single-host file lock. No election, no fencing; failover is manual and has no written procedure. Evidence: `crates/hoike-core/tests/state_lock.rs`. | [#20](https://github.com/czinda/hoike/issues/20) |
+| Fleet | Signer exclusion and failover | 0.2.0 | **No** | No election, no lease, no fencing token. Manual active/standby with a written procedure: a standby that signs nothing until activated, a second signer reported (and optionally stalled) when seen over gossip, optional chained generations. Two-process loopback tests; no real outage, and gossip between two signer processes is not exercised. Evidence: `crates/hoike-core/tests/state_lock.rs`; `crates/hoike-cli/tests/signer_failover.rs`; `crates/hoike-server/tests/e2e.rs`. | [#20](https://github.com/czinda/hoike/issues/20) |
 | Management | Admin API: status, on-demand signing, bundle tooling, serials queries | 0.3.0 | **No** | In-process tests only. No external tool has driven it in any gate. Evidence: `crates/hoike-server/tests/serials_api.rs`; `crates/hoike-server/tests/e2e.rs`. |  |
 | Management | Web UI | 0.3.0 | **Partly** | Unit tests for the API client, session and role gating and three pages; a Chromium smoke of login, every page, a signing pass and viewer refusal. No accessibility audit, no upload-page tests, one browser. Evidence: `webui/src/App.test.tsx`; `webui/e2e/smoke.mjs`; `crates/hoike-server/tests/admin_headers.rs`; CI: check; CI: webui. | [#32](https://github.com/czinda/hoike/issues/32) |
 | Management | Prometheus metrics, alert rules, audit log | 0.3.0 | **Partly** | Alert rules are unit-tested with promtool. No Prometheus has scraped a deployment in any gate. Evidence: `deploy/prometheus/tests/hoike.rules.test.yml`; CI: deploy-assets. |  |
@@ -992,12 +1036,24 @@ changes, regression evidence, migration requirements, and remaining release gate
   notice. The design's `[--full|--delta]` CLI and "full and delta generations"
   milestone describe an intent, not shipped behaviour.
 - **No signer election** — one active signer per CA is an operational
-  convention, not an enforced one. There is no lease, fencing token or
-  automatic failover; the `.writer.lock` below bounds writers on one host
-  only. Signer failover is a manual procedure.
-- **CRL sources read a local file, not a URL** — `[ca.source] type = "crl"`
-  takes `path`, and there is no HTTP(S) retrieval. Fetching and rotating the
-  CRL is the operator's job (cron, systemd timer, or a distribution hook).
+  convention. There is no lease, fencing token or automatic failover; the
+  `.writer.lock` below bounds writers on one host only. What exists is a
+  manual active/standby: `signer.standby = true` holds a second signer host
+  ready without signing, `POST /api/admin/signer/activate` (Administrator)
+  starts it, a signer that sees another signer's generation over gossip
+  reports it (`foreign_signer_seen`, `hoike_signer_foreign_generation_total`)
+  and with `signer.on_foreign_signer = "stall"` stops signing, and
+  `signer.chain_generations = true` lets edges refuse a forked next epoch.
+  Proving the old signer is stopped is the operator's step, nothing checks
+  it, and without gossip between the signers a second one is noticed only
+  when an edge refuses its bundle. The procedure is in
+  [`docs/operations.md`](docs/operations.md) §5.
+- **CRL by URL: limits** — `[ca.source] type = "crl"` takes `path` or `url`.
+  The fetcher ignores proxy environment variables and has no proxy setting,
+  trusts the public web roots for `https://` unless `ca_cert` is set, follows
+  at most three redirects and does not follow CRL distribution points or fetch
+  delta CRLs. It has been tested against a test HTTP server only — no real CA's
+  CRL host, and not over TLS.
 - **Revocation source adapters** — CRL file and 389 DS (syncrepl/changelog/
   timestamp/fullpoll) only. The Dogtag/RHCS REST, akamu and generic SQL
   adapters named in the design are not implemented.
@@ -1008,9 +1064,14 @@ changes, regression evidence, migration requirements, and remaining release gate
   with `ahu apply` first.
 - **Delta apply output** — unsigned intermediate by default; authenticate inputs and
   use an authorized real CMS sealing callback before trusted installation.
-- **Multi-CertID requests** — only the first `CertID` in a multi-Request
-  `OCSPRequest` is answered. Defensible under RFC 9919's single-Request profile
-  but provides no signal to the client.
+- **Multi-CertID requests** — by design, one `CertID` per request (RFC 9919
+  single-Request profile; a pre-signed answer cannot cover several).
+  `server.multi_certid = "first"` (default) answers for the first `CertID` and
+  ignores the rest; `"reject"` answers `malformedRequest`, including for
+  requests that `nonce_policy = "forward"` would otherwise send upstream.
+  Either way the request is counted in
+  `hoike_requests_multi_certid_total{ca,handling}` and logged at most once
+  every ten seconds.
 - **SCVP** — Server-based Certificate Validation Protocol (RFC 5055) is not
   implemented. Separate protocol, niche use case.
 - **No production deployments** — lab-tested only.

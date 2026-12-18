@@ -447,7 +447,13 @@ A mirror loading a bundle MUST, in this order:
 5. If `continuity.prev_manifest_digest` is present, verify it matches the
    manifest digest the mirror recorded for the previous generation. A mismatch
    indicates a fork — the mirror MUST refuse the bundle and raise an alarm
-   rather than choosing a branch.
+   rather than choosing a branch. One case is not a mismatch: a **full**
+   bundle whose epoch is more than one above the mirror's high-water mark
+   names a predecessor the mirror never held (it skipped a generation), so
+   the link cannot be checked and the bundle is admitted on steps 1–4. A full
+   bundle at exactly high-water + 1, and every delta, is held to the link.
+   (hoike readers through 0.3.2 refuse the skipped case too; a producer that
+   chains its full generations requires newer readers.)
 6. For a delta, verify `base_manifest_digest` matches a bundle already loaded.
 7. Verify the index is sorted and free of duplicates.
 8. Atomically swap the working set and advance the high-water marks.

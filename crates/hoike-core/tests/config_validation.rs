@@ -1062,6 +1062,36 @@ fn unrecognised_server_mode_is_a_parse_error() {
     }
 }
 
+/// C10: `server.multi_certid` is a closed set, and omitting it keeps the
+/// behaviour every earlier release had.
+#[test]
+fn multi_certid_is_first_by_default_and_a_closed_set() {
+    use hoike_core::config::MultiCertId;
+
+    assert_eq!(
+        parse_with_server_section("").unwrap().server.multi_certid,
+        MultiCertId::First
+    );
+    for (text, expected) in [
+        ("first", MultiCertId::First),
+        ("reject", MultiCertId::Reject),
+    ] {
+        let config = parse_with_server_section(&format!("multi_certid = \"{text}\"")).unwrap();
+        assert_eq!(config.server.multi_certid, expected);
+    }
+    for bad in ["all", "Reject", "", "first "] {
+        let err = match parse_with_server_section(&format!("multi_certid = \"{bad}\"")) {
+            Ok(config) => panic!("{bad:?} was accepted as {}", config.server.multi_certid),
+            Err(e) => e,
+        };
+        assert!(
+            err.contains(&format!("invalid server.multi_certid \"{bad}\""))
+                && err.contains("expected one of: first, reject"),
+            "{bad:?}: {err}"
+        );
+    }
+}
+
 #[test]
 fn recognised_server_modes_parse_and_an_omitted_mode_is_edge() {
     use hoike_core::config::ServerMode;
@@ -1091,4 +1121,131 @@ fn recognised_server_modes_parse_and_an_omitted_mode_is_edge() {
 #[test]
 fn a_non_string_server_mode_is_a_parse_error() {
     assert!(parse_with_server_section("mode = 1").is_err());
+}
+
+/// C3: a CRL source is a file or a URL, never both and never neither, and the
+/// fetch settings belong to the URL form.
+#[test]
+fn crl_source_takes_exactly_one_of_path_and_url() {
+    let parse = |source: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hoike.toml");
+        std::fs::write(
+            &path,
+            format!(
+                "[server]\n[storage]\nbundle_dir = \"{}\"\n[[ca]]\nlabel = \"a\"\n\
+                 [ca.source]\ntype = \"crl\"\nissuer_cert = \"/x/ca.pem\"\n{source}\n",
+                dir.path().display()
+            ),
+        )
+        .unwrap();
+        // Source settings are checked with the mode (`hoike check`, `serve`).
+        Config::from_file(&path)
+            .and_then(|config| config.validate_for_mode())
+            .map_err(|e| e.to_string())
+    };
+
+    for good in [
+        r#"path = "/x/ca.crl""#,
+        r#"url = "http://crl.example/ca.crl""#,
+        "url = \"https://crl.example/ca.crl\"\nca_cert = \"/x/host-ca.pem\"\n\
+         fetch_timeout_secs = 10\nmax_bytes = 1048576",
+    ] {
+        parse(good).unwrap_or_else(|e| panic!("{good}: {e}"));
+    }
+    for (bad, expected) in [
+        ("", "exactly one of path"),
+        (
+            "path = \"/x/ca.crl\"\nurl = \"http://crl.example/ca.crl\"",
+            "exactly one of path",
+        ),
+        (r#"url = "ldap://crl.example/ca""#, "http:// or https://"),
+        (r#"url = "crl.example/ca.crl""#, "http:// or https://"),
+        (
+            "url = \"http://crl.example/ca.crl\"\nca_cert = \"/x/host-ca.pem\"",
+            "ca_cert pins the TLS trust of an https://",
+        ),
+        (
+            "url = \"http://crl.example/ca.crl\"\nfetch_timeout_secs = 0",
+            "at least 1",
+        ),
+        (
+            "path = \"/x/ca.crl\"\nmax_bytes = 10",
+            "apply to a crl source with url",
+        ),
+    ] {
+        let err = parse(bad)
+            .err()
+            .unwrap_or_else(|| panic!("accepted: {bad}"));
+        assert!(err.contains(expected), "{bad}: {err}");
+        assert!(err.contains("CA 'a'"), "{bad}: {err}");
+    }
+}
+
+/// `[signer]` is for nodes that sign; `on_foreign_signer` is a closed set;
+/// and a stall needs the channel another signer is seen through.
+#[test]
+fn signer_block_is_for_signing_nodes_and_stall_needs_gossip() {
+    use hoike_core::config::OnForeignSigner;
+
+    let parse = |mode: &str, signer: &str, gossip: &str| -> Result<Config, String> {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("hoike.toml");
+        std::fs::write(
+            &config_path,
+            format!(
+                "[server]\nmode = \"{mode}\"\n[storage]\nbundle_dir = \"{}\"\n{signer}\n{gossip}\n\
+                 [[ca]]\nlabel = \"a\"\n[ca.source]\ntype = \"crl\"\n\
+                 path = \"/x/ca.crl\"\nissuer_cert = \"/x/ca.pem\"\n\
+                 [ca.signing_key]\ntype = \"demo\"\n",
+                dir.path().display()
+            ),
+        )
+        .unwrap();
+        let config = Config::from_file(&config_path).map_err(|e| e.to_string())?;
+        config.validate_for_mode().map_err(|e| e.to_string())?;
+        Ok(config)
+    };
+    let gossip = "[gossip]\nenabled = true\nbind = \"127.0.0.1:7946\"\nnode_name = \"a\"\n";
+
+    let defaults = parse("signer", "", "").unwrap().signer;
+    assert!(!defaults.standby && !defaults.chain_generations);
+    assert_eq!(defaults.on_foreign_signer, OnForeignSigner::Alert);
+
+    let set = parse(
+        "combined",
+        "[signer]\nstandby = true\nchain_generations = true\non_foreign_signer = \"stall\"\n",
+        gossip,
+    )
+    .unwrap()
+    .signer;
+    assert!(set.standby && set.chain_generations);
+    assert_eq!(set.on_foreign_signer, OnForeignSigner::Stall);
+
+    let err = parse("edge", "[signer]\nstandby = true\n", "").unwrap_err();
+    assert!(
+        err.contains("[signer] settings apply to signer and combined nodes only"),
+        "{err}"
+    );
+    // An empty block on an edge changes nothing and is not refused.
+    parse("edge", "[signer]\n", "").unwrap();
+
+    let err = parse("signer", "[signer]\non_foreign_signer = \"stall\"\n", "").unwrap_err();
+    assert!(err.contains("needs gossip"), "{err}");
+
+    for bad in ["Stall", "stop", ""] {
+        let err = parse(
+            "signer",
+            &format!("[signer]\non_foreign_signer = \"{bad}\"\n"),
+            gossip,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains(&format!("invalid signer.on_foreign_signer \"{bad}\""))
+                && err.contains("expected one of: alert, stall"),
+            "{bad:?}: {err}"
+        );
+    }
+    let err = parse("signer", "[signer]\nstandbye = true\n", "").unwrap_err();
+    assert!(err.contains("standbye"), "{err}");
 }

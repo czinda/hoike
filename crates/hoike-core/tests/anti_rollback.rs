@@ -300,3 +300,60 @@ bundle_file = "{dir}/b.ahu"
     assert_eq!(marks.get_high_water("a", &hex::encode([0xbb; 32])), Some(1));
     assert_eq!(marks.get_high_water("b", &hex::encode([0xbb; 32])), Some(1));
 }
+
+/// A chained *full* generation that does not directly follow the recorded
+/// one is a skip, not a fork: a reader that was down for a pass meets a
+/// generation whose predecessor it never held. Only at `high_water + 1` does
+/// a foreign predecessor prove a second signer.
+#[test]
+fn chained_full_generations_may_be_skipped_but_not_forked() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.json");
+    let (g1, _) = make_bundle("signer", 1, None);
+    let (g2, _) = make_bundle("signer", 2, Some(ahu::manifest_digest(&g1.manifest_bytes)));
+    let (g3, _) = make_bundle("signer", 3, Some(ahu::manifest_digest(&g2.manifest_bytes)));
+    let (g4, _) = make_bundle("signer", 4, Some(ahu::manifest_digest(&g3.manifest_bytes)));
+
+    let mut store = StateStore::initialize(&path).unwrap();
+    store.advance_from_bundle(&g1).unwrap();
+
+    // This reader never saw generation 2. Generation 3 names it.
+    store.check_rollback(&g3).unwrap();
+    store.check_continuity(&g3).unwrap();
+    store.advance_from_bundle(&g3).unwrap();
+
+    // The direct successor is admitted on its link.
+    store.check_continuity(&g4).unwrap();
+
+    // A second signer that also held generation 2 — not this reader's 3 —
+    // signs its own epoch 4.
+    let (forked_4, _) = make_bundle("signer", 4, Some(ahu::manifest_digest(&g2.manifest_bytes)));
+    let err = store.check_continuity(&forked_4).unwrap_err();
+    assert!(format!("{err}").contains("fork"), "{err}");
+
+    // The same second signer one generation later is no longer provably a
+    // fork from here: its predecessor (its own epoch 4) is not one this
+    // reader could hold. Epoch and seal decide, as for an unchained bundle.
+    let (forked_5, _) = make_bundle(
+        "signer",
+        5,
+        Some(ahu::manifest_digest(&forked_4.manifest_bytes)),
+    );
+    store.check_continuity(&forked_5).unwrap();
+}
+
+/// A delta applies to exactly one base, so its link is checked whatever the
+/// epoch distance.
+#[test]
+fn a_delta_is_never_admitted_past_a_gap() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.json");
+    let (g1, _) = make_bundle("signer", 1, None);
+    let mut store = StateStore::initialize(&path).unwrap();
+    store.advance_from_bundle(&g1).unwrap();
+
+    let (mut far, _) = make_bundle("signer", 5, Some([0xEE; 32]));
+    far.manifest.bundle_type = BundleType::Delta;
+    let err = store.check_continuity(&far).unwrap_err();
+    assert!(format!("{err}").contains("fork"), "{err}");
+}

@@ -2,6 +2,7 @@ mod admin;
 mod forwarding;
 mod handlers;
 pub mod obs;
+pub mod signer_control;
 mod state;
 #[cfg(feature = "tls")]
 pub mod tls;
@@ -49,6 +50,116 @@ pub async fn announce_bundle_scopes(gossip: &hoike_gossip::GossipNode, bytes: &[
         }
     }
 }
+/// The CAs this node signs, with the SHA-256 of each issuer key — the scope
+/// identity generation announcements carry.
+pub fn signed_scopes(config: &hoike_core::Config) -> Vec<(String, Vec<u8>)> {
+    use sha2::Digest as _;
+    if !config.needs_signing() {
+        return Vec::new();
+    }
+    config
+        .ca
+        .iter()
+        .filter(|ca| ca.source.is_some())
+        .filter_map(|ca| {
+            let key = hoike_sign::decode_issuer_key(ca).ok()?;
+            Some((ca.label.clone(), sha2::Sha256::digest(&key).to_vec()))
+        })
+        .collect()
+}
+
+/// Weigh a received generation announcement as evidence of a second signer.
+///
+/// Only a signing node has anything to weigh, and only for a CA it signs:
+/// nothing but a signer announces generations, so an announcement from
+/// another node for one of this node's own CAs — ahead of this node, or level
+/// with it under a different manifest — means two signers are producing for
+/// that CA. That is logged at error, written to the audit log
+/// (`foreign_signer_seen`) and counted; with `signer.on_foreign_signer =
+/// "stall"` the node also stops signing (`signer_stalled`) until an operator
+/// activates it.
+pub fn weigh_generation_announcement(
+    state: &AppState,
+    msg: &hoike_gossip::GossipMessage,
+) -> signer_control::ForeignVerdict {
+    use signer_control::ForeignVerdict;
+    let (Some(ctx), Some(gossip)) = (state.signer.as_ref(), state.gossip.as_ref()) else {
+        return ForeignVerdict::Ignored;
+    };
+    let hoike_gossip::GossipMessage::GenerationAnnouncement {
+        producer_id,
+        issuer_key_hash,
+        epoch,
+        manifest_digest,
+        origin_node,
+        ..
+    } = msg
+    else {
+        return ForeignVerdict::Ignored;
+    };
+    if *origin_node == gossip.identity().name {
+        return ForeignVerdict::Ignored;
+    }
+    let Some((ca, _)) = signed_scopes(&state.admin.config)
+        .into_iter()
+        .find(|(_, ikh)| ikh == issuer_key_hash)
+    else {
+        return ForeignVerdict::Ignored;
+    };
+    let local = state
+        .responder
+        .generation_mark(producer_id, &hex::encode(issuer_key_hash));
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let verdict = ctx.control.observe(
+        signer_control::Announced {
+            ca: &ca,
+            origin_node,
+            producer_id,
+            epoch: *epoch,
+            manifest_digest,
+        },
+        local,
+        now,
+    );
+    let (seen, stalled) = match &verdict {
+        ForeignVerdict::Ignored => return verdict,
+        ForeignVerdict::Reported(seen) => (seen, false),
+        ForeignVerdict::Stalled(seen) => (seen, true),
+    };
+    obs::record_foreign_signer(&ca);
+    obs::audit!(
+        event = "foreign_signer_seen",
+        ca = %seen.ca,
+        origin_node = %seen.origin_node,
+        producer = %seen.producer_id,
+        epoch = seen.epoch,
+        local_epoch = seen.local_epoch.map(|e| e as i64).unwrap_or(-1),
+        manifest_digest = %seen.manifest_digest,
+        action = if stalled { "stall" } else { "alert" },
+        "another node announced a generation for a CA this node signs"
+    );
+    tracing::error!(
+        ca = %seen.ca,
+        origin_node = %seen.origin_node,
+        epoch = seen.epoch,
+        local_epoch = ?seen.local_epoch,
+        "a second signer is producing for this CA; only one signer may be active"
+    );
+    if stalled {
+        obs::audit!(
+            event = "signer_stalled",
+            ca = %seen.ca,
+            origin_node = %seen.origin_node,
+            epoch = seen.epoch,
+            "signing stopped until an operator activates this node"
+        );
+    }
+    verdict
+}
+
 use axum::extract::State;
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -78,6 +189,14 @@ async fn metrics_handler(State(state): State<AppState>) -> Response {
         .unwrap_or_default()
         .as_secs();
     obs::update_bundle_gauges(&state.responder.bundle_scopes(), now);
+    obs::update_crl_fetch(&hoike_sign::crl_fetch::statuses(), now);
+    if let Some(ctx) = state.signer.as_ref() {
+        let cas: Vec<String> = signed_scopes(&state.admin.config)
+            .into_iter()
+            .map(|(label, _)| label)
+            .collect();
+        obs::update_signer_state(ctx.control.state_name(), &cas);
+    }
 
     // Census the gossip fleet on scrape, if a node is attached.
     if let Some(gossip) = state.gossip.as_ref() {

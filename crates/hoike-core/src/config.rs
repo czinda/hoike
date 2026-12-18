@@ -12,6 +12,94 @@ pub struct Config {
     /// Cryptographic policy. Omitted means the `compatibility` profile.
     #[serde(default)]
     pub crypto: CryptoConfig,
+    /// How this node behaves as one of several signers. Omitted means an
+    /// active signer that reports a second signer and keeps signing.
+    #[serde(default)]
+    pub signer: SignerConfig,
+}
+
+/// `[signer]` — settings for running more than one signer host for a CA.
+///
+/// hoike has no election: one signer is active because an operator made it
+/// so. These settings make the other one a real state (`standby`), make a
+/// second active signer visible (`on_foreign_signer`), and let edges see a
+/// fork in the generation chain (`chain_generations`).
+#[derive(Debug, Deserialize, Clone, Default, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SignerConfig {
+    /// Start without signing. The node loads and checks everything a signing
+    /// pass needs, follows the bundles delivered to its bundle directory, and
+    /// signs nothing until `POST /api/admin/signer/activate` or a restart
+    /// without this setting.
+    #[serde(default)]
+    pub standby: bool,
+    /// What to do when another node announces a generation for a CA this
+    /// node signs.
+    #[serde(default)]
+    pub on_foreign_signer: OnForeignSigner,
+    /// Put the digest of the previous generation's manifest in every
+    /// generation. Readers from 0.3.2 and earlier refuse a chained generation
+    /// that does not directly follow the one they hold, so every edge is
+    /// upgraded before this is switched on.
+    #[serde(default)]
+    pub chain_generations: bool,
+}
+
+/// What a signer does when it sees another signer's generation for one of its
+/// own CAs. A closed set, like `ServerMode`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OnForeignSigner {
+    /// Log, write an audit event, count it, and keep signing.
+    #[default]
+    Alert,
+    /// The same, and stop signing until an operator activates this node
+    /// again: a stall rather than a fork.
+    Stall,
+}
+
+impl OnForeignSigner {
+    /// Every accepted spelling, in documentation order.
+    pub const NAMES: [&'static str; 2] = ["alert", "stall"];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            OnForeignSigner::Alert => "alert",
+            OnForeignSigner::Stall => "stall",
+        }
+    }
+
+    /// Exact lowercase match only.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "alert" => Some(OnForeignSigner::Alert),
+            "stall" => Some(OnForeignSigner::Stall),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for OnForeignSigner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl serde::Serialize for OnForeignSigner {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for OnForeignSigner {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = String::deserialize(deserializer)?;
+        OnForeignSigner::parse(&value).ok_or_else(|| {
+            serde::de::Error::custom(format!(
+                "invalid signer.on_foreign_signer \"{value}\" — expected one of: {} (exact lowercase)",
+                OnForeignSigner::NAMES.join(", ")
+            ))
+        })
+    }
 }
 
 /// `[crypto]` — administrator cryptographic policy, enforced by the signer
@@ -207,6 +295,66 @@ impl<'de> Deserialize<'de> for ServerMode {
     }
 }
 
+/// What to do with an OCSP request that carries more than one `CertID`.
+///
+/// RFC 9919 (and RFC 5019 before it) requires a client to send exactly one
+/// `Request`, and a responder that serves pre-signed answers cannot combine
+/// them: the response is one signed object. A closed set, like `ServerMode`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MultiCertId {
+    /// Answer for the first `CertID` and ignore the rest. The behaviour of
+    /// every release before the setting existed.
+    #[default]
+    First,
+    /// Answer `malformedRequest`.
+    Reject,
+}
+
+impl MultiCertId {
+    /// Every accepted spelling, in documentation order.
+    pub const NAMES: [&'static str; 2] = ["first", "reject"];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MultiCertId::First => "first",
+            MultiCertId::Reject => "reject",
+        }
+    }
+
+    /// Exact lowercase match only.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "first" => Some(MultiCertId::First),
+            "reject" => Some(MultiCertId::Reject),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for MultiCertId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl serde::Serialize for MultiCertId {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for MultiCertId {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = String::deserialize(deserializer)?;
+        MultiCertId::parse(&value).ok_or_else(|| {
+            serde::de::Error::custom(format!(
+                "invalid server.multi_certid \"{value}\" — expected one of: {} (exact lowercase)",
+                MultiCertId::NAMES.join(", ")
+            ))
+        })
+    }
+}
+
 #[derive(Debug, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct ServerConfig {
@@ -216,6 +364,11 @@ pub struct ServerConfig {
     pub listen: String,
     #[serde(default = "default_max_request")]
     pub max_request: usize,
+    /// Handling of a request with more than one `CertID`: `"first"` (default)
+    /// answers for the first, `"reject"` answers `malformedRequest`. Either
+    /// way the request is counted in `hoike_requests_multi_certid_total`.
+    #[serde(default)]
+    pub multi_certid: MultiCertId,
     pub admin: Option<AdminConfig>,
     pub webui: Option<WebUiConfig>,
     /// Optional dedicated listener for the Prometheus `/metrics` endpoint, e.g.
@@ -466,6 +619,58 @@ impl CaConfig {
     /// construction); this pass only rejects values that can never work and
     /// combinations that would silently weaken the completeness claim.
     fn validate_source(&self) -> crate::error::Result<()> {
+        if let Some(SourceConfig::Crl {
+            path,
+            url,
+            fetch_timeout_secs,
+            max_bytes,
+            ca_cert,
+            ..
+        }) = self.source.as_ref()
+        {
+            let fail = |what: String| {
+                Err(crate::error::CoreError::Config(format!(
+                    "CA '{}': {what}",
+                    self.label
+                )))
+            };
+            return match (path, url) {
+                (Some(_), Some(_)) | (None, None) => fail(
+                    "a crl source needs exactly one of path (a file) and url (fetched by the \
+                     signer)"
+                        .into(),
+                ),
+                (Some(_), None) => {
+                    if fetch_timeout_secs.is_some() || max_bytes.is_some() || ca_cert.is_some() {
+                        return fail(
+                            "fetch_timeout_secs, max_bytes and ca_cert apply to a crl source \
+                             with url, not path"
+                                .into(),
+                        );
+                    }
+                    Ok(())
+                }
+                (None, Some(url)) => {
+                    let https = url.starts_with("https://");
+                    if !https && !url.starts_with("http://") {
+                        return fail(format!(
+                            "crl url \"{url}\" must start with http:// or https://"
+                        ));
+                    }
+                    if ca_cert.is_some() && !https {
+                        return fail(
+                            "ca_cert pins the TLS trust of an https:// crl url; this url is \
+                             http://"
+                                .into(),
+                        );
+                    }
+                    if *fetch_timeout_secs == Some(0) || *max_bytes == Some(0) {
+                        return fail("fetch_timeout_secs and max_bytes must be at least 1".into());
+                    }
+                    Ok(())
+                }
+            };
+        }
         let Some(SourceConfig::DogtagSync {
             feed,
             reconcile_secs,
@@ -626,8 +831,20 @@ pub enum SigningKeyConfig {
 pub enum SourceConfig {
     #[serde(rename = "crl")]
     Crl {
-        path: PathBuf,
+        /// A CRL file, PEM or DER, read on every pass. Exactly one of `path`
+        /// and `url`.
+        path: Option<PathBuf>,
+        /// An `http://` or `https://` URL the signer fetches the CRL from,
+        /// with a cache under `state_db/crl-cache/`.
+        url: Option<String>,
         issuer_cert: Option<PathBuf>,
+        /// `url` only: total seconds allowed for one fetch (default 30).
+        fetch_timeout_secs: Option<u64>,
+        /// `url` only: largest CRL accepted, in bytes (default 256 MiB).
+        max_bytes: Option<u64>,
+        /// `https` URLs only: the CA(s) the CRL host's certificate must chain
+        /// to, PEM or DER. Without it the public web roots are trusted.
+        ca_cert: Option<PathBuf>,
     },
 
     /// RFC 4533 syncrepl against a Dogtag 389 DS certificate repository.
@@ -864,6 +1081,21 @@ impl Config {
     }
 
     pub fn validate_for_mode(&self) -> crate::error::Result<()> {
+        if self.signer != SignerConfig::default() && !self.server.mode.signs() {
+            return Err(crate::error::CoreError::Config(format!(
+                "[signer] settings apply to signer and combined nodes only (server.mode is \"{}\")",
+                self.server.mode
+            )));
+        }
+        if self.signer.on_foreign_signer == OnForeignSigner::Stall
+            && !self.gossip.as_ref().is_some_and(|g| g.enabled)
+        {
+            return Err(crate::error::CoreError::Config(
+                "signer.on_foreign_signer = \"stall\" needs gossip: another signer is seen \
+                 only through its generation announcements"
+                    .into(),
+            ));
+        }
         if let Some(g) = self.gossip.as_ref() {
             if !g.peer_keys.is_empty() {
                 return Err(crate::error::CoreError::Config("replace gossip.peer_keys with peer_identities mapping node names to public-key files".into()));

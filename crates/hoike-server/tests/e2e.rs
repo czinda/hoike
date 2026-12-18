@@ -1150,9 +1150,7 @@ type = "demo"
     // so the next signing pass must advance to epoch 2.
     let state = load(&config);
 
-    let ctx = hoike_server::SignerContext {
-        sources: tokio::sync::Mutex::new(sources),
-    };
+    let ctx = hoike_server::SignerContext::new(sources);
     let app_state = hoike_server::AppState::new(state, config)
         .unwrap()
         .with_signer_context(ctx);
@@ -1342,9 +1340,7 @@ type = "demo"
     // The pinned loader must admit the PEM-sealed bundle at startup.
     let state = load(&config);
 
-    let ctx = hoike_server::SignerContext {
-        sources: tokio::sync::Mutex::new(sources),
-    };
+    let ctx = hoike_server::SignerContext::new(sources);
     let app_state = hoike_server::AppState::new(state, config)
         .unwrap()
         .with_signer_context(ctx);
@@ -2029,4 +2025,410 @@ bundle_file = "{bundle}"
     let resp = query(&client, port).await;
     assert_eq!(resp.status(), 200);
     assert_eq!(&resp.bytes().await.unwrap()[..], response_bytes);
+}
+
+// ---------------------------------------------------------------------------
+// Signer high availability, phase A (C4): standby, activation, a second
+// signer seen over gossip, and chained generations.
+// ---------------------------------------------------------------------------
+
+/// A combined node with one CRL-backed CA, an Operator (`op`) and an
+/// Administrator (`admin`), and the given `[signer]` block. Returns the
+/// parsed configuration and the bundle path; state is initialized.
+fn signer_ha_config(
+    dir: &std::path::Path,
+    signer_block: &str,
+) -> (hoike_core::Config, std::path::PathBuf) {
+    use base64::Engine;
+    use der::Decode;
+    use p256::pkcs8::EncodePrivateKey;
+    let crl_path = dir.join("test.crl");
+    let (crl_der, cert_der) = build_round_trip_crl_der();
+    std::fs::write(&crl_path, crl_der).unwrap();
+    std::fs::write(dir.join("issuer.der"), &cert_der).unwrap();
+    let cert = x509_cert::Certificate::from_der(&cert_der).unwrap();
+    let issuer_name = base64::engine::general_purpose::STANDARD
+        .encode(cert.tbs_certificate.subject.to_der().unwrap());
+    let issuer_key = base64::engine::general_purpose::STANDARD.encode(
+        cert.tbs_certificate
+            .subject_public_key_info
+            .subject_public_key
+            .raw_bytes(),
+    );
+    let bundle_path = dir.join("ha.ahu");
+    let seal_key = p256::ecdsa::SigningKey::from_bytes((&[7u8; 32]).into()).unwrap();
+    let seal_cert = synthetic_issued_certificate(&seal_key, &seal_key, false);
+    std::fs::write(
+        dir.join("seal-key.der"),
+        seal_key.to_pkcs8_der().unwrap().as_bytes(),
+    )
+    .unwrap();
+    std::fs::write(dir.join("seal-signer.der"), seal_cert).unwrap();
+
+    // `password_hash` is a bcrypt hash of "test-password" (cost 4) — a
+    // synthetic, test-only credential, never a real secret.
+    let config_toml = format!(
+        r#"
+[server]
+mode = "combined"
+listen = "127.0.0.1:0"
+
+[server.admin]
+session_ttl_secs = 3600
+
+[[server.admin.operators]]
+name = "op"
+password_hash = "$2y$04$DM3Fnh2MyUkSAP1Q5Rk4/eyX2w.VlF4vWTGcTvhex.StxDFv7HzWq"
+role = "operator"
+
+[[server.admin.operators]]
+name = "admin"
+password_hash = "$2y$04$DM3Fnh2MyUkSAP1Q5Rk4/eyX2w.VlF4vWTGcTvhex.StxDFv7HzWq"
+role = "administrator"
+
+[storage]
+bundle_dir = "{dir}"
+state_db = "{dir}/state"
+seal_signer_pins = ["{dir}/seal-signer.der"]
+
+{signer_block}
+
+[[ca]]
+label = "ha"
+issuer_name_der_b64 = "{issuer_name}"
+issuer_key_bytes_b64 = "{issuer_key}"
+bundle_file = "{bundle}"
+seal_key = "{dir}/seal-key.der"
+seal_cert = "{dir}/seal-signer.der"
+
+[ca.source]
+type = "crl"
+path = "{crl}"
+issuer_cert = "{dir}/issuer.der"
+
+[ca.signing_key]
+type = "demo"
+"#,
+        dir = dir.display(),
+        bundle = bundle_path.display(),
+        crl = crl_path.display(),
+    );
+    let config_path = dir.join("hoike.toml");
+    std::fs::write(&config_path, &config_toml).unwrap();
+    let config = hoike_core::Config::from_file(&config_path).unwrap();
+    init_state(&config);
+    (config, bundle_path)
+}
+
+struct HaNode {
+    port: u16,
+    client: reqwest::Client,
+}
+
+impl HaNode {
+    async fn serve(app_state: hoike_server::AppState) -> Self {
+        let app = hoike_server::build_router(app_state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        HaNode {
+            port,
+            client: reqwest::Client::new(),
+        }
+    }
+
+    async fn login(&self, name: &str) -> String {
+        let resp = self
+            .client
+            .post(format!("http://127.0.0.1:{}/api/admin/session", self.port))
+            .header("Content-Type", "application/json")
+            .body(format!(r#"{{"name":"{name}","password":"test-password"}}"#))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200, "login as {name}");
+        let json: serde_json::Value = serde_json::from_str(&resp.text().await.unwrap()).unwrap();
+        json["session_token"].as_str().unwrap().to_string()
+    }
+
+    async fn call(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        token: &str,
+        body: &str,
+    ) -> (u16, serde_json::Value) {
+        let resp = self
+            .client
+            .request(method, format!("http://127.0.0.1:{}{path}", self.port))
+            .header("Authorization", format!("Bearer {token}"))
+            .header("Content-Type", "application/json")
+            .body(body.to_string())
+            .send()
+            .await
+            .unwrap();
+        let status = resp.status().as_u16();
+        let text = resp.text().await.unwrap();
+        (
+            status,
+            serde_json::from_str(&text).unwrap_or(serde_json::Value::String(text)),
+        )
+    }
+}
+
+/// A standby holds everything a signer needs and signs nothing: the on-demand
+/// endpoint refuses, only an Administrator can activate it, and once active
+/// its first generation follows — by epoch and by manifest digest — the one
+/// it was following.
+#[tokio::test]
+async fn standby_signs_nothing_until_an_administrator_activates_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (config, bundle_path) = signer_ha_config(
+        dir.path(),
+        "[signer]\nstandby = true\nchain_generations = true\n",
+    );
+
+    // The generation the active signer delivered to this node's bundle path.
+    let sources = hoike_sign::create_persistent_sources(&config).unwrap();
+    let delivered = hoike_sign::sign_and_write_all(&config, &sources).unwrap();
+    assert_eq!(delivered[0].epoch, 1);
+    let first = ahu::Bundle::from_file(&bundle_path).unwrap();
+    assert_eq!(
+        first.manifest.continuity.prev_manifest_digest, None,
+        "the first generation has nothing to follow"
+    );
+    let first_digest = ahu::manifest_digest(&first.manifest_bytes);
+    let delivered_bytes = std::fs::read(&bundle_path).unwrap();
+
+    let state = load(&config);
+    let ctx = hoike_server::SignerContext::from_config(sources, &config.signer);
+    let node = HaNode::serve(
+        hoike_server::AppState::new(state, config)
+            .unwrap()
+            .with_signer_context(ctx),
+    )
+    .await;
+    let op = node.login("op").await;
+    let admin = node.login("admin").await;
+    use reqwest::Method;
+
+    let (status, body) = node.call(Method::GET, "/api/admin/signer", &op, "").await;
+    assert_eq!(status, 200);
+    assert_eq!(body["state"], "standby", "{body}");
+    assert_eq!(body["chain_generations"], true);
+
+    for path in ["/api/admin/sign/ha", "/api/admin/sign/all"] {
+        let (status, body) = node.call(Method::POST, path, &op, "").await;
+        assert_eq!(status, 409, "{path}: {body}");
+        assert_eq!(body["signer_state"], "standby");
+    }
+    assert_eq!(
+        std::fs::read(&bundle_path).unwrap(),
+        delivered_bytes,
+        "a standby must not write the bundle"
+    );
+
+    // Activation is the statement that the other signer is stopped: an
+    // Operator cannot make it.
+    let (status, _) = node
+        .call(Method::POST, "/api/admin/signer/activate", &op, "")
+        .await;
+    assert_eq!(status, 403);
+    let (status, body) = node
+        .call(Method::POST, "/api/admin/signer/activate", &admin, "{nope")
+        .await;
+    assert_eq!(status, 400, "{body}");
+    let (status, body) = node
+        .call(Method::POST, "/api/admin/signer/activate", &admin, "")
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["was"], "standby");
+    assert_eq!(body["state"], "active");
+    // Idempotent.
+    let (status, body) = node
+        .call(Method::POST, "/api/admin/signer/activate", &admin, "{}")
+        .await;
+    assert_eq!((status, body["was"].as_str()), (200, Some("active")));
+
+    let (status, body) = node.call(Method::POST, "/api/admin/sign/ha", &op, "").await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["epoch"], 2);
+    let second = ahu::Bundle::from_file(&bundle_path).unwrap();
+    assert_eq!(
+        second.manifest.continuity.prev_manifest_digest,
+        Some(first_digest),
+        "the first generation after activation names the one it follows"
+    );
+
+    let (status, body) = node
+        .call(Method::POST, "/api/admin/sign/all", &op, "")
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let third = ahu::Bundle::from_file(&bundle_path).unwrap();
+    assert_eq!(third.manifest.ca_scopes[0].epoch, 3);
+    assert_eq!(
+        third.manifest.continuity.prev_manifest_digest,
+        Some(ahu::manifest_digest(&second.manifest_bytes))
+    );
+}
+
+/// Without `chain_generations` a generation names no predecessor — the
+/// form every released reader admits whatever it skipped.
+#[tokio::test]
+async fn generations_are_unchained_unless_configured() {
+    let dir = tempfile::tempdir().unwrap();
+    let (config, bundle_path) = signer_ha_config(dir.path(), "");
+    let sources = hoike_sign::create_persistent_sources(&config).unwrap();
+    hoike_sign::sign_and_write_all(&config, &sources).unwrap();
+    let state = load(&config);
+    hoike_sign::sign_and_write_all(&config, &sources).unwrap();
+    state.reload().unwrap();
+    let second = ahu::Bundle::from_file(&bundle_path).unwrap();
+    assert_eq!(second.manifest.ca_scopes[0].epoch, 2);
+    assert_eq!(second.manifest.continuity.prev_manifest_digest, None);
+}
+
+/// Another node announces a generation for a CA this node signs. Behind this
+/// node or equal to it, that is the fleet; ahead of it, it is a second
+/// signer. With `on_foreign_signer = "stall"` this node stops signing, says
+/// why, and refuses a plain activation while the other signer's generation is
+/// still ahead of its own.
+#[tokio::test]
+async fn a_second_signer_seen_over_gossip_stalls_this_one() {
+    use hoike_gossip::{GossipConfig, GossipMessage, GossipNode};
+    use hoike_server::signer_control::ForeignVerdict;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (config, bundle_path) =
+        signer_ha_config(dir.path(), "[signer]\non_foreign_signer = \"stall\"\n");
+    let sources = hoike_sign::create_persistent_sources(&config).unwrap();
+    hoike_sign::sign_and_write_all(&config, &sources).unwrap();
+    let ours = ahu::Bundle::from_file(&bundle_path).unwrap();
+    let our_digest = ahu::manifest_digest(&ours.manifest_bytes);
+    let issuer_key_hash = ours.manifest.ca_scopes[0].issuer_key_hash.clone();
+
+    let (tx, _rx) = tokio::sync::mpsc::channel(16);
+    let gossip = std::sync::Arc::new(
+        GossipNode::start(
+            GossipConfig {
+                enabled: true,
+                bind: "127.0.0.1:0".into(),
+                seeds: vec![],
+                node_name: "signer-a".into(),
+                auth_mode: hoike_gossip::AuthMode::Permissive,
+                identity_key: None,
+                peer_keys: vec![],
+                peer_identities: Default::default(),
+            },
+            tx,
+        )
+        .await
+        .unwrap(),
+    );
+
+    let state = load(&config);
+    let ctx = hoike_server::SignerContext::from_config(sources, &config.signer);
+    let app_state = hoike_server::AppState::new(state, config)
+        .unwrap()
+        .with_signer_context(ctx)
+        .with_gossip(gossip.clone());
+
+    let announce =
+        |origin: &str, epoch: u64, digest: [u8; 32]| GossipMessage::GenerationAnnouncement {
+            producer_id: hoike_sign::COMBINED_PRODUCER_ID.into(),
+            issuer_key_hash: issuer_key_hash.clone(),
+            epoch,
+            manifest_digest: digest,
+            bundle_url: None,
+            origin_node: origin.into(),
+        };
+
+    // An edge re-announcing the generation this node produced.
+    assert_eq!(
+        hoike_server::weigh_generation_announcement(&app_state, &announce("edge-1", 1, our_digest)),
+        ForeignVerdict::Ignored
+    );
+    // This node's own announcement coming back.
+    assert_eq!(
+        hoike_server::weigh_generation_announcement(&app_state, &announce("signer-a", 2, [9; 32])),
+        ForeignVerdict::Ignored
+    );
+    // A CA this node does not sign.
+    let mut other_ca = announce("signer-b", 2, [9; 32]);
+    if let GossipMessage::GenerationAnnouncement {
+        issuer_key_hash, ..
+    } = &mut other_ca
+    {
+        *issuer_key_hash = vec![0x55; 32];
+    }
+    assert_eq!(
+        hoike_server::weigh_generation_announcement(&app_state, &other_ca),
+        ForeignVerdict::Ignored
+    );
+
+    // A second signer, one epoch ahead.
+    let foreign = announce("signer-b", 2, [9; 32]);
+    gossip.record_generation(&foreign).await;
+    let verdict = hoike_server::weigh_generation_announcement(&app_state, &foreign);
+    let ForeignVerdict::Stalled(seen) = verdict else {
+        panic!("expected a stall, got {verdict:?}");
+    };
+    assert_eq!(
+        (seen.ca.as_str(), seen.epoch, seen.local_epoch),
+        ("ha", 2, Some(1))
+    );
+
+    let node = HaNode::serve(app_state).await;
+    let op = node.login("op").await;
+    let admin = node.login("admin").await;
+    use reqwest::Method;
+
+    let (status, body) = node.call(Method::GET, "/api/admin/signer", &op, "").await;
+    assert_eq!(status, 200);
+    assert_eq!(body["state"], "stalled", "{body}");
+    assert_eq!(body["stalled_by"]["origin_node"], "signer-b");
+    assert_eq!(body["foreign_generation_total"], 1);
+    assert_eq!(body["behind_fleet"][0]["announced_epoch"], 2);
+
+    let (status, body) = node.call(Method::POST, "/api/admin/sign/ha", &op, "").await;
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(body["signer_state"], "stalled");
+    assert!(
+        body["detail"].as_str().unwrap().contains("signer-b"),
+        "{body}"
+    );
+
+    // The other signer's generation is ahead of this node's: a plain
+    // activation would number the next generation level with it.
+    let (status, body) = node
+        .call(Method::POST, "/api/admin/signer/activate", &admin, "")
+        .await;
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(body["behind_fleet"][0]["origin_node"], "signer-b");
+    let (_, body) = node.call(Method::GET, "/api/admin/signer", &op, "").await;
+    assert_eq!(
+        body["state"], "stalled",
+        "a refused activation changes nothing"
+    );
+
+    let (status, body) = node
+        .call(
+            Method::POST,
+            "/api/admin/signer/activate",
+            &admin,
+            r#"{"force": true}"#,
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        (body["was"].as_str(), body["forced"].as_bool()),
+        (Some("stalled"), Some(true))
+    );
+
+    let (status, body) = node.call(Method::POST, "/api/admin/sign/ha", &op, "").await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["epoch"], 2);
 }

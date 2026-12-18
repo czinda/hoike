@@ -166,9 +166,10 @@ the first by configuration order, and expose a metric. Silently picking one is
 how you end up debugging a "wrong status" ticket for a week.
 
 Because a `BasicOCSPResponse` carries a single signature, a multi-`CertID`
-request that spans two CAs cannot be answered in one response. Answer only the
-`CertID`s covered by one signer and omit the rest; RFC 9919 profiles requests to
-a single `Request` anyway, so this is an edge case, but it must not panic.
+request cannot be assembled from pre-signed answers at all. RFC 9919 profiles
+requests to a single `Request`, so hoike answers one `CertID` per request by
+design: `server.multi_certid` chooses between answering the first (default) and
+`malformedRequest`, and every such request is counted.
 
 ### 3.3 Revocation sources
 
@@ -412,6 +413,16 @@ continuity rules and refuse — unless the duplicate is byte-identical to the
 recorded generation (same manifest digest), which the identical-generation
 restart exception accepts as a legitimate same-epoch reload. Prefer a stall
 over a fork; make the lease conservative.
+
+*What is built.* No lease and no election. A second signer host runs as a
+standby (`signer.standby`): it loads and checks its signing material, follows
+the bundles delivered to it, and signs nothing until an administrator
+activates it. A signer that receives another node's generation announcement
+for one of its own CAs, ahead of or forked from its own, reports it and — with
+`signer.on_foreign_signer = "stall"` — stops signing until activated again.
+With `signer.chain_generations` each generation names its predecessor, so a
+mirror refuses a next-epoch generation built on a different one. The lease,
+and a fencing token that mirrors check, remain to be built.
 
 ### 6.3 Gossip
 

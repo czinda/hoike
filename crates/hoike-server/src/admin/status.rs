@@ -294,6 +294,7 @@ pub async fn get_config(State(state): State<AppState>, auth: Authenticated) -> i
         return e;
     }
     let config = &state.admin.config;
+    let crl_fetch = hoike_sign::crl_fetch::statuses();
     Json(serde_json::json!({
         "server": {
             "mode": config.server.mode,
@@ -319,6 +320,9 @@ pub async fn get_config(State(state): State<AppState>, auth: Authenticated) -> i
                 hoike_core::config::SourceConfig::Crl { .. } => "crl",
                 hoike_core::config::SourceConfig::DogtagSync { .. } => "dogtag-sync",
             }),
+            // For a CRL source configured by URL: the fetcher's state (last
+            // attempt and result, the cached CRL's window and number).
+            "crl_fetch": crl_fetch.iter().find(|(label, _)| *label == ca.label).map(|(_, status)| status),
         })).collect::<Vec<_>>(),
         "gossip": config.gossip.as_ref().map(|g| serde_json::json!({
             "enabled": g.enabled,

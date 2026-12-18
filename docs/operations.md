@@ -57,6 +57,13 @@ would already be expired`); a running node logs `signer_generation_failed`
 and keeps serving what it has until that expires, and a signer or combined
 node *started* in that state exits (§14).
 
+A CRL source configured by `url` adds nothing to this arithmetic and removes
+one failure: the signer fetches the CRL itself and keeps the last one it
+accepted, so the CRL host being down costs nothing until that CRL's
+`nextUpdate`. The budget is still set by the age of the newest CRL the signer
+holds — watch `hoike_crl_next_update_seconds` and the `HoikeCrlExpiringSoon`
+alert.
+
 Three further corrections apply in practice:
 
 | Factor | Effect |
@@ -358,6 +365,109 @@ a bundle changes: entries are stored and signed under the NULL form, and a
 response carries the CertID as it was signed. A parameter that is neither
 absent nor NULL matches nothing.
 
+### A standby signer
+
+There is no election. One signer per CA is active because you made it so, and
+a second signer host is safe to keep running only as a **standby**:
+
+```toml
+[signer]
+standby = true                  # sign nothing until activated
+on_foreign_signer = "stall"     # or "alert" (default); "stall" needs gossip
+chain_generations = true        # see "Chained generations" below
+```
+
+A standby runs the full preflight — keys, token, responder certificate, seal
+pair — so a broken standby is found at start, not at failover. It then signs
+nothing: not at startup, not on schedule, not on a new revocation, and
+`POST /api/admin/sign/*` answers `409`. It serves OCSP from the bundle it was
+given and re-reads its bundle directory every `HOIKE_RELOAD_INTERVAL_SECS`
+(15 by default), exactly as an edge does, so **delivering each generation to
+the standby's bundle directory keeps its state level with the fleet**. That is
+what makes its first epoch after activation the right one.
+
+A standby needs a bundle to start from. With an empty bundle directory it
+exits and says so; install the active signer's current bundle first:
+
+```bash
+hoike import --bundle /srv/transfer/issuing.ahu --ca issuing --config /etc/hoike/hoike.toml
+```
+
+`hoike check` prints the role (`Start: STANDBY`), whether a second signer can
+be detected, and whether generations are chained. `GET /api/admin/signer`
+(Viewer) reports `state` (`active`, `standby`, `stalled`), every foreign
+generation seen, and `behind_fleet` — announcements for this node's CAs that
+are ahead of what it holds.
+
+### Signer failover
+
+Use this when the active signer host is lost, or to move signing on purpose.
+It is manual: the outage budget in §1 is the time you have.
+
+1. **Prove the old signer is stopped.** This is the step nothing checks for
+   you. Disable its unit and confirm the process is gone; if the host is
+   unreachable, fence it — power it off, or revoke its HSM partition or key
+   access — before going on. A signer that is merely partitioned from you is
+   still signing.
+2. **Bring the standby level.** If it has been running and receiving bundles,
+   it already is: `GET /api/admin/bundles` shows the epoch the fleet serves.
+   If it was not running, or missed deliveries, install the last published
+   bundle with `hoike import` as above, or restore the paired state backup
+   (§8). Its next epoch is its own high-water mark plus one, so a standby
+   that is behind would sign an epoch the fleet has already seen — and every
+   edge would refuse it (`reason="rollback"`).
+3. **Activate.**
+
+   ```bash
+   curl -sS -X POST -H "Authorization: Bearer $TOKEN" \
+     https://standby.example:2561/api/admin/signer/activate
+   ```
+
+   Administrator role; audit event `signer_activated` with the operator's
+   name. Activation re-reads the bundle directory first, then refuses with
+   `409` and a `behind_fleet` list if another node has announced a generation
+   this node does not hold. Bring the node level and retry. `{"force": true}`
+   overrides the refusal: use it only when the other signer's last generation
+   never reached the edges and is to be superseded.
+4. **Sign.** `POST /api/admin/sign/all` signs now; otherwise the next
+   scheduled pass does.
+5. **Verify.** The response's `epoch` is one above the last one the fleet
+   served; `hoike_bundle_epoch` advances on the edges once the bundle is
+   delivered; `GET /api/admin/gossip` shows no node `epochs_behind`.
+6. **Make it permanent.** Set `standby = false` in the new signer's
+   configuration, or the next restart puts it back in standby.
+
+**Fail-back.** The old host's state stopped at the generation it last signed.
+Before it runs again, set `standby = true` in its configuration and deliver
+the current bundle to it. Started as an active signer it would sign the epoch
+after its own stale high-water mark, and the fleet would refuse that too.
+
+**If a second signer runs anyway.** A signer that receives another node's
+generation announcement for one of its own CAs — ahead of its own, or at the
+same epoch with a different manifest — logs it at error, writes the audit
+event `foreign_signer_seen`, and counts it in
+`hoike_signer_foreign_generation_total{ca}` (alert `HoikeForeignSignerSeen`).
+With `on_foreign_signer = "stall"` it also stops signing (`signer_stalled`,
+alert `HoikeSignerStalled`) and stays stopped until an administrator
+activates it. Detection needs gossip between the two signers; without gossip
+the first sign of a second signer is an edge refusing a bundle
+(`reason="fork"` or `"rollback"`, §7). Live-nonce responses are not affected
+by a stall: they are signed per request and fork nothing.
+
+### Chained generations
+
+With `signer.chain_generations = true` every generation carries the digest of
+the manifest it follows (`ahu inspect` prints `prev_manifest_digest`). An edge
+then refuses a generation at the next epoch that was built on a different
+predecessor — the signature of two signers — in addition to the same-epoch
+check it always made. A full generation further ahead is admitted on its epoch
+and seal: an edge that missed a pass is not locked out.
+
+**Upgrade every edge before switching this on.** Readers from 0.3.2 and
+earlier apply the link strictly: after one missed generation they refuse
+every later chained one with `reason="fork"`, and stay that way until their
+state is restored. The setting is off by default for that reason.
+
 **Every bundle has an identity.** Since this release each produced bundle
 carries a UUIDv7 `bundle_id`, visible in `ahu inspect`, in the
 `signer_generation` / `bundle_install` audit events, in
@@ -395,7 +505,12 @@ refused at startup rather than silently ignored.
 | `HoikeUnauthorizedSurge` | warning | A rising share of `unauthorized`. | Usually the good-serials trap in §4, a CertID the bundle does not cover, or a client querying the wrong responder. |
 | `HoikeRequestLatencyHigh` | warning | p99 above threshold. | Check bundle size and reload interval before blaming the network. |
 | `HoikeSignerGenerationSlow` | warning | Signing passes taking too long. | Source size, HSM latency, or contention with on-demand signing. |
+| `HoikeCrlFetchFailing` | warning | Every fetch of a CA's CRL (source configured by `url`) failed or was refused for 30 minutes. Signing continues from the cached CRL. | Check the CRL host. `rejected` and `replayed` results mean it is serving a CRL that does not verify or is older than the one held: read the `crl_fetch_rejected` / `crl_fetch_replayed` audit events. `hoike check --online` reproduces the fetch. |
+| `HoikeCrlExpiringSoon` | critical | The cached CRL has under two hours to `nextUpdate` and no newer one has arrived. | Restore the CRL host or the CA's CRL publication before it expires; after that every pass for the CA fails. Tune the threshold to the CA's CRL overlap. |
 | `HoikeSignerPassFailing` | warning | A signing pass failed in the last hour, or the node started on a failed first pass and no pass has succeeded since. The node is serving its last generation. | Read the `signer_generation_failed` audit event; usually the revocation source. `hoike check` on the signer rules out its own material. |
+| `HoikeForeignSignerSeen` | critical | A signer received another node's generation for a CA it signs, ahead of or forked from its own. Two signers are producing. | Stop one of them before anything else. `foreign_signer_seen` audit events and `GET /api/admin/signer` name both nodes. §5 (Signer failover). |
+| `HoikeSignerStalled` | critical | A signer with `on_foreign_signer = "stall"` stopped signing after such a sighting. | Decide which signer is the active one, stop the other, then `POST /api/admin/signer/activate` on the one that stays. |
+| `HoikeNoActiveSigner` | warning | Every scraped signer has been in standby or stalled for 15 minutes. | If the active signer is down, fail over (§5). |
 | `HoikeGossipMembersDown` / `HoikeGossipNoPeers` | warning / info | Fleet membership shrank or is empty. | Informational only: gossip carries no serving dependency today. |
 | `HoikeSha1CertIdsPersist` | info | Clients still sending SHA-1 CertIDs after 24 hours. | Plan the client migration before narrowing `certid_compat` from `dual`. |
 
@@ -413,8 +528,9 @@ The `audit` tracing target is always compiled in, feature flags or not, and
 carries the operationally significant events: `bundle_admission`,
 `bundle_load_failed`, `bundle_install`, `bundle_install_committed`,
 `bundle_install_publication_warning`, `signer_generation`,
-`signer_generation_failed`, `routing_collision`, `completeness_downgraded`,
-`request_rejected` and `serials_query`. Route it to a longer-retention sink
+`signer_generation_failed`, `signer_standby`, `signer_activated`,
+`foreign_signer_seen`, `signer_stalled`, `routing_collision`,
+`completeness_downgraded`, `request_rejected` and `serials_query`. Route it to a longer-retention sink
 than ordinary diagnostics.
 
 ---
@@ -460,6 +576,9 @@ Two divergent chains of generations exist for one CA scope. In practice: a
 second signer was brought up for a CA that already had one, or a signer was
 restored from a backup and resumed producing from an earlier point while the
 original kept going.
+
+With chained generations (§5) this is also what an edge reports when the next
+epoch names a predecessor other than the generation the edge holds.
 
 Stop one of the two producers before you touch anything else. Decide which
 chain is authoritative (the one the fleet has actually been serving — compare

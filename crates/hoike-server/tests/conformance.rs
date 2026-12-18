@@ -76,6 +76,7 @@ fn build_conformance_bundle() -> (Vec<u8>, Vec<u8>) {
         completeness: ahu::Completeness::AuthoritativeComplete,
         archive_cutoff_secs: 0,
         bucket_size: 1,
+        prev_manifest_digest: None,
     };
 
     let key = signing_key();
@@ -184,6 +185,11 @@ fn build_request_with_nonce(cert_id: &CertId, nonce_len: usize) -> Vec<u8> {
 }
 
 async fn start_conformance_server() -> (u16, tempfile::TempDir) {
+    start_conformance_server_with("").await
+}
+
+/// The conformance server with extra lines in its `[server]` section.
+async fn start_conformance_server_with(server_settings: &str) -> (u16, tempfile::TempDir) {
     let (bundle_bytes, seal_cert) = build_conformance_bundle();
     let dir = tempfile::tempdir().unwrap();
     let bundle_path = dir.path().join("conformance.ahu");
@@ -196,6 +202,7 @@ async fn start_conformance_server() -> (u16, tempfile::TempDir) {
 mode = "edge"
 listen = "127.0.0.1:0"
 max_request = 8192
+{server_settings}
 
 [storage]
 bundle_dir = "{dir}"
@@ -657,4 +664,159 @@ async fn conformance_sha256_certid_supported() {
         x509_ocsp::OcspResponseStatus::Successful,
         "SHA-256 CertID must be supported per RFC 9919 §3.2.1"
     );
+}
+
+// ── More than one CertID in a request (RFC 9919 §4.1 allows one) ───
+
+fn build_request_for(cert_ids: &[CertId]) -> Vec<u8> {
+    OcspRequest {
+        tbs_request: TbsRequest {
+            version: Default::default(),
+            requestor_name: None,
+            request_list: cert_ids
+                .iter()
+                .map(|cert_id| Request {
+                    req_cert: cert_id.clone(),
+                    single_request_extensions: None,
+                })
+                .collect(),
+            request_extensions: None,
+        },
+        optional_signature: None,
+    }
+    .to_der()
+    .unwrap()
+}
+
+/// A CertID for serial 1 under an issuer the server does not serve.
+fn foreign_certid() -> CertId {
+    let mut cert_id = build_certid_conformance(1);
+    cert_id.issuer_name_hash = der::asn1::OctetString::new(vec![0x42; 32]).unwrap();
+    cert_id
+}
+
+fn single_responses(body: &[u8]) -> Vec<x509_ocsp::SingleResponse> {
+    let response = parse_ocsp_response(body);
+    assert_eq!(
+        response.response_status,
+        x509_ocsp::OcspResponseStatus::Successful
+    );
+    let basic = x509_ocsp::BasicOcspResponse::from_der(
+        response.response_bytes.unwrap().response.as_bytes(),
+    )
+    .unwrap();
+    basic.tbs_response_data.responses
+}
+
+/// The default: the answer covers the first CertID only, whichever it is.
+#[tokio::test]
+async fn conformance_multi_certid_default_answers_the_first() {
+    let (port, _dir) = start_conformance_server().await;
+    let (revoked, good) = (build_certid_conformance(10), build_certid_conformance(1));
+
+    let resp = post_ocsp(port, &build_request_for(&[revoked.clone(), good.clone()])).await;
+    let responses = single_responses(&resp.bytes().await.unwrap());
+    assert_eq!(responses.len(), 1);
+    assert_eq!(responses[0].cert_id, revoked);
+    assert!(matches!(
+        responses[0].cert_status,
+        x509_ocsp::CertStatus::Revoked(_)
+    ));
+
+    let resp = post_ocsp(port, &build_request_for(&[good.clone(), revoked])).await;
+    let responses = single_responses(&resp.bytes().await.unwrap());
+    assert_eq!(responses.len(), 1);
+    assert_eq!(responses[0].cert_id, good);
+    assert!(matches!(
+        responses[0].cert_status,
+        x509_ocsp::CertStatus::Good(_)
+    ));
+}
+
+/// CertIDs for two issuers route by the first: an unserved issuer first is
+/// `unauthorized` even though the second CertID could have been answered.
+#[tokio::test]
+async fn conformance_multi_certid_routes_by_the_first() {
+    let (port, _dir) = start_conformance_server().await;
+    let request = build_request_for(&[foreign_certid(), build_certid_conformance(1)]);
+    let resp = post_ocsp(port, &request).await;
+    assert_eq!(
+        parse_ocsp_response(&resp.bytes().await.unwrap()).response_status,
+        x509_ocsp::OcspResponseStatus::Unauthorized
+    );
+
+    let request = build_request_for(&[build_certid_conformance(1), foreign_certid()]);
+    let resp = post_ocsp(port, &request).await;
+    assert_eq!(single_responses(&resp.bytes().await.unwrap()).len(), 1);
+}
+
+/// `multi_certid = "reject"`: `malformedRequest`, uncacheable, over POST and
+/// GET; a request with one CertID is answered as before.
+#[tokio::test]
+async fn conformance_multi_certid_reject_is_malformed_request() {
+    use base64::Engine;
+    let (port, _dir) = start_conformance_server_with(r#"multi_certid = "reject""#).await;
+    let request = build_request_for(&[build_certid_conformance(1), build_certid_conformance(10)]);
+
+    let post = post_ocsp(port, &request).await;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(&request);
+    let get = reqwest::get(format!(
+        "http://127.0.0.1:{port}/{}",
+        percent_encoding::utf8_percent_encode(&encoded, percent_encoding::NON_ALPHANUMERIC)
+    ))
+    .await
+    .unwrap();
+    for resp in [post, get] {
+        assert_eq!(resp.status(), 200);
+        assert!(resp.headers().get("etag").is_none());
+        let cache_control = resp
+            .headers()
+            .get("cache-control")
+            .map(|v| v.to_str().unwrap().to_string())
+            .unwrap_or_default();
+        assert!(
+            !cache_control.contains("max-age"),
+            "a refusal must not be cacheable: {cache_control}"
+        );
+        // The static five-byte malformedRequest response.
+        assert_eq!(
+            resp.bytes().await.unwrap().as_ref(),
+            [0x30, 0x03, 0x0a, 0x01, 0x01]
+        );
+    }
+
+    let resp = post_ocsp(port, &build_request(&build_certid_conformance(1))).await;
+    assert_eq!(single_responses(&resp.bytes().await.unwrap()).len(), 1);
+}
+
+/// Both settings count the request, under the CA of the first CertID and the
+/// handling applied; a single-CertID request is not counted.
+#[cfg(feature = "metrics")]
+#[tokio::test]
+async fn conformance_multi_certid_is_counted() {
+    let _ = hoike_server::obs::install();
+    let count = |handling: &str| {
+        let body = hoike_server::obs::render().expect("recorder installed");
+        body.lines()
+            .find(|line| {
+                line.starts_with("hoike_requests_multi_certid_total{")
+                    && line.contains(r#"ca="conformance-ca""#)
+                    && line.contains(&format!(r#"handling="{handling}""#))
+            })
+            .and_then(|line| line.rsplit(' ').next()?.parse::<u64>().ok())
+            .unwrap_or(0)
+    };
+    let two = build_request_for(&[build_certid_conformance(1), build_certid_conformance(2)]);
+
+    let (first_before, reject_before) = (count("first"), count("reject"));
+    let (port, _dir) = start_conformance_server().await;
+    post_ocsp(port, &two).await;
+    post_ocsp(port, &build_request(&build_certid_conformance(1))).await;
+    let (port, _dir2) = start_conformance_server_with(r#"multi_certid = "reject""#).await;
+    post_ocsp(port, &two).await;
+
+    // Other tests in this process send multi-CertID requests too, so the
+    // counters are compared as "at least one more".
+    assert!(count("first") > first_before);
+    assert!(count("reject") > reject_before);
 }
