@@ -1669,7 +1669,9 @@ fn ml_dsa_responses_verify_in_go() {
     const REQUIRE: &str = "HOIKE_REQUIRE_GO_MLDSA";
     let binary = tempfile::tempdir().unwrap().keep().join("mldsaverify");
     let built = Command::new("go")
-        .args(["build", "-o"])
+        // No VCS stamp: `go` cannot read the checkout's git state in a CI
+        // container, and a test helper has no use for it.
+        .args(["build", "-buildvcs=false", "-o"])
         .arg(&binary)
         .arg(".")
         .current_dir(repository_file("tests/pqc/go"))
