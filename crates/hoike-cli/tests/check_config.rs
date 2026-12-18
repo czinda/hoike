@@ -71,6 +71,41 @@ fn serve_refuses_an_unrecognised_server_mode() {
     assert!(out.contains("invalid server.mode \"Signer\""), "{out}");
 }
 
+/// Issue 62: the per-CA issuer hash settings never restricted routing. A
+/// file that sets one used to print `Config: OK`; `hoike check` and
+/// `hoike serve` now refuse it with the same message.
+#[test]
+fn check_and_serve_refuse_a_retired_issuer_hash_setting() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = write_config(
+        dir.path(),
+        "[server]\nmode = \"edge\"\nlisten = \"127.0.0.1:0\"\n[storage]\nbundle_dir = \"{dir}/bundles\"\n\n[[ca]]\nlabel = \"prod\"\nissuer_key_hash = \"00112233\"\n",
+    );
+    let checked = check(&config);
+    let out = text(&checked);
+    assert_eq!(checked.status.code(), Some(1), "{out}");
+    assert!(out.contains("Config:    FAIL"), "{out}");
+
+    let served = Command::new(env!("CARGO_BIN_EXE_hoike"))
+        .arg("serve")
+        .arg("--config")
+        .arg(&config)
+        .output()
+        .expect("failed to run hoike serve");
+    assert!(!served.status.success(), "{}", text(&served));
+
+    for output in [text(&checked), text(&served)] {
+        assert!(
+            output.contains("`issuer_name_hash` and `issuer_key_hash` are not CA settings"),
+            "{output}"
+        );
+        assert!(
+            output.contains("[[storage.seal_authorizations]]"),
+            "{output}"
+        );
+    }
+}
+
 /// The mode line says what the mode implies, so a reader does not have to
 /// know that `edge` holds no key.
 #[test]
