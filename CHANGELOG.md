@@ -18,8 +18,80 @@ these can stop a node or a script that ran on 0.3.2** — a mistyped
 `check_interval_hours = 0` — each with an error that names the fix. Run
 `hoike check` on every node before upgrading it.
 
+Four serving-path defects are fixed as well: what a node answers for a serial
+its bundle does not hold now follows the generation it is serving, a CertID is
+matched whether or not its digest algorithm carries a NULL parameter, the
+forwarding paths count the answer the client was sent, and two `[[ca]]`
+settings that never did anything are removed. **A configuration that sets
+`issuer_name_hash` or `issuer_key_hash` under `[[ca]]` no longer loads** —
+delete the lines; `hoike check` names them.
+
+### Changed
+
+- **`issuer_name_hash` and `issuer_key_hash` under `[[ca]]` are refused**
+  ([#62](https://github.com/czinda/hoike/issues/62)). They were documented as
+  explicit routing and were never read: a CA has always been routed by the
+  scopes in its admitted bundle's manifest, whatever these said. `hoike
+  check`, `hoike serve` and reload now stop on either, whatever its value,
+  with a message that points at `[[storage.seal_authorizations]]` — the
+  setting that does restrict which producer and seal signer may supply a
+  scope. Routing itself is unchanged.
+- **A nonce request for an absent serial outside the generation's window is
+  answered `tryLater`** on an `authoritative-complete` scope, as a stored
+  entry already was. It used to be signed or forwarded.
+- **A live `unknown` that cannot be signed is answered `internalError`**, not
+  `unauthorized`. The `HoikeInternalErrors` alert covers it.
+- **`hoike_requests_total{status}` on a forwarding node** is `tryLater` or
+  `internalError` when the node answered in the upstream's place, and
+  `forwarded` only when the upstream's answer was relayed. Dashboards that
+  read `forwarded` as "requests sent upstream" should read
+  `hoike_nonce_requests_total{outcome="forwarded"}` instead.
+- `GET /api/admin/status` reports `configured_completeness` next to
+  `completeness` for each bundle; `completeness` is now the value in force.
+
 ### Fixed
 
+- **A miss is answered from the generation being served**
+  ([#59](https://github.com/czinda/hoike/issues/59)). Whether a serial with no
+  entry may be called `unknown` was decided by the CA's *configured*
+  `completeness`, read separately from the entry search and without the
+  generation's validity window. A node serving a generation the signer had
+  downgraded to `partial`, or one that had expired, could still sign — or an
+  edge could still forward for — a fresh `unknown` with a new validity
+  interval. The entry search and the scope now come from one snapshot; a
+  scope is `authoritative-complete` only when the configuration and the
+  admitted manifest both say so; and a signed `unknown` never outlives the
+  generation's `nextUpdate`. A downgraded generation is answered
+  `unauthorized` on every node that admits it, across reloads and restarts,
+  until a complete one replaces it. Tests:
+  `crates/hoike-server/tests/miss_resolution.rs`.
+- **CertIDs match with or without the NULL digest parameter**
+  ([#60](https://github.com/czinda/hoike/issues/60)). A request whose CertID
+  names SHA-1 or SHA-256 with the parameter absent missed an entry stored
+  with an explicit NULL, and the reverse; on an authoritative live scope the
+  client was then told `unknown` for a certificate the bundle held. Both
+  forms now find the same entry, pre-signed and live, over GET and POST, for
+  SHA-1 and SHA-224/256/384/512. Bundles do not change: stored keys and
+  signed bytes are as before, and the second key is computed only after the
+  first one misses. Other digests, and parameters that are neither absent
+  nor NULL, match nothing. Agreement with Synta-encoded requests
+  ([czinda/synta#6](https://github.com/czinda/synta/issues/6)) is not tested
+  here.
+- **Forwarding paths count the answer the client was sent**
+  ([#63](https://github.com/czinda/hoike/issues/63)). A `tryLater` or
+  `internalError` that the node generated while forwarding was recorded as
+  `status="forwarded"`, so an upstream outage looked like successful
+  forwarding and `HoikeInternalErrors` could not fire for a refused forward.
+  The forward of a miss now also counts in `hoike_nonce_requests_total`.
+  Tests: `crates/hoike-server/tests/forward_metrics.rs`, and a rule test in
+  `deploy/prometheus/tests/`.
+- **The interoperability page says what the live-nonce scenario measures**
+  ([#66](https://github.com/czinda/hoike/issues/66)). It claimed delegated
+  chains verified "on the pre-signed and the live-nonce paths" with EC and
+  RSA keys. Two answers in the matrix are signed on demand — `revoked`, to
+  OpenSSL and to Java, from an ECDSA P-256 delegated responder. The page and
+  the status table now say so and list what is not measured, and the interop
+  run counts the on-demand signatures and fails if the number changes.
 - **`hoike check` loads signing material the way the first pass does**
   ([#14](https://github.com/czinda/hoike/issues/14)). On a signer or combined
   node it now loads each CA's signing key (file, PKCS#11 or demo), applies

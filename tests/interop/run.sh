@@ -176,7 +176,7 @@ TOML
         || { cat "$dir/init.log"; echo "init-state failed" >&2; exit 2; }
     # The request handler logs each live-signed answer at debug level; the
     # live scenario counts them below.
-    RUST_LOG="${RUST_LOG:-info,hoike_server::handlers=debug}" \
+    RUST_LOG="${RUST_LOG:-info},hoike_server::handlers=debug" \
         "$HOIKE_BIN" serve --config "$dir/hoike.toml" > "$dir/serve.log" 2>&1 &
     SERVE_PID=$!
     wait_ready "$url" || { cat "$dir/serve.log"; echo "hoike did not start for $name" >&2; exit 2; }

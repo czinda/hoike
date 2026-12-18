@@ -323,6 +323,41 @@ generation**; it never degrades to serving nothing.
 For an immediate pickup instead of waiting out the poll, call
 `POST /api/admin/bundles/reload` (minimum role Operator).
 
+**A serial the bundle does not hold.** A request for a serial with no entry
+is answered from the generation the node is serving at that moment, not from
+the configuration alone:
+
+| Scope of the serving generation | Request | Answer |
+|---|---|---|
+| No loaded scope for that issuer | any | unsigned `unauthorized` |
+| `partial` | any | unsigned `unauthorized` |
+| `authoritative-complete` | no nonce | unsigned `unauthorized` |
+| `authoritative-complete`, inside its window | nonce, `nonce_policy = "live"` on a node with the key | signed `unknown`, nonce echoed |
+| `authoritative-complete`, inside its window | nonce, `nonce_policy = "forward"` | forwarded to `forward_to` |
+| `authoritative-complete`, before `thisUpdate` or at/after `nextUpdate` | nonce | unsigned `tryLater` |
+
+A scope counts as `authoritative-complete` only when the CA's configured
+`completeness` **and** the admitted bundle's manifest both say so. A
+generation the signer downgraded to `partial` (the
+`HoikeCompletenessDowngraded` alert) is treated as partial on every node that
+admits it — signer, combined and edge — until a complete generation replaces
+it, by reload or after a restart. A complete bundle under a CA configured
+`partial` stays partial. `GET /api/admin/status` shows both values per bundle:
+`completeness` is the one in force, `configured_completeness` is what the
+configuration asks for.
+
+A signed `unknown` carries `thisUpdate` = now and a `nextUpdate` that never
+passes the generation's own `nextUpdate` (or the responder certificate's
+`notAfter`). If the live signer fails, the answer is `internalError`.
+
+**SHA-1 and SHA-256 CertIDs with or without the NULL.** Some clients encode
+the digest algorithm in a CertID with a NULL parameter and some leave the
+parameter out; both name the same certificate. hoike answers both from the
+same entry — pre-signed and live — for SHA-1 and the SHA-2 family. Nothing in
+a bundle changes: entries are stored and signed under the NULL form, and a
+response carries the CertID as it was signed. A parameter that is neither
+absent nor NULL matches nothing.
+
 **Every bundle has an identity.** Since this release each produced bundle
 carries a UUIDv7 `bundle_id`, visible in `ahu inspect`, in the
 `signer_generation` / `bundle_install` audit events, in
@@ -355,14 +390,24 @@ refused at startup rather than silently ignored.
 | `HoikeEpochNotAdvancing` | warning | `hoike_bundle_epoch` flat for an hour. | Signer loop alive but producing nothing — check the revocation source. |
 | `HoikeBundleLoadFailing` | warning | Load failures for a reason other than rollback/fork. | See §7. |
 | `HoikeRoutingCollision` | warning | One CertID matched more than one loaded scope. | Two bundles claim the same CA. Resolve which is authoritative; the responder answers from the first match and logs `routing_collision` with the chosen label. |
-| `HoikeCompletenessDowngraded` | warning | A generation that claimed `authoritative-complete` was downgraded to `partial`, usually a missed `reconcile_secs` bound on the timestamp feed. | Fix the reconciliation cadence; until then the scope answers `unauthorized` on miss. |
-| `HoikeInternalErrors` | warning | `status="internalError"` responses. | Logs; this is a bug or exhausted resources, not a client problem. |
+| `HoikeCompletenessDowngraded` | warning | A generation that claimed `authoritative-complete` was downgraded to `partial`, usually a missed `reconcile_secs` bound on the timestamp feed. | Fix the reconciliation cadence; until a complete generation is admitted, every node serving this one answers `unauthorized` on a miss and signs or forwards no `unknown` (§5). |
+| `HoikeInternalErrors` | warning | `status="internalError"` responses: a live signature failed, or a forward was refused before it was sent (a cleartext `forward_to` without the insecure override). | Logs; this is a bug, exhausted resources or a forwarding misconfiguration, not a client problem. |
 | `HoikeUnauthorizedSurge` | warning | A rising share of `unauthorized`. | Usually the good-serials trap in §4, a CertID the bundle does not cover, or a client querying the wrong responder. |
 | `HoikeRequestLatencyHigh` | warning | p99 above threshold. | Check bundle size and reload interval before blaming the network. |
 | `HoikeSignerGenerationSlow` | warning | Signing passes taking too long. | Source size, HSM latency, or contention with on-demand signing. |
 | `HoikeSignerPassFailing` | warning | A signing pass failed in the last hour, or the node started on a failed first pass and no pass has succeeded since. The node is serving its last generation. | Read the `signer_generation_failed` audit event; usually the revocation source. `hoike check` on the signer rules out its own material. |
 | `HoikeGossipMembersDown` / `HoikeGossipNoPeers` | warning / info | Fleet membership shrank or is empty. | Informational only: gossip carries no serving dependency today. |
 | `HoikeSha1CertIdsPersist` | info | Clients still sending SHA-1 CertIDs after 24 hours. | Plan the client migration before narrowing `certid_compat` from `dual`. |
+
+**Request status on a forwarding node.** `hoike_requests_total{status}` says
+what the client was sent. `forwarded` means the upstream's answer was relayed.
+When the node answers in the upstream's place the label is the answer it gave:
+`tryLater` (upstream unreachable, a non-2xx reply, the wrong media type or an
+oversized body) or `internalError` (a forward refused locally). Before this
+release all three were counted as `forwarded`, so a dashboard that divides
+`forwarded` by all requests will show a lower, and now correct, ratio during
+an upstream outage. `hoike_nonce_requests_total{outcome="forwarded"}` counts
+forward attempts, whatever came back.
 
 The `audit` tracing target is always compiled in, feature flags or not, and
 carries the operationally significant events: `bundle_admission`,
@@ -552,6 +597,15 @@ moving on:
 ```bash
 hoike query --url http://127.0.0.1:2560 --cert /etc/pki/leaf.pem --issuer /etc/pki/demo-ca.pem
 ```
+
+**Removed settings.** `issuer_name_hash` and `issuer_key_hash` on a `[[ca]]`
+block are refused from this release on: `hoike check` and `hoike serve` stop
+with a line that names them. They were parsed and never used — a CA has always
+been routed by the scopes in its admitted bundle's manifest. Delete both lines;
+nothing about routing changes. To restrict which producer and seal signer may
+supply a CA's scope, use `[[storage.seal_authorizations]]` (§4), which is
+enforced at admission. Run the new binary's `hoike check` before the restart,
+as above, and this shows up there rather than at startup.
 
 An upgrade does not invalidate anything already published. If you have to back
 out, reinstall the previous package and restart — the state directory is
@@ -968,6 +1022,12 @@ Collected from the sections above, for the person reading this at 3 a.m.:
   CRL-only signer answers `unauthorized` for good certificates.
 - An unreadable line in `--good-serials` stops `hoike sign`; it is not skipped.
   A serial that is also revoked is signed as revoked, however it is padded.
+- `issuer_name_hash` / `issuer_key_hash` under `[[ca]]` are refused. Routing
+  comes from the admitted manifest; restriction is
+  `[[storage.seal_authorizations]]`.
+- A scope is authoritative only while the generation being served says so and
+  is inside its window. A downgraded generation gets `unauthorized` on a miss;
+  an expired or not-yet-valid one gets `tryLater` for a nonce request (§5).
 - `server.mode` is `edge`, `signer` or `combined`, exact lowercase. Anything
   else, `Signer` included, is refused by `hoike check` and `hoike serve`.
   Releases through 0.3.2 ran a mistyped mode as a node that never signed.
