@@ -35,6 +35,16 @@ allow = [
 ]
 confidence-threshold = 0.9
 
+# `webpki` 0.22 (pulled in by the `mysql` client's rustls path, feature
+# `mirror-mariadb` only) ships its ISC licence as a file with a preamble
+# rather than an SPDX expression, so detection scores below the threshold.
+# The hash pins the file this clarification was read against.
+[[licenses.clarify]]
+name = "webpki"
+version = "0.22.4"
+expression = "ISC"
+license-files = [{ path = "LICENSE", hash = 0x001c7e6c }]
+
 [bans]
 # Duplicate major versions are a fact of life mid-ecosystem-migration here:
 # the tree knowingly carries two `der`/`spki`/`signature` generations because

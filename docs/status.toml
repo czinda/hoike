@@ -256,9 +256,9 @@ area = "Sources"
 title = "SQL issuance mirror: PostgreSQL"
 implemented = "0.3.0"
 qualified = "partial"
-evidence = ["CI: sql-mirrors (PostgreSQL 14, 17)"]
+evidence = ["CI: sql-mirrors (PostgreSQL 14, 17)", "docs/qualification/sql-mirrors.md"]
 tracking = 25
-notes = "Live servers in CI since 0.3.2, cleartext only. No TLS connector."
+notes = "Live servers in CI, cleartext and TLS with a pinned CA. Managed and clustered databases untested."
 
 [[capability]]
 id = "mirror.mariadb"
@@ -266,9 +266,9 @@ area = "Sources"
 title = "SQL issuance mirror: MariaDB"
 implemented = "0.3.0"
 qualified = "partial"
-evidence = ["CI: sql-mirrors (MariaDB 10.11, 11.4)"]
+evidence = ["CI: sql-mirrors (MariaDB 10.11, 11.4)", "docs/qualification/sql-mirrors.md"]
 tracking = 25
-notes = "Live servers in CI since 0.3.2, cleartext only. No TLS connector."
+notes = "Live servers in CI, cleartext and TLS. The client also trusts public web roots, not only the pinned CA."
 
 # ── Fleet ────────────────────────────────────────────────────────────────────
 

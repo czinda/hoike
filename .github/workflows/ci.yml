@@ -355,8 +355,17 @@ jobs:
   # ran nowhere. This job runs the whole mirror suite against service
   # containers at the oldest and newest server lines it names;
   # HOIKE_REQUIRE_SQL_MIRRORS turns a missing DSN into a failure, so the job
-  # cannot pass by skipping. The backends connect cleartext only (the TLS
-  # connector is not built), hence the explicit opt-outs in the DSNs.
+  # cannot pass by skipping. That first run uses explicit cleartext opt-outs.
+  #
+  # The TLS connections are then exercised against the lab
+  # scripts/sql-mirror-tls-lab.sh builds: for each backend a server with a
+  # certificate from a throwaway CA, one without TLS and one whose
+  # certificate has expired. The tls_live_ tests check that the server sees a
+  # TLS session, that a wrong host name, an unknown CA, an expired
+  # certificate and a server without TLS are each refused, and that a client
+  # certificate authenticates; the store suite then runs again over
+  # verify-full / VERIFY_IDENTITY. HOIKE_REQUIRE_SQL_MIRROR_TLS turns a
+  # missing lab into a failure.
   sql-mirrors:
     name: SQL mirrors (PostgreSQL ${{ matrix.postgres }}, MariaDB ${{ matrix.mariadb }})
     runs-on: ubuntu-latest
@@ -403,9 +412,17 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: sql-mirrors
+      - name: Start the TLS lab
+        env:
+          PG_IMAGE: postgres:${{ matrix.postgres }}
+          MARIADB_IMAGE: mariadb:${{ matrix.mariadb }}
+        run: |
+          scripts/sql-mirror-tls-lab.sh up "$RUNNER_TEMP/mirror-tls"
+          sed 's/^export //; s/"//g' "$RUNNER_TEMP/mirror-tls/env" >> "$GITHUB_ENV"
       - name: Mirror suite against live PostgreSQL and MariaDB
         env:
           HOIKE_REQUIRE_SQL_MIRRORS: "1"
+          HOIKE_REQUIRE_SQL_MIRROR_TLS: "1"
           HOIKE_TEST_PG_DSN: postgres://hoike:hoike-ci@127.0.0.1:5432/hoike_mirror?sslmode=disable
           HOIKE_TEST_MY_DSN: mysql://hoike:hoike-ci@127.0.0.1:3306/hoike_mirror?ssl-mode=DISABLED
           # Plain output: the checks below match test result lines.
@@ -415,7 +432,26 @@ jobs:
           test "${PIPESTATUS[0]}" -eq 0
           # Ten live tests, five per backend; fail if any was skipped or filtered.
           test "$(grep -cE '^test mirror::(postgres|mariadb)::tests::live_.* \.\.\. ok$' sql-mirrors.txt)" -eq 10
+          # Ten TLS lab tests, five per backend.
+          test "$(grep -cE '^test mirror::(postgres|mariadb)::tests::tls_live_.* \.\.\. ok$' sql-mirrors.txt)" -eq 10
           if grep -q 'SKIPPED' sql-mirrors.txt; then exit 1; fi
+      - name: Store suite again over TLS (verify-full / VERIFY_IDENTITY)
+        env:
+          HOIKE_REQUIRE_SQL_MIRRORS: "1"
+          HOIKE_REQUIRE_SQL_MIRROR_TLS: "1"
+          CARGO_TERM_COLOR: never
+        run: |
+          export HOIKE_TEST_PG_TLS_CA="$HOIKE_TEST_MIRROR_TLS_DIR/ca.crt"
+          export HOIKE_TEST_MY_TLS_CA="$HOIKE_TEST_MIRROR_TLS_DIR/ca.crt"
+          export HOIKE_TEST_PG_DSN="postgres://hoike:hoike-ci@localhost:${HOIKE_TEST_PG_TLS_PORT}/hoike_mirror?sslmode=verify-full"
+          export HOIKE_TEST_MY_DSN="mysql://hoike:hoike-ci@localhost:${HOIKE_TEST_MY_TLS_PORT}/hoike_mirror?ssl-mode=VERIFY_IDENTITY"
+          cargo test -p hoike-sign --locked --features mirror-postgres,mirror-mariadb mirror:: -- --color never 2>&1 | tee sql-mirrors-tls.txt
+          test "${PIPESTATUS[0]}" -eq 0
+          test "$(grep -cE '^test mirror::(postgres|mariadb)::tests::live_.* \.\.\. ok$' sql-mirrors-tls.txt)" -eq 10
+          if grep -q 'SKIPPED' sql-mirrors-tls.txt; then exit 1; fi
+      - name: Stop the TLS lab
+        if: always()
+        run: scripts/sql-mirror-tls-lab.sh down "$RUNNER_TEMP/mirror-tls"
 
   # ──────────────────────────────────────────────
   # 3b-3. ML-DSA against independent implementations

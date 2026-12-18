@@ -774,6 +774,66 @@ fn non_sqlite_backend_requires_dsn_env() {
     config.validate_for_mode().unwrap();
 }
 
+/// `mirror_tls_*` names the trust material for a PostgreSQL or MariaDB
+/// mirror connection; settings that could never take effect are rejected.
+#[test]
+fn mirror_tls_settings_are_validated() {
+    let pg = "mirror_backend = \"postgres\"\nmirror_dsn_env = \"HOIKE_MIRROR_DSN\"\n";
+
+    // A pinned CA, with or without a client identity.
+    dogtag_sync_config(
+        &format!("{pg}mirror_tls_ca = \"/etc/hoike/db-ca.pem\""),
+        "partial",
+    )
+    .validate_for_mode()
+    .unwrap();
+    dogtag_sync_config(
+        &format!(
+            "{pg}mirror_tls_ca = \"/etc/hoike/db-ca.pem\"\n\
+             mirror_tls_cert = \"/etc/hoike/db-client.pem\"\n\
+             mirror_tls_key = \"/etc/hoike/db-client.key\""
+        ),
+        "partial",
+    )
+    .validate_for_mode()
+    .unwrap();
+
+    // The SQLite mirror is a local file: there is no channel to secure.
+    for backend in ["", "mirror_backend = \"sqlite\"\n"] {
+        let msg = dogtag_sync_config(
+            &format!("{backend}mirror_tls_ca = \"/etc/hoike/db-ca.pem\""),
+            "partial",
+        )
+        .validate_for_mode()
+        .unwrap_err()
+        .to_string();
+        assert!(msg.contains("mirror_tls_"), "{msg}");
+        assert!(msg.contains("postgres and mariadb"), "{msg}");
+    }
+
+    // Half a client identity.
+    for half in ["mirror_tls_cert", "mirror_tls_key"] {
+        let msg = dogtag_sync_config(
+            &format!("{pg}mirror_tls_ca = \"/ca.pem\"\n{half} = \"/client.pem\""),
+            "partial",
+        )
+        .validate_for_mode()
+        .unwrap_err()
+        .to_string();
+        assert!(msg.contains("must be set together"), "{msg}");
+    }
+
+    // A client certificate without a CA to authenticate the server.
+    let msg = dogtag_sync_config(
+        &format!("{pg}mirror_tls_cert = \"/client.pem\"\nmirror_tls_key = \"/client.key\""),
+        "partial",
+    )
+    .validate_for_mode()
+    .unwrap_err()
+    .to_string();
+    assert!(msg.contains("needs mirror_tls_ca"), "{msg}");
+}
+
 #[test]
 fn empty_dsn_env_is_rejected_at_validation() {
     // `mirror_dsn_env = ""` is the same missing choice as omitting it:

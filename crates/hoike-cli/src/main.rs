@@ -1825,6 +1825,91 @@ fn check_trusted_channels(config: &hoike_core::Config) {
         }
     }
 
+    // SQL issuance mirror channel (FTP_ITC.1). The posture is decided by the
+    // same gate the signer applies when it opens the store; nothing connects.
+    for ca in &config.ca {
+        if let Some(hoike_core::config::SourceConfig::DogtagSync {
+            mirror_backend: Some(backend),
+            mirror_dsn_env,
+            mirror_tls_ca,
+            mirror_tls_cert,
+            mirror_tls_key,
+            ..
+        }) = &ca.source
+        {
+            if backend == "sqlite" {
+                continue;
+            }
+            let Some(var) = mirror_dsn_env.as_deref().filter(|v| !v.is_empty()) else {
+                continue; // config validation reports the missing name
+            };
+            let Ok(dsn) = std::env::var(var) else {
+                eprintln!(
+                    "    WARNING: CA '{}' SQL mirror ({backend}): ${var} is not set here, so \
+                     the channel was not checked. Run `hoike check` with the signer's \
+                     environment (FTP_ITC.1).",
+                    ca.label
+                );
+                continue;
+            };
+            for path in [mirror_tls_ca, mirror_tls_cert, mirror_tls_key]
+                .into_iter()
+                .flatten()
+            {
+                if let Err(e) = std::fs::File::open(path) {
+                    eprintln!(
+                        "    FAIL: CA '{}' SQL mirror: cannot read {}: {e}",
+                        ca.label,
+                        path.display()
+                    );
+                    hard_fail = true;
+                }
+            }
+            let tls = hoike_sign::mirror::MirrorTls {
+                ca: mirror_tls_ca.clone(),
+                client_cert: mirror_tls_cert.clone(),
+                client_key: mirror_tls_key.clone(),
+            };
+            let client_cert = if mirror_tls_cert.is_some() {
+                ", client certificate"
+            } else {
+                ""
+            };
+            let posture = hoike_sign::mirror::channel_posture(backend, &dsn, &tls);
+            if backend == "mariadb" && posture.as_ref().is_ok_and(|c| c.is_tls()) {
+                println!(
+                    "    NOTE: CA '{}' SQL mirror: the MariaDB client also accepts a server \
+                     certificate issued by a public web CA, in addition to mirror_tls_ca.",
+                    ca.label
+                );
+            }
+            match posture {
+                Ok(hoike_sign::mirror::Channel::VerifyFull) => println!(
+                    "    SQL mirror ({}): {backend} over TLS, server certificate and host \
+                     name verified against mirror_tls_ca{client_cert} (FTP_ITC.1)",
+                    ca.label
+                ),
+                Ok(hoike_sign::mirror::Channel::VerifyCa) => eprintln!(
+                    "    WARNING: CA '{}' SQL mirror ({backend}) uses TLS without host name \
+                     verification: any server holding a certificate from mirror_tls_ca is \
+                     accepted. Use the full-verification mode (FTP_ITC.1).",
+                    ca.label
+                ),
+                Ok(hoike_sign::mirror::Channel::Cleartext) => eprintln!(
+                    "    WARNING: CA '{}' SQL mirror ({backend}) is cleartext by explicit \
+                     opt-out: issuance data and the database password cross unencrypted. \
+                     Lab use only (FTP_ITC.1).",
+                    ca.label
+                ),
+                // The error text never contains the DSN.
+                Err(e) => {
+                    eprintln!("    FAIL: CA '{}' SQL mirror: {e}", ca.label);
+                    hard_fail = true;
+                }
+            }
+        }
+    }
+
     // archive_cutoff_secs is only effective when the source supplies each
     // certificate's notAfter — that is 389 DS syncrepl. On a CRL-backed CA it is
     // a silent no-op (CRLs carry no per-certificate expiry), so warn rather than

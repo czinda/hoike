@@ -11,6 +11,36 @@ for what is built versus what is qualified.
 
 ## [Unreleased]
 
+### Added
+
+- **TLS for the PostgreSQL and MariaDB issuance mirrors.** `sslmode=verify-full`
+  (PostgreSQL) and `ssl-mode=VERIFY_IDENTITY` (MariaDB) in the DSN connect over
+  TLS 1.2 or 1.3 and verify the server certificate and host name against the
+  CA named by the new `mirror_tls_ca` setting. `mirror_tls_cert` and
+  `mirror_tls_key` present a client certificate. `verify-ca` / `VERIFY_CA` is
+  accepted with a warning. `hoike check` reports the channel each mirror would
+  use. Tested against PostgreSQL 14 and 17 and MariaDB 10.11 and 11.4 in CI
+  (`docs/qualification/sql-mirrors.md`); managed and clustered databases are
+  not tested. **The MariaDB client also accepts a certificate from a public
+  web CA**, not only `mirror_tls_ca`; PostgreSQL trusts only `mirror_tls_ca`.
+- `scripts/sql-mirror-tls-lab.sh` starts the database servers the TLS tests
+  use.
+
+### Changed
+
+- `sslmode=require` and `ssl-mode=REQUIRED` are refused with an error that
+  names the verifying mode: they encrypt without authenticating the server.
+  Before this release every TLS-requesting value was refused, so no working
+  configuration changes.
+- A MariaDB DSN carrying the client library's own TLS parameters
+  (`root_cert_path`, `danger_accept_invalid_certs` and the like) is refused;
+  trust material comes from the config file.
+- `mirror_tls_*` with the SQLite mirror, or with a cleartext DSN, is a
+  configuration error.
+- The `mirror-mariadb` feature now builds the `mysql` client with rustls,
+  which adds `webpki-roots`, `webpki` 0.22 and `ring` to that feature's
+  dependency tree. Default builds are unchanged.
+
 ## [0.3.2] — 2026-12-17
 
 Bundle seals in ML-DSA and RSA, ML-DSA signing keys in the encoding OpenSSL

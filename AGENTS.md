@@ -60,7 +60,9 @@ cargo run --bin hoike -- query --url http://localhost:2560 --serial 0A --issuer-
   unconditional `hoike-sign` dependency — it builds in every feature combination,
   including the default. The PostgreSQL (`postgres` 0.19) and MariaDB (`mysql` 28)
   mirror backends are optional (`mirror-postgres` / `mirror-mariadb` features) and
-  never enter default or `dogtag-sync` builds.
+  never enter default or `dogtag-sync` builds. `mirror-postgres` adds `tokio-rustls`;
+  `mirror-mariadb` builds `mysql` with `rustls-tls`, which brings `webpki-roots` and,
+  through the old `webpki` 0.22 crate, `ring` — in that feature only.
 - Compression in the ahu format is metadata-only: the manifest carries a
   `Compression` profile but nothing links a compression library, and admission
   rejects compressed bundles before activation (decompression is unimplemented).
@@ -189,10 +191,18 @@ cargo run --bin hoike -- query --url http://localhost:2560 --serial 0A --issuer-
   database per CA label under `storage.state_db/mirror/<label>.sqlite3`, bundled, no
   DSN); PostgreSQL and MariaDB sit behind the `mirror-postgres` / `mirror-mariadb`
   features with the DSN supplied by `mirror_dsn_env` (an environment-variable *name* —
-  DSNs never appear in config). Both non-sqlite backends require an explicit TLS
-  decision in the DSN: cleartext needs an explicit opt-out (`sslmode=disable` /
-  `ssl-mode=DISABLED`) and warns loudly at open (FTP_ITC.1); TLS-requesting values fail
-  with an honest connector-not-implemented error — no silent cleartext default. Upserts
+  DSNs never appear in config). Both non-sqlite backends take the channel
+  from the DSN and trust material from `mirror_tls_ca` / `mirror_tls_cert` /
+  `mirror_tls_key` (`mirror/tls.rs`): `sslmode=verify-full` / `ssl-mode=VERIFY_IDENTITY`
+  is TLS with a pinned CA and host name check (rustls + AWS-LC); `verify-ca` /
+  `VERIFY_CA` is accepted with a warning; `require` / `REQUIRED` and an absent or
+  `prefer` mode are refused; `sslmode=disable` / `ssl-mode=DISABLED` is cleartext with a
+  loud warning (FTP_ITC.1). Each backend's `gate_tls` decides this before connecting and
+  `mirror::channel_posture` exposes it to `hoike check`. PostgreSQL uses a connector in
+  `mirror/postgres.rs` (the library's `SslMode` has no verify modes, so hoike scans them
+  out of the DSN); MariaDB uses the `mysql` crate's rustls path, which also trusts the
+  public web roots. `scripts/sql-mirror-tls-lab.sh` starts the servers the `tls_live_*`
+  tests need (`HOIKE_REQUIRE_SQL_MIRROR_TLS`). Upserts
   are value-diffing (`changed_at` is the source-value change time, never wall clock);
   legacy JSON checkpoints import on first open of a binding (an interrupted import
   re-runs on the next open).
@@ -230,11 +240,10 @@ cargo run --bin hoike -- query --url http://localhost:2560 --serial 0A --issuer-
   surface.
 - **Gossip bundle pull-on-announce**: Receiving a `GenerationAnnouncement` records it in
   the generation table but does not yet fetch/verify/swap the peer's bundle.
-- **SQL mirror TLS connectors**: the PostgreSQL and MariaDB backends connect cleartext
-  or not at all. An explicit `sslmode=disable` / `ssl-mode=DISABLED` opt-out proceeds
-  with a loud warning; TLS-requesting DSN values fail with a connector-not-implemented
-  error. A rustls connector with CA pinning is the tracked follow-up; use TLS tunnels
-  or host-local sockets for encrypted transports until it lands.
+- **SQL mirror TLS remainder**: the MariaDB client cannot be limited to the pinned CA
+  (it always adds the public web roots); no revocation checking, no leaf pinning, no
+  reload of TLS material on a running signer. Managed and clustered databases are
+  untested (`docs/qualification/sql-mirrors.md`).
 - **Changelog/syncrepl reconcile backstop**: `reconcile_secs` bounds the delete view on
   the timestamp feed only. The changelog and syncrepl feeds accept the setting but have
   no periodic full-poll backstop — their reconciliation triggers are gap detection,
