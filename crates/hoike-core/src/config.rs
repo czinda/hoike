@@ -369,6 +369,9 @@ impl CaConfig {
             reconcile_secs,
             mirror_backend,
             mirror_dsn_env,
+            mirror_tls_ca,
+            mirror_tls_cert,
+            mirror_tls_key,
             ..
         }) = self.source.as_ref()
         else {
@@ -400,6 +403,28 @@ impl CaConfig {
                  variable that holds the DSN (a set, non-empty value) — the DSN is never \
                  stored in the config file",
                 self.label, backend
+            )));
+        }
+        let any_tls =
+            mirror_tls_ca.is_some() || mirror_tls_cert.is_some() || mirror_tls_key.is_some();
+        if backend == "sqlite" && any_tls {
+            return Err(crate::error::CoreError::Config(format!(
+                "CA '{}': mirror_tls_* applies to the postgres and mariadb mirror backends; \
+                 the sqlite mirror is a local file",
+                self.label
+            )));
+        }
+        if mirror_tls_cert.is_some() != mirror_tls_key.is_some() {
+            return Err(crate::error::CoreError::Config(format!(
+                "CA '{}': mirror_tls_cert and mirror_tls_key must be set together",
+                self.label
+            )));
+        }
+        if mirror_tls_cert.is_some() && mirror_tls_ca.is_none() {
+            return Err(crate::error::CoreError::Config(format!(
+                "CA '{}': mirror_tls_cert needs mirror_tls_ca: a client certificate is only \
+                 presented over a TLS connection to a server authenticated by that CA",
+                self.label
             )));
         }
         // The timestamp feed cannot observe deletions, so an
@@ -547,6 +572,19 @@ pub enum SourceConfig {
         /// non-sqlite backends; SQLite lives under `storage.state_db`.
         #[serde(default)]
         mirror_dsn_env: Option<String>,
+        /// PEM bundle of the CA certificates the SQL mirror server's TLS
+        /// certificate must chain to. Required when the DSN requests TLS
+        /// (`sslmode=verify-full`, `ssl-mode=VERIFY_IDENTITY`); the DSN
+        /// chooses the mode, this names what is trusted.
+        #[serde(default)]
+        mirror_tls_ca: Option<PathBuf>,
+        /// PEM client certificate chain for a mirror server that
+        /// authenticates clients by certificate. Set with `mirror_tls_key`.
+        #[serde(default)]
+        mirror_tls_cert: Option<PathBuf>,
+        /// PEM private key for `mirror_tls_cert`.
+        #[serde(default)]
+        mirror_tls_key: Option<PathBuf>,
     },
 }
 

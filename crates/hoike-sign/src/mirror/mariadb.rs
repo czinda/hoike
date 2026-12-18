@@ -18,45 +18,51 @@
 //!
 //! # TLS posture
 //!
-//! The `mysql` client in this build links no TLS connector, so the DSN's
-//! TLS posture must be an explicit choice, checked before any connection
-//! attempt. The crate has no `ssl-mode` URL parameter of its own (it
-//! rejects unknown URL parameters), so this module defines a hoike-level
-//! `ssl-mode` query parameter that it strips before the DSN reaches the
-//! crate:
+//! The DSN's TLS posture must be an explicit choice, checked before any
+//! connection attempt. The client has no `ssl-mode` URL parameter of its
+//! own (it rejects unknown URL parameters), so this module defines a
+//! hoike-level `ssl-mode` query parameter that it strips before the DSN
+//! reaches the client:
 //!
-//! - `ssl-mode=DISABLED` — the explicit cleartext opt-out, and the only
-//!   posture this build can honor. Allowed, and logs a loud warning:
-//!   issuance data and credentials transit unencrypted (FTP_ITC.1) — lab
-//!   use only. Host-local unix sockets are also a cleartext-posture
-//!   transport, but the explicit opt-out is still required for them
-//!   because the client's default transport is TCP (a socket is used only
-//!   when the DSN says so).
-//! - omitted, or `ssl-mode=PREFERRED` — a configuration error. The
-//!   default posture must not silently connect in cleartext, and
-//!   `PREFERRED` would silently degrade to plaintext without a TLS
-//!   connector.
-//! - `ssl-mode=REQUIRED`, `VERIFY_CA`, or `VERIFY_IDENTITY` — a
-//!   configuration error naming the missing TLS connector (a tracked
-//!   follow-up). A TLS request is never silently downgraded.
-//! - any crate TLS parameter (`root_cert_path`, `cert_chain_path`,
-//!   `priv_key_path`, `pkcs12_path`, `pkcs12_pass`, `cipher_suites`,
-//!   `danger_skip_domain_validation`, `danger_accept_invalid_certs`) —
-//!   the same not-yet-implemented error: the crate maps each of these
-//!   into its TLS options, and without a TLS connector it would panic at
-//!   the TLS switch (most also fail URL parsing outright), so the request
-//!   fails closed before connecting instead.
+//! - `ssl-mode=VERIFY_IDENTITY` — TLS; the server certificate must chain to
+//!   a trusted CA and name the host. The mode to use.
+//! - `ssl-mode=VERIFY_CA` — TLS; chain checked, host name not. Accepted
+//!   with a warning.
+//! - `ssl-mode=DISABLED` — the explicit cleartext opt-out, with a loud
+//!   warning (FTP_ITC.1; lab use only). Refused if `mirror_tls_*` is
+//!   configured. Host-local unix sockets also need the explicit opt-out:
+//!   the client never wraps a socket connection in TLS.
+//! - `ssl-mode=REQUIRED` — refused: it encrypts without authenticating
+//!   the server.
+//! - omitted, or `ssl-mode=PREFERRED` — refused: the posture must not
+//!   depend on what the server offers.
+//! - any client TLS parameter in the DSN (`root_cert_path`,
+//!   `cert_chain_path`, `priv_key_path`, `pkcs12_path`, `pkcs12_pass`,
+//!   `cipher_suites`, `danger_skip_domain_validation`,
+//!   `danger_accept_invalid_certs`) — refused: trust material comes from
+//!   the configuration file (`mirror_tls_ca`, `mirror_tls_cert`,
+//!   `mirror_tls_key`), and the two "danger" switches are never available.
 //!
-//! TLS-terminated tunnels (and explicit host-local sockets) are the
-//! supported transports until a TLS connector is wired into this crate
-//! line.
+//! TLS runs on rustls with the aws-lc provider (TLS 1.2 and 1.3), built by
+//! the client library from the files named in the configuration.
+//!
+//! **Trust anchors differ from the PostgreSQL backend.** The client
+//! library always adds the public web roots (`webpki-roots`) to the store
+//! holding `mirror_tls_ca`, and offers no way to leave them out. A server
+//! certificate issued by a public CA for the host name in the DSN is
+//! therefore accepted as well as one issued by the pinned CA. Use a host
+//! name no public CA will issue for (an internal name), or client
+//! certificates, where that matters.
 
 use std::collections::BTreeSet;
 
 use mysql::prelude::{FromValue, Queryable};
-use mysql::{Conn, Opts, Params, Row as MyRow, TxOpts, Value};
+use mysql::{
+    ClientIdentity, Conn, Opts, OptsBuilder, Params, Row as MyRow, SslOpts, TxOpts, Value,
+};
 use url::Url;
 
+use super::tls::{self, Channel, MirrorTls};
 use super::{
     Backend, MirrorMeta, MirrorRow, RECORD_COLUMNS, RawRow, split_page, status_columns, stored_int,
 };
@@ -232,10 +238,10 @@ fn page_changes_sql(after: bool) -> String {
     }
 }
 
-/// Crate URL parameters that turn on TLS options (`Opts::from_url` maps
-/// each into `SslOpts`). Without a TLS connector in this build the client
-/// would panic at the TLS switch, so a DSN carrying any of them fails
-/// closed before connecting.
+/// Client URL parameters that set TLS options (`Opts::from_url` maps each
+/// into `SslOpts`). Trust material comes from the configuration file, and
+/// the two "danger" switches would disable verification, so a DSN carrying
+/// any of them is refused before connecting.
 const TLS_PARAM_KEYS: [&str; 8] = [
     "root_cert_path",
     "cert_chain_path",
@@ -247,13 +253,11 @@ const TLS_PARAM_KEYS: [&str; 8] = [
     "danger_accept_invalid_certs",
 ];
 
-/// The not-yet-implemented error for a DSN that requests TLS: never a
-/// silent downgrade to cleartext.
-fn tls_unsupported_error(detail: &str) -> SignError {
+fn tls_param_refused(key: &str) -> SignError {
     SignError::Config(format!(
-        "mirror store: the DSN requests TLS ({detail}) but the MariaDB TLS \
-         connector is not yet implemented (tracked follow-up); use \
-         ssl-mode=DISABLED for lab deployments only"
+        "mirror store: the DSN must not carry the TLS parameter {key}: choose the mode with \
+         ssl-mode=VERIFY_IDENTITY and name the trust material with mirror_tls_ca (and \
+         mirror_tls_cert / mirror_tls_key) in the [ca.source] block"
     ))
 }
 
@@ -262,54 +266,75 @@ fn tls_unsupported_error(detail: &str) -> SignError {
 fn ssl_mode_must_be_explicit_error() -> SignError {
     SignError::Config(
         "mirror store: ssl-mode must be explicit in the DSN: use \
-         ssl-mode=DISABLED (cleartext, lab only) or ssl-mode=REQUIRED \
-         (not yet supported — the MariaDB TLS connector is a tracked \
-         follow-up)"
+         ssl-mode=VERIFY_IDENTITY with mirror_tls_ca, or ssl-mode=DISABLED \
+         (cleartext, lab only)"
             .into(),
     )
 }
 
-/// Check the DSN's TLS posture before any connection attempt and return
-/// the URL with the hoike-level `ssl-mode` parameter stripped, ready for
-/// `Opts::from_url` (see the module doc for the posture contract). The
-/// URL is parsed with the same `url` crate the client uses for its URL
-/// parameters, so the gate sees exactly what the client would see.
-fn gate_tls(dsn: &str) -> Result<Url> {
+/// Decide the channel from the DSN and the configured trust material,
+/// without connecting, and return it with the URL stripped of the
+/// hoike-level `ssl-mode` parameter, ready for `Opts::from_url` (see the
+/// module doc for the posture contract). The URL is parsed with the same
+/// `url` crate the client uses for its URL parameters, so the gate sees
+/// exactly what the client would see.
+pub(super) fn gate_tls(dsn: &str, tls: &MirrorTls) -> Result<(Channel, Url)> {
     let mut url = Url::parse(dsn)
         .map_err(|e| SignError::Config(format!("mirror store: invalid DSN: {e}")))?;
     let mut ssl_mode: Option<String> = None;
     for (key, value) in url.query_pairs() {
         if key == "ssl-mode" {
+            if ssl_mode.is_some() {
+                return Err(SignError::Config(
+                    "mirror store: the DSN sets ssl-mode more than once".into(),
+                ));
+            }
             ssl_mode = Some(value.into_owned());
         } else if TLS_PARAM_KEYS.contains(&key.as_ref()) {
-            return Err(tls_unsupported_error(&format!("{key}=...")));
+            return Err(tls_param_refused(&key));
         }
     }
     let mode = ssl_mode.ok_or_else(ssl_mode_must_be_explicit_error)?;
-    match mode.to_ascii_uppercase().as_str() {
-        // Explicit cleartext opt-out — the only posture this build can
-        // honor. The warning mirrors the postgres backend's gate.
-        "DISABLED" => tracing::warn!(
-            "mirror store: cleartext MariaDB connection (ssl-mode=DISABLED): \
-             issuance data and credentials transit unencrypted (FTP_ITC.1) — \
-             lab use only"
-        ),
-        // PREFERRED would silently degrade to plaintext without a TLS
-        // connector — the same non-choice as an omitted ssl-mode.
-        "PREFERRED" => return Err(ssl_mode_must_be_explicit_error()),
-        "REQUIRED" | "VERIFY_CA" | "VERIFY_IDENTITY" => {
-            return Err(tls_unsupported_error(&format!("ssl-mode={mode}")));
+    let channel = match mode.to_ascii_uppercase().as_str() {
+        "VERIFY_IDENTITY" => Channel::VerifyFull,
+        "VERIFY_CA" => Channel::VerifyCa,
+        "DISABLED" => Channel::Cleartext,
+        "REQUIRED" => {
+            return Err(tls::encrypt_only_refused(
+                "ssl-mode=REQUIRED",
+                "ssl-mode=VERIFY_IDENTITY",
+            ));
         }
+        // PREFERRED lets the server choose cleartext — the same
+        // non-choice as an omitted ssl-mode.
+        "PREFERRED" => return Err(ssl_mode_must_be_explicit_error()),
         other => {
             return Err(SignError::Config(format!(
                 "mirror store: invalid ssl-mode value {other:?} (from ssl-mode={mode}): use \
-                 ssl-mode=DISABLED (cleartext, lab only) or ssl-mode=REQUIRED (not yet \
-                 supported — the MariaDB TLS connector is a tracked follow-up)"
+                 ssl-mode=VERIFY_IDENTITY with mirror_tls_ca, or ssl-mode=DISABLED \
+                 (cleartext, lab only)"
             )));
+        }
+    };
+    match channel {
+        Channel::Cleartext => tls.refuse_unused("ssl-mode=DISABLED")?,
+        Channel::VerifyCa | Channel::VerifyFull => {
+            tls.require_ca(&format!("ssl-mode={mode}"))?;
+            tls.client_identity()?;
+            // The client never wraps a unix-socket connection in TLS; a
+            // DSN that asks for both would connect in cleartext while
+            // claiming otherwise.
+            if url.query_pairs().any(|(key, _)| key == "socket") {
+                return Err(SignError::Config(format!(
+                    "mirror store: ssl-mode={mode} cannot be combined with a unix socket: \
+                     the client does not use TLS on sockets. Use ssl-mode=DISABLED for a \
+                     host-local socket"
+                )));
+            }
         }
     }
     strip_ssl_mode(&mut url);
-    Ok(url)
+    Ok((channel, url))
 }
 
 /// Remove the hoike-level `ssl-mode` parameter from the URL (the client
@@ -405,18 +430,68 @@ impl MariadbBackend {
     /// Connect to the mirror database at `dsn`, forcing session strict
     /// mode and applying the schema.
     ///
-    /// The DSN's TLS posture is checked before any connection attempt
-    /// (see the module doc): only an explicit `ssl-mode=DISABLED`
-    /// proceeds, and the hoike-level parameter is stripped before the
-    /// DSN reaches the client, which rejects unknown URL parameters.
-    pub(super) fn open(dsn: &str) -> Result<MariadbBackend> {
-        let url = gate_tls(dsn)?;
+    /// The channel is decided from the DSN before any connection attempt
+    /// (see the module doc), and the hoike-level parameter is stripped
+    /// before the DSN reaches the client, which rejects unknown URL
+    /// parameters.
+    pub(super) fn open(dsn: &str, tls: &MirrorTls) -> Result<MariadbBackend> {
+        let (channel, url) = gate_tls(dsn, tls)?;
         // Parse the stripped URL so a malformed DSN is a config error, not
         // a connection error.
         let opts = Opts::from_url(url.as_str())
             .map_err(|e| SignError::Config(format!("mirror store: invalid DSN: {e}")))?;
+        let opts = match channel {
+            Channel::Cleartext => {
+                tls::warn_cleartext("MariaDB", "ssl-mode=DISABLED");
+                opts
+            }
+            Channel::VerifyCa | Channel::VerifyFull => {
+                let verify_hostname = channel == Channel::VerifyFull;
+                if !verify_hostname {
+                    tls::warn_verify_ca(
+                        "MariaDB",
+                        "ssl-mode=VERIFY_CA",
+                        "ssl-mode=VERIFY_IDENTITY",
+                    );
+                }
+                let ca = tls.require_ca("ssl-mode")?.to_path_buf();
+                let identity = tls
+                    .client_identity()?
+                    .map(|(cert, key)| ClientIdentity::new(cert.to_path_buf(), key.to_path_buf()));
+                // The client builds its rustls configuration from the
+                // process default provider; make that aws-lc. A default
+                // installed earlier is left alone.
+                let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+                let ssl = SslOpts::default()
+                    .with_root_cert_path(Some(ca))
+                    .with_client_identity(identity)
+                    .with_danger_skip_domain_validation(!verify_hostname);
+                // For a loopback address the client would otherwise ask
+                // the server for its unix socket and reconnect over it —
+                // without TLS. Keep the connection that was authenticated.
+                Opts::from(
+                    OptsBuilder::from_opts(opts)
+                        .ssl_opts(ssl)
+                        .prefer_socket(false),
+                )
+            }
+        };
         let mut conn = Conn::new(opts)
             .map_err(|e| SignError::Config(format!("mirror store: mariadb connect: {e}")))?;
+        if channel.is_tls() {
+            // Do not take the client's word for it: the server must report
+            // a TLS session before any data statement runs.
+            let version: Option<(String, String)> = conn
+                .query_first("SHOW SESSION STATUS LIKE 'Ssl_version'")
+                .map_err(db_err)?;
+            if version.is_none_or(|(_, v)| v.is_empty()) {
+                return Err(SignError::Config(
+                    "mirror store: mariadb connect: the DSN requests TLS but the server \
+                     reports a cleartext session; refusing to use it"
+                        .into(),
+                ));
+            }
+        }
         // Strict mode before any data statement: a server provisioned
         // without STRICT_TRANS_TABLES would silently truncate over-length
         // values, so the connection is not usable until the session flag
@@ -643,6 +718,7 @@ impl Backend for MariadbBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mirror::tls::lab;
     use crate::mirror::{MirrorStatus, Store};
     use std::collections::BTreeSet;
     use std::sync::OnceLock;
@@ -667,7 +743,7 @@ mod tests {
     #[test]
     fn dsn_and_sql_builder_unit_tests() {
         // --- DSN handling --------------------------------------------------
-        let err = Store::open_mariadb("mysql://u@127.0.0.1:notanumber/db")
+        let err = Store::open_mariadb("mysql://u@127.0.0.1:notanumber/db", &MirrorTls::default())
             .err()
             .expect("a malformed DSN must fail at parse time")
             .to_string();
@@ -854,109 +930,296 @@ mod tests {
         );
     }
 
+    /// Open with no TLS settings and return the error text.
+    fn gate_err(dsn: &str, tls: &MirrorTls) -> String {
+        Store::open_mariadb(dsn, tls)
+            .err()
+            .unwrap_or_else(|| panic!("{dsn} must be refused"))
+            .to_string()
+    }
+
+    fn some_ca() -> MirrorTls {
+        MirrorTls {
+            ca: Some("/nonexistent/ca.pem".into()),
+            ..MirrorTls::default()
+        }
+    }
+
     /// The DSN's TLS posture must be explicit before any connection
     /// attempt: an omitted or `PREFERRED` ssl-mode would silently connect
-    /// in cleartext, so both are rejected; `REQUIRED`/`VERIFY_*` and any
-    /// crate TLS parameter get an honest not-yet-implemented error;
-    /// `DISABLED` is allowed through the gate (the cleartext warning fires
-    /// there) and proceeds to the connect step.
+    /// in cleartext, so both are rejected; `REQUIRED` encrypts without
+    /// authenticating the server and is refused; the crate's own TLS URL
+    /// parameters are refused (trust material comes from the config file);
+    /// `DISABLED` passes the gate and proceeds to the connect step.
     #[test]
     fn ssl_mode_posture_must_be_explicit() {
+        let none = MirrorTls::default();
+
         // Absent ssl-mode: not an explicit choice.
-        let err = Store::open_mariadb("mysql://u@127.0.0.1:1/db")
-            .err()
-            .expect("an omitted ssl-mode must be rejected before connecting")
-            .to_string();
+        let err = gate_err("mysql://u@127.0.0.1:1/db", &none);
         assert!(err.contains("ssl-mode must be explicit"), "{err}");
         assert!(err.contains("ssl-mode=DISABLED"), "{err}");
-        assert!(err.contains("ssl-mode=REQUIRED"), "{err}");
+        assert!(err.contains("ssl-mode=VERIFY_IDENTITY"), "{err}");
         assert!(!err.contains("mariadb connect"), "{err}");
 
         // Explicit PREFERRED is the same silent-cleartext non-choice
         // (values are matched case-insensitively).
         for mode in ["PREFERRED", "preferred"] {
-            let err = Store::open_mariadb(&format!("mysql://u@127.0.0.1:1/db?ssl-mode={mode}"))
-                .err()
-                .expect("ssl-mode=PREFERRED must be rejected before connecting")
-                .to_string();
+            let err = gate_err(&format!("mysql://u@127.0.0.1:1/db?ssl-mode={mode}"), &none);
             assert!(err.contains("ssl-mode must be explicit"), "{err}");
             assert!(!err.contains("mariadb connect"), "{err}");
         }
 
-        // REQUIRED names the missing connector honestly.
-        let err = Store::open_mariadb("mysql://u@127.0.0.1:1/db?ssl-mode=REQUIRED")
-            .err()
-            .expect("ssl-mode=REQUIRED must be rejected before connecting")
-            .to_string();
-        assert!(
-            err.contains("TLS connector is not yet implemented"),
-            "{err}"
-        );
-        assert!(err.contains("ssl-mode=DISABLED"), "{err}");
-        assert!(!err.contains("mariadb connect"), "{err}");
-
-        // VERIFY_CA is a TLS request too: same honest failure.
-        let err = Store::open_mariadb("mysql://u@127.0.0.1:1/db?ssl-mode=VERIFY_CA")
-            .err()
-            .expect("ssl-mode=VERIFY_CA must be rejected before connecting")
-            .to_string();
-        assert!(
-            err.contains("TLS connector is not yet implemented"),
-            "{err}"
-        );
+        // REQUIRED would encrypt to whoever answers: refused with or
+        // without a CA configured.
+        for tls in [&none, &some_ca()] {
+            let err = gate_err("mysql://u@127.0.0.1:1/db?ssl-mode=REQUIRED", tls);
+            assert!(
+                err.contains("encrypts without authenticating the server"),
+                "{err}"
+            );
+            assert!(err.contains("ssl-mode=VERIFY_IDENTITY"), "{err}");
+            assert!(!err.contains("mariadb connect"), "{err}");
+        }
 
         // An invalid value names the valid ones.
-        let err = Store::open_mariadb("mysql://u@127.0.0.1:1/db?ssl-mode=SSL")
-            .err()
-            .expect("an invalid ssl-mode value must be rejected")
-            .to_string();
+        let err = gate_err("mysql://u@127.0.0.1:1/db?ssl-mode=SSL", &none);
         assert!(err.contains("invalid ssl-mode value"), "{err}");
         assert!(err.contains("ssl-mode=DISABLED"), "{err}");
 
-        // A crate TLS parameter is a TLS request this build cannot honor:
-        // rejected before connecting (the client would panic at the TLS
-        // switch otherwise).
-        let err = Store::open_mariadb("mysql://u@127.0.0.1:1/db?root_cert_path=/nope")
-            .err()
-            .expect("a TLS-configuring parameter must be rejected before connecting")
-            .to_string();
-        assert!(
-            err.contains("TLS connector is not yet implemented"),
-            "{err}"
-        );
-        assert!(!err.contains("mariadb connect"), "{err}");
-
-        // Even with an explicit cleartext opt-out, a TLS parameter is a
-        // contradictory configuration and fails closed.
-        let err =
-            Store::open_mariadb("mysql://u@127.0.0.1:1/db?ssl-mode=DISABLED&root_cert_path=/nope")
-                .err()
-                .expect("DISABLED plus a TLS parameter must fail closed")
-                .to_string();
-        assert!(
-            err.contains("TLS connector is not yet implemented"),
-            "{err}"
-        );
-        assert!(!err.contains("mariadb connect"), "{err}");
+        // The client's own TLS URL parameters would bypass the pinned-CA
+        // contract: refused before connecting, whatever the mode.
+        for dsn in [
+            "mysql://u@127.0.0.1:1/db?root_cert_path=/nope",
+            "mysql://u@127.0.0.1:1/db?ssl-mode=DISABLED&root_cert_path=/nope",
+            "mysql://u@127.0.0.1:1/db?ssl-mode=VERIFY_IDENTITY&danger_accept_invalid_certs=true",
+            "mysql://u@127.0.0.1:1/db?ssl-mode=VERIFY_IDENTITY&danger_skip_domain_validation=true",
+        ] {
+            let err = gate_err(dsn, &some_ca());
+            assert!(
+                err.contains("must not carry the TLS parameter"),
+                "{dsn}: {err}"
+            );
+            assert!(!err.contains("mariadb connect"), "{dsn}: {err}");
+        }
 
         // DISABLED passes the posture gate, the hoike-level parameter is
         // stripped, and the (here unreachable) server fails the connect:
         // the failure is a connect error, not a TLS-posture one.
-        let err = Store::open_mariadb("mysql://u@127.0.0.1:1/db?ssl-mode=DISABLED")
-            .err()
-            .expect("the unreachable server must fail the connect")
-            .to_string();
+        let err = gate_err("mysql://u@127.0.0.1:1/db?ssl-mode=DISABLED", &none);
         assert!(err.contains("mariadb connect"), "{err}");
 
         // After the strip the DSN still goes through the crate's own URL
         // validation: an unknown parameter fails as an invalid DSN, not
         // by being ignored.
-        let err = Store::open_mariadb("mysql://u@127.0.0.1:1/db?ssl-mode=DISABLED&bogus=1")
-            .err()
-            .expect("an unknown DSN parameter must fail the crate's URL validation")
-            .to_string();
+        let err = gate_err("mysql://u@127.0.0.1:1/db?ssl-mode=DISABLED&bogus=1", &none);
         assert!(err.contains("invalid DSN"), "{err}");
         assert!(!err.contains("mariadb connect"), "{err}");
+    }
+
+    /// The TLS modes need the trust material they promise, and trust
+    /// material is never silently ignored.
+    #[test]
+    fn tls_modes_need_matching_settings() {
+        let none = MirrorTls::default();
+        for mode in ["VERIFY_IDENTITY", "VERIFY_CA", "verify_identity"] {
+            // No CA: nothing to authenticate the server against.
+            let dsn = format!("mysql://u@127.0.0.1:1/db?ssl-mode={mode}");
+            let err = gate_err(&dsn, &none);
+            assert!(err.contains("mirror_tls_ca is not set"), "{mode}: {err}");
+
+            // With a CA the gate passes and names the right channel.
+            let (channel, url) = gate_tls(&dsn, &some_ca()).expect("the gate passes");
+            assert!(channel.is_tls());
+            assert_eq!(
+                channel == Channel::VerifyFull,
+                mode.eq_ignore_ascii_case("VERIFY_IDENTITY")
+            );
+            assert!(!url.as_str().contains("ssl-mode"), "{url}");
+
+            // The client does not use TLS on a unix socket.
+            let err = gate_err(&format!("{dsn}&socket=/run/mysqld.sock"), &some_ca());
+            assert!(
+                err.contains("cannot be combined with a unix socket"),
+                "{err}"
+            );
+        }
+
+        // A CA that cleartext would ignore is a contradiction.
+        let err = gate_err("mysql://u@127.0.0.1:1/db?ssl-mode=DISABLED", &some_ca());
+        assert!(err.contains("mirror_tls_* is configured"), "{err}");
+
+        // Half a client identity.
+        let half = MirrorTls {
+            client_cert: Some("/nonexistent/client.pem".into()),
+            ..some_ca()
+        };
+        let err = gate_err("mysql://u@127.0.0.1:1/db?ssl-mode=VERIFY_IDENTITY", &half);
+        assert!(err.contains("must be set together"), "{err}");
+
+        // Two answers to one question.
+        let err = gate_err(
+            "mysql://u@127.0.0.1:1/db?ssl-mode=DISABLED&ssl-mode=VERIFY_IDENTITY",
+            &some_ca(),
+        );
+        assert!(err.contains("more than once"), "{err}");
+
+        // A CA file that does not exist fails the connect, not silently.
+        let err = gate_err(
+            "mysql://u@127.0.0.1:1/db?ssl-mode=VERIFY_IDENTITY",
+            &some_ca(),
+        );
+        assert!(err.contains("mariadb connect"), "{err}");
+    }
+
+    // ---- Live TLS tests ----------------------------------------------------
+    //
+    // These run against the servers `scripts/sql-mirror-tls-lab.sh up`
+    // starts (source the env file it writes). Without the lab they skip
+    // with a note; `HOIKE_REQUIRE_SQL_MIRROR_TLS` makes that a failure.
+
+    fn lab_dsn(host: &str, port_var: &str, user: &str, mode: &str) -> String {
+        format!(
+            "mysql://{user}:hoike-ci@{host}:{}/hoike_mirror?ssl-mode={mode}",
+            lab::port(port_var)
+        )
+    }
+
+    fn connect_err(dsn: &str, tls: &MirrorTls) -> String {
+        match MariadbBackend::open(dsn, tls) {
+            Ok(_) => panic!("{dsn} must not connect"),
+            Err(e) => e.to_string(),
+        }
+    }
+
+    /// The TLS version the server reports for this session; empty when
+    /// the session is cleartext.
+    fn session_tls(backend: &mut MariadbBackend) -> String {
+        let row: (String, String) = backend
+            .conn
+            .query_first("SHOW SESSION STATUS LIKE 'Ssl_version'")
+            .unwrap()
+            .expect("the status variable exists");
+        row.1
+    }
+
+    #[test]
+    fn tls_live_verify_identity_connects_over_tls_and_stores_rows() {
+        if lab::dir().is_none() {
+            return;
+        }
+        let dsn = lab_dsn(
+            "localhost",
+            "HOIKE_TEST_MY_TLS_PORT",
+            "hoike",
+            "VERIFY_IDENTITY",
+        );
+        let mut backend = MariadbBackend::open(&dsn, &lab::pinned()).expect("VERIFY_IDENTITY");
+        let version = session_tls(&mut backend);
+        assert!(
+            matches!(version.as_str(), "TLSv1.3" | "TLSv1.2"),
+            "the server must see a TLS session, got {version:?}"
+        );
+
+        let binding = "tls-live-roundtrip";
+        backend.replace_population(binding, &[]).unwrap();
+        let rows = [row(&[0x0A], MirrorStatus::Good, 100)];
+        assert_eq!(backend.upsert_rows(binding, &rows).unwrap(), 1);
+        assert_eq!(
+            backend.point_lookup(binding, &[0x0A]).unwrap().unwrap(),
+            rows[0]
+        );
+        backend.replace_population(binding, &[]).unwrap();
+    }
+
+    #[test]
+    fn tls_live_host_name_is_checked_by_verify_identity_only() {
+        if lab::dir().is_none() {
+            return;
+        }
+        // The certificate names `localhost`; this connects to the same
+        // server by address.
+        let err = connect_err(
+            &lab_dsn(
+                "127.0.0.1",
+                "HOIKE_TEST_MY_TLS_PORT",
+                "hoike",
+                "VERIFY_IDENTITY",
+            ),
+            &lab::pinned(),
+        );
+        assert!(err.contains("mariadb connect"), "{err}");
+
+        let dsn = lab_dsn("127.0.0.1", "HOIKE_TEST_MY_TLS_PORT", "hoike", "VERIFY_CA");
+        let mut backend = MariadbBackend::open(&dsn, &lab::pinned()).expect("VERIFY_CA");
+        assert!(!session_tls(&mut backend).is_empty());
+    }
+
+    #[test]
+    fn tls_live_untrusted_and_expired_certificates_are_refused() {
+        if lab::dir().is_none() {
+            return;
+        }
+        for mode in ["VERIFY_IDENTITY", "VERIFY_CA"] {
+            // The right server, a CA that did not issue its certificate.
+            let err = connect_err(
+                &lab_dsn("localhost", "HOIKE_TEST_MY_TLS_PORT", "hoike", mode),
+                &lab::with_ca("other-ca.crt"),
+            );
+            assert!(err.contains("mariadb connect"), "{mode}: {err}");
+            // The right CA, a certificate that expired yesterday.
+            let err = connect_err(
+                &lab_dsn("localhost", "HOIKE_TEST_MY_EXPIRED_PORT", "hoike", mode),
+                &lab::pinned(),
+            );
+            assert!(err.contains("mariadb connect"), "{mode}: {err}");
+        }
+    }
+
+    #[test]
+    fn tls_live_a_server_without_tls_is_refused_not_downgraded() {
+        if lab::dir().is_none() {
+            return;
+        }
+        let err = connect_err(
+            &lab_dsn(
+                "localhost",
+                "HOIKE_TEST_MY_PLAIN_PORT",
+                "hoike",
+                "VERIFY_IDENTITY",
+            ),
+            &lab::pinned(),
+        );
+        assert!(err.contains("mariadb connect"), "{err}");
+        // The same server is reachable when cleartext is asked for.
+        let dsn = lab_dsn("localhost", "HOIKE_TEST_MY_PLAIN_PORT", "hoike", "DISABLED");
+        let mut backend = MariadbBackend::open(&dsn, &MirrorTls::default()).expect("cleartext");
+        assert!(session_tls(&mut backend).is_empty());
+    }
+
+    #[test]
+    fn tls_live_client_certificate_authenticates() {
+        if lab::dir().is_none() {
+            return;
+        }
+        // The server admits `hoike_cert` only over a session that
+        // presented a certificate from the lab CA (REQUIRE X509).
+        let dsn = lab_dsn(
+            "localhost",
+            "HOIKE_TEST_MY_TLS_PORT",
+            "hoike_cert",
+            "VERIFY_IDENTITY",
+        );
+        let mut backend = MariadbBackend::open(&dsn, &lab::with_client_cert()).expect("cert auth");
+        let user: String = backend
+            .conn
+            .query_first("SELECT SUBSTRING_INDEX(CURRENT_USER(), '@', 1)")
+            .unwrap()
+            .unwrap();
+        assert_eq!(user, "hoike_cert");
+
+        let err = connect_err(&dsn, &lab::pinned());
+        assert!(err.contains("mariadb connect"), "{err}");
     }
 
     // ---- Live integration tests ------------------------------------------
@@ -990,7 +1253,12 @@ mod tests {
                 );
                 return None;
             };
-            match Store::open_mariadb(&dsn) {
+            // `HOIKE_TEST_MY_TLS_CA` runs the same tests over a TLS DSN.
+            let tls = MirrorTls {
+                ca: std::env::var_os("HOIKE_TEST_MY_TLS_CA").map(Into::into),
+                ..MirrorTls::default()
+            };
+            match Store::open_mariadb(&dsn, &tls) {
                 Ok(store) => Some(store),
                 Err(e) => panic!("HOIKE_TEST_MY_DSN is set but the store failed to open: {e}"),
             }

@@ -13,16 +13,24 @@
 //! `IS DISTINCT FROM` (PostgreSQL's NULL-safe inequality), the same
 //! contract as SQLite's `IS NOT`.
 //!
-//! Connections use `NoTls`, so the DSN's TLS posture must be an explicit
-//! choice, checked before any connection attempt: `sslmode=disable` is
-//! allowed and logs a loud warning (issuance data and credentials transit
-//! unencrypted, FTP_ITC.1 — lab use only); an omitted sslmode or
-//! `sslmode=prefer` is a configuration error, because `prefer` silently
-//! degrades to plaintext under `NoTls`; `sslmode=require` is a
-//! configuration error naming the missing TLS connector (a tracked
-//! follow-up). TLS-terminated tunnels or host-local sockets are the
-//! supported encrypted transports until a `MakeTlsConnect` backend is
-//! wired in.
+//! The DSN's `sslmode` must be an explicit choice, checked before any
+//! connection attempt:
+//!
+//! * `sslmode=verify-full` — TLS; the server certificate must chain to
+//!   `mirror_tls_ca` and name the host. The mode to use.
+//! * `sslmode=verify-ca` — TLS; chain checked, host name not. Accepted with
+//!   a warning.
+//! * `sslmode=disable` — cleartext, with a loud warning (FTP_ITC.1; lab
+//!   use only). Refused if `mirror_tls_*` is configured.
+//! * `sslmode=require` — refused: it encrypts without authenticating the
+//!   server.
+//! * `sslmode=prefer`, `allow`, or no sslmode — refused: the posture must
+//!   not depend on what the server offers.
+//!
+//! Trust is the pinned CA only — no system or public roots. TLS runs on
+//! rustls (aws-lc provider, TLS 1.2 and 1.3) through [`connector`]. SCRAM
+//! channel binding (`tls-server-end-point`) is offered for the common
+//! certificate signature algorithms.
 
 use std::collections::BTreeSet;
 use std::str::FromStr;
@@ -31,6 +39,7 @@ use postgres::config::SslMode;
 use postgres::types::ToSql;
 use postgres::{Client, Config, NoTls, Row as PgRow};
 
+use super::tls::{self, Channel, MirrorTls};
 use super::{
     Backend, MirrorMeta, MirrorRow, RECORD_COLUMNS, RawRow, split_page, status_columns, stored_int,
 };
@@ -225,54 +234,324 @@ pub(super) struct PostgresBackend {
     client: Client,
 }
 
+/// Find the DSN's `sslmode` and return it with a DSN the client library
+/// can parse.
+///
+/// The client's own parser knows only `disable`, `prefer` and `require`,
+/// so the libpq spellings `verify-ca` and `verify-full` are read here and
+/// handed on as `require`; what "require" then verifies is decided by the
+/// connector built for the mode. Both DSN forms are handled: a URL
+/// (`postgres://…?sslmode=…`) and space-separated `key=value` pairs, where
+/// a quoted value is skipped so that a password cannot smuggle a mode in.
+/// More than one `sslmode` is refused rather than guessed at.
+fn split_sslmode(dsn: &str) -> Result<(Option<String>, String)> {
+    let is_url = dsn.starts_with("postgres://") || dsn.starts_with("postgresql://");
+    let bytes = dsn.as_bytes();
+    let mut found: Option<(std::ops::Range<usize>, String)> = None;
+    let mut quoted = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        if !is_url {
+            match bytes[i] {
+                b'\\' if quoted => {
+                    i += 2;
+                    continue;
+                }
+                b'\'' => {
+                    quoted = !quoted;
+                    i += 1;
+                    continue;
+                }
+                _ if quoted => {
+                    i += 1;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        let boundary = i == 0
+            || if is_url {
+                matches!(bytes[i - 1], b'?' | b'&')
+            } else {
+                bytes[i - 1].is_ascii_whitespace()
+            };
+        if boundary && dsn[i..].starts_with("sslmode") {
+            let mut j = i + "sslmode".len();
+            let skip_ws = |j: &mut usize| {
+                while !is_url && *j < bytes.len() && bytes[*j].is_ascii_whitespace() {
+                    *j += 1;
+                }
+            };
+            skip_ws(&mut j);
+            if j < bytes.len() && bytes[j] == b'=' {
+                j += 1;
+                skip_ws(&mut j);
+                let in_quotes = !is_url && j < bytes.len() && bytes[j] == b'\'';
+                if in_quotes {
+                    j += 1;
+                }
+                let start = j;
+                while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'-') {
+                    j += 1;
+                }
+                if found.is_some() {
+                    return Err(SignError::Config(
+                        "mirror store: the DSN sets sslmode more than once".into(),
+                    ));
+                }
+                found = Some((start..j, dsn[start..j].to_ascii_lowercase()));
+                if in_quotes && j < bytes.len() && bytes[j] == b'\'' {
+                    j += 1;
+                }
+                i = j;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    let Some((range, mode)) = found else {
+        return Ok((None, dsn.to_string()));
+    };
+    let handed_on = match mode.as_str() {
+        "verify-ca" | "verify-full" => "require",
+        other => other,
+    };
+    let mut rewritten = String::with_capacity(dsn.len());
+    rewritten.push_str(&dsn[..range.start]);
+    rewritten.push_str(handed_on);
+    rewritten.push_str(&dsn[range.end..]);
+    Ok((Some(mode), rewritten))
+}
+
+fn sslmode_must_be_explicit() -> SignError {
+    SignError::Config(
+        "mirror store: sslmode must be explicit in the DSN: use sslmode=verify-full with \
+         mirror_tls_ca, or sslmode=disable (cleartext, lab only)"
+            .into(),
+    )
+}
+
+/// Decide the channel from the DSN and the configured trust material,
+/// without connecting. Returns the channel and the parsed client
+/// configuration.
+fn invalid_sslmode(value: &str) -> SignError {
+    SignError::Config(format!(
+        "mirror store: invalid sslmode value {value:?}: use sslmode=verify-full with \
+         mirror_tls_ca, or sslmode=disable (cleartext, lab only)"
+    ))
+}
+
+pub(super) fn gate_tls(dsn: &str, tls: &MirrorTls) -> Result<(Channel, Config)> {
+    let (mode, rewritten) = split_sslmode(dsn)?;
+    // Parse before judging the mode so a malformed DSN is reported as one.
+    // An sslmode the library does not know fails its parse with no hint of
+    // which part is wrong, so that case is named here.
+    let known = matches!(
+        mode.as_deref(),
+        None | Some("verify-full" | "verify-ca" | "disable" | "require" | "prefer")
+    );
+    let config = Config::from_str(&rewritten).map_err(|e| match mode.as_deref() {
+        Some(other) if !known => invalid_sslmode(other),
+        _ => SignError::Config(format!("mirror store: invalid DSN: {e}")),
+    })?;
+    let channel = match mode.as_deref() {
+        Some("verify-full") => Channel::VerifyFull,
+        Some("verify-ca") => Channel::VerifyCa,
+        Some("disable") => Channel::Cleartext,
+        Some("require") => {
+            return Err(tls::encrypt_only_refused(
+                "sslmode=require",
+                "sslmode=verify-full",
+            ));
+        }
+        // `prefer` and `allow` let the server choose cleartext; an absent
+        // sslmode means `prefer`.
+        Some("prefer") | Some("allow") | None => return Err(sslmode_must_be_explicit()),
+        Some(other) => return Err(invalid_sslmode(other)),
+    };
+    // The client library must have read the same thing this scanner did
+    // (it percent-decodes URLs and takes the last of repeated keys). Any
+    // disagreement fails closed.
+    let agreed = match channel {
+        Channel::Cleartext => config.get_ssl_mode() == SslMode::Disable,
+        Channel::VerifyCa | Channel::VerifyFull => config.get_ssl_mode() == SslMode::Require,
+    };
+    if !agreed {
+        return Err(SignError::Config(
+            "mirror store: the DSN's sslmode is ambiguous (set it once, unencoded)".into(),
+        ));
+    }
+    match channel {
+        Channel::Cleartext => tls.refuse_unused("sslmode=disable")?,
+        Channel::VerifyCa | Channel::VerifyFull => {
+            tls.require_ca(&format!("sslmode={}", mode.as_deref().unwrap_or_default()))?;
+            tls.client_identity()?;
+        }
+    }
+    Ok((channel, config))
+}
+
 impl PostgresBackend {
     /// Connect to the mirror database at `dsn`, applying the schema.
     ///
-    /// The DSN's TLS posture is checked before any connection attempt (see
-    /// the module doc): only an explicit `sslmode=disable` proceeds.
-    pub(super) fn open(dsn: &str) -> Result<PostgresBackend> {
-        // Parse first so a malformed DSN is a config error, not a
-        // connection error; connecting happens only for a parseable DSN.
-        let config = Config::from_str(dsn)
-            .map_err(|e| SignError::Config(format!("mirror store: invalid DSN: {e}")))?;
-        // `NoTls` cannot negotiate TLS, so the posture must be an explicit
-        // choice rather than a silent downgrade: `prefer` (also the value
-        // for an omitted sslmode) would hand back a plaintext stream
-        // without the operator asking for one.
-        match config.get_ssl_mode() {
-            SslMode::Disable => {
-                tracing::warn!(
-                    "mirror store: cleartext PostgreSQL connection (sslmode=disable): \
-                     issuance data and credentials transit unencrypted (FTP_ITC.1) — \
-                     lab use only"
-                );
+    /// The channel is decided from the DSN before any connection attempt
+    /// (see the module doc).
+    pub(super) fn open(dsn: &str, tls: &MirrorTls) -> Result<PostgresBackend> {
+        let (channel, config) = gate_tls(dsn, tls)?;
+        let connect_err =
+            |e: postgres::Error| SignError::Config(format!("mirror store: postgres connect: {e}"));
+        let mut client = match channel {
+            Channel::Cleartext => {
+                tls::warn_cleartext("PostgreSQL", "sslmode=disable");
+                config.connect(NoTls).map_err(connect_err)?
             }
-            SslMode::Prefer => {
-                return Err(SignError::Config(
-                    "mirror store: sslmode must be explicit in the DSN: use \
-                     sslmode=disable (cleartext, lab only) or sslmode=require \
-                     (not yet supported — the PostgreSQL TLS connector is a \
-                     tracked follow-up)"
-                        .into(),
-                ));
+            Channel::VerifyCa | Channel::VerifyFull => {
+                let verify_hostname = channel == Channel::VerifyFull;
+                if !verify_hostname {
+                    tls::warn_verify_ca("PostgreSQL", "sslmode=verify-ca", "sslmode=verify-full");
+                }
+                let ca = tls.require_ca("sslmode")?;
+                let rustls = tls::client_config(tls, ca, verify_hostname)?;
+                config
+                    .connect(connector::MakeRustls::new(rustls))
+                    .map_err(connect_err)?
             }
-            // Any TLS-requiring mode (this crate's SslMode has only
-            // `Require` today; the arm also covers future
-            // `#[non_exhaustive]` additions).
-            _ => {
-                return Err(SignError::Config(
-                    "mirror store: the DSN requires TLS but the PostgreSQL TLS \
-                     connector is not yet implemented (tracked follow-up); use \
-                     sslmode=disable for lab deployments only"
-                        .into(),
-                ));
-            }
-        }
-        let mut client = config
-            .connect(NoTls)
-            .map_err(|e| SignError::Config(format!("mirror store: postgres connect: {e}")))?;
+        };
         client.batch_execute(SCHEMA_SQL).map_err(db_err)?;
         Ok(PostgresBackend { client })
+    }
+}
+
+/// rustls for the PostgreSQL client: the `MakeTlsConnect` implementation
+/// the client asks for a TLS session through.
+mod connector {
+    use std::future::Future;
+    use std::io;
+    use std::pin::Pin;
+    use std::sync::Arc;
+    use std::task::{Context, Poll};
+
+    use der::Decode;
+    use postgres::Socket;
+    use postgres::tls::{ChannelBinding, MakeTlsConnect, TlsConnect, TlsStream};
+    use rustls::ClientConfig;
+    use rustls::pki_types::ServerName;
+    use sha2::{Digest, Sha256, Sha384, Sha512};
+    use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+    use tokio_rustls::TlsConnector;
+
+    #[derive(Clone)]
+    pub(super) struct MakeRustls(Arc<ClientConfig>);
+
+    impl MakeRustls {
+        pub(super) fn new(config: Arc<ClientConfig>) -> MakeRustls {
+            MakeRustls(config)
+        }
+    }
+
+    impl MakeTlsConnect<Socket> for MakeRustls {
+        type Stream = Stream;
+        type TlsConnect = Connect;
+        type Error = io::Error;
+
+        fn make_tls_connect(&mut self, domain: &str) -> io::Result<Connect> {
+            let name = ServerName::try_from(domain.to_owned()).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("{domain:?} is not a host name or address a certificate can name"),
+                )
+            })?;
+            Ok(Connect {
+                config: self.0.clone(),
+                name,
+            })
+        }
+    }
+
+    pub(super) struct Connect {
+        config: Arc<ClientConfig>,
+        name: ServerName<'static>,
+    }
+
+    impl TlsConnect<Socket> for Connect {
+        type Stream = Stream;
+        type Error = io::Error;
+        type Future = Pin<Box<dyn Future<Output = io::Result<Stream>> + Send>>;
+
+        fn connect(self, socket: Socket) -> Self::Future {
+            Box::pin(async move {
+                TlsConnector::from(self.config)
+                    .connect(self.name, socket)
+                    .await
+                    .map(Stream)
+            })
+        }
+    }
+
+    pub(super) struct Stream(tokio_rustls::client::TlsStream<Socket>);
+
+    impl AsyncRead for Stream {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.0).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncWrite for Stream {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Pin::new(&mut self.0).poll_write(cx, buf)
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.0).poll_flush(cx)
+        }
+
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.0).poll_shutdown(cx)
+        }
+    }
+
+    impl TlsStream for Stream {
+        /// `tls-server-end-point` (RFC 5929 §4.1): a hash of the server
+        /// certificate, using the hash of the certificate's own signature
+        /// algorithm. Offered for the plain RSA and ECDSA algorithms;
+        /// for anything else no binding is offered, and SCRAM then runs
+        /// without it rather than failing on a hash the server computed
+        /// differently.
+        fn channel_binding(&self) -> ChannelBinding {
+            let (_, session) = self.0.get_ref();
+            session
+                .peer_certificates()
+                .and_then(|chain| chain.first())
+                .and_then(|cert| end_point_hash(cert.as_ref()))
+                .map_or_else(ChannelBinding::none, ChannelBinding::tls_server_end_point)
+        }
+    }
+
+    pub(super) fn end_point_hash(cert_der: &[u8]) -> Option<Vec<u8>> {
+        let cert = x509_cert::Certificate::from_der(cert_der).ok()?;
+        match cert.signature_algorithm.oid.to_string().as_str() {
+            // sha256WithRSAEncryption, ecdsa-with-SHA256
+            "1.2.840.113549.1.1.11" | "1.2.840.10045.4.3.2" => {
+                Some(Sha256::digest(cert_der).to_vec())
+            }
+            // sha384WithRSAEncryption, ecdsa-with-SHA384
+            "1.2.840.113549.1.1.12" | "1.2.840.10045.4.3.3" => {
+                Some(Sha384::digest(cert_der).to_vec())
+            }
+            // sha512WithRSAEncryption, ecdsa-with-SHA512
+            "1.2.840.113549.1.1.13" | "1.2.840.10045.4.3.4" => {
+                Some(Sha512::digest(cert_der).to_vec())
+            }
+            _ => None,
+        }
     }
 }
 
@@ -490,6 +769,7 @@ impl Backend for PostgresBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mirror::tls::lab;
     use crate::mirror::{MirrorStatus, Store};
     use std::collections::BTreeSet;
     use std::sync::OnceLock;
@@ -514,7 +794,7 @@ mod tests {
     #[test]
     fn dsn_and_sql_builder_unit_tests() {
         // --- DSN handling --------------------------------------------------
-        let err = Store::open_postgres("port=notanumber")
+        let err = Store::open_postgres("port=notanumber sslmode=disable", &MirrorTls::default())
             .err()
             .expect("a malformed DSN must fail at parse time")
             .to_string();
@@ -677,51 +957,304 @@ mod tests {
         );
     }
 
-    /// The DSN's TLS posture must be explicit before any connection
-    /// attempt: an omitted or `prefer` sslmode would silently degrade to
-    /// plaintext under `NoTls`, so both are rejected; `require` gets an
-    /// honest not-yet-implemented error; `disable` is allowed through the
-    /// gate (the cleartext warning fires there) and proceeds to the
-    /// connect step.
+    fn gate_err(dsn: &str, tls: &MirrorTls) -> String {
+        gate_tls(dsn, tls)
+            .err()
+            .unwrap_or_else(|| panic!("{dsn} must be refused"))
+            .to_string()
+    }
+
+    fn some_ca() -> MirrorTls {
+        MirrorTls {
+            ca: Some("/nonexistent/ca.pem".into()),
+            ..MirrorTls::default()
+        }
+    }
+
+    /// The channel is decided from the DSN before any connection attempt,
+    /// and only two postures are accepted: authenticated TLS, or an
+    /// explicit cleartext opt-out.
     #[test]
     fn sslmode_posture_must_be_explicit() {
-        // Absent sslmode defaults to `prefer`: not an explicit choice.
-        let err = Store::open_postgres("postgres://u@127.0.0.1:1/db")
-            .err()
-            .expect("an omitted sslmode must be rejected before connecting")
-            .to_string();
-        assert!(err.contains("sslmode must be explicit"), "{err}");
-        assert!(err.contains("sslmode=disable"), "{err}");
-        assert!(err.contains("sslmode=require"), "{err}");
-        assert!(!err.contains("postgres connect"), "{err}");
+        let none = MirrorTls::default();
+        // Absent sslmode means `prefer`; `prefer` and `allow` let the
+        // server choose cleartext.
+        for dsn in [
+            "postgres://u@127.0.0.1:1/db",
+            "postgres://u@127.0.0.1:1/db?sslmode=prefer",
+            "host=127.0.0.1 user=u",
+        ] {
+            let err = gate_err(dsn, &some_ca());
+            assert!(err.contains("sslmode must be explicit"), "{dsn}: {err}");
+            assert!(err.contains("sslmode=verify-full"), "{dsn}: {err}");
+        }
 
-        // Explicit `prefer` is the same silent-downgrade non-choice.
-        let err = Store::open_postgres("postgres://u@127.0.0.1:1/db?sslmode=prefer")
-            .err()
-            .expect("sslmode=prefer must be rejected before connecting")
-            .to_string();
-        assert!(err.contains("sslmode must be explicit"), "{err}");
-        assert!(!err.contains("postgres connect"), "{err}");
+        // The client library does not know `allow` at all.
+        let err = gate_err("postgres://u@127.0.0.1:1/db?sslmode=allow", &some_ca());
+        assert!(err.contains("invalid sslmode"), "{err}");
 
-        // `require` names the missing connector honestly.
-        let err = Store::open_postgres("postgres://u@127.0.0.1:1/db?sslmode=require")
-            .err()
-            .expect("sslmode=require must be rejected before connecting")
-            .to_string();
-        assert!(
-            err.contains("TLS connector is not yet implemented"),
-            "{err}"
+        // Encryption without authentication is refused, with or without a
+        // CA configured, and the error names the mode to use.
+        for tls in [&none, &some_ca()] {
+            let err = gate_err("postgres://u@h/db?sslmode=require", tls);
+            assert!(err.contains("without authenticating"), "{err}");
+            assert!(err.contains("sslmode=verify-full"), "{err}");
+        }
+
+        let err = gate_err("postgres://u@h/db?sslmode=verify-fully", &some_ca());
+        assert!(err.contains("invalid sslmode"), "{err}");
+
+        // The two TLS modes need the pinned CA.
+        for mode in ["verify-full", "verify-ca"] {
+            let dsn = format!("postgres://u@h/db?sslmode={mode}");
+            let err = gate_err(&dsn, &none);
+            assert!(err.contains("mirror_tls_ca is not set"), "{err}");
+            let (channel, _) = gate_tls(&dsn, &some_ca()).expect("accepted with a CA");
+            assert!(channel.is_tls());
+        }
+        assert_eq!(
+            gate_tls("host=h user=u sslmode=verify-full", &some_ca())
+                .unwrap()
+                .0,
+            Channel::VerifyFull
         );
-        assert!(err.contains("sslmode=disable"), "{err}");
-        assert!(!err.contains("postgres connect"), "{err}");
+        assert_eq!(
+            gate_tls("host=h user=u sslmode = 'verify-ca'", &some_ca())
+                .unwrap()
+                .0,
+            Channel::VerifyCa
+        );
 
-        // `disable` passes the posture gate and proceeds to the (here
-        // unreachable) connect step: the failure is a connect error, not a
-        // TLS-posture one.
-        let err = Store::open_postgres("postgres://u@127.0.0.1:1/db?sslmode=disable")
+        // Cleartext is an explicit opt-out, and trust material that it
+        // would ignore is a contradiction, not something to drop silently.
+        assert_eq!(
+            gate_tls("postgres://u@h/db?sslmode=disable", &none)
+                .unwrap()
+                .0,
+            Channel::Cleartext
+        );
+        let err = gate_err("postgres://u@h/db?sslmode=disable", &some_ca());
+        assert!(err.contains("mirror_tls_* is configured"), "{err}");
+
+        // A client certificate without its key.
+        let half = MirrorTls {
+            client_cert: Some("/c.pem".into()),
+            ..some_ca()
+        };
+        let err = gate_err("postgres://u@h/db?sslmode=verify-full", &half);
+        assert!(err.contains("must be set together"), "{err}");
+
+        // `disable` passes the gate and proceeds to the (here unreachable)
+        // connect step: the failure is a connect error, not a posture one.
+        let err = Store::open_postgres("postgres://u@127.0.0.1:1/db?sslmode=disable", &none)
             .err()
             .expect("the unreachable server must fail the connect")
             .to_string();
+        assert!(err.contains("postgres connect"), "{err}");
+    }
+
+    /// The mode cannot be smuggled, doubled or hidden from the scanner:
+    /// anything the scanner and the client library could read differently
+    /// is refused.
+    #[test]
+    fn sslmode_cannot_be_ambiguous() {
+        let ca = some_ca();
+        // Set twice.
+        for dsn in [
+            "postgres://u@h/db?sslmode=verify-full&sslmode=disable",
+            "host=h sslmode=verify-full sslmode=disable",
+        ] {
+            let err = gate_err(dsn, &ca);
+            assert!(err.contains("more than once"), "{dsn}: {err}");
+        }
+        // Percent-encoded key: the scanner does not see it, the library
+        // does. Refused as "not explicit", never connected in cleartext.
+        let err = gate_err("postgres://u@h/db?ssl%6Dode=disable", &MirrorTls::default());
+        assert!(err.contains("sslmode must be explicit"), "{err}");
+        // One visible TLS request plus an encoded downgrade the library
+        // would apply last.
+        let err = gate_err(
+            "postgres://u@h/db?sslmode=verify-full&ssl%6Dode=disable",
+            &ca,
+        );
+        assert!(err.contains("ambiguous"), "{err}");
+        // A quoted password that looks like a mode is data.
+        let (channel, _) = gate_tls(
+            "host=h password='x sslmode=disable' sslmode=verify-full",
+            &ca,
+        )
+        .unwrap();
+        assert_eq!(channel, Channel::VerifyFull);
+        let err = gate_err("host=h password='x sslmode=disable'", &ca);
+        assert!(err.contains("sslmode must be explicit"), "{err}");
+        // What the library is handed for the verify modes.
+        let (mode, rewritten) = split_sslmode("host=h sslmode=verify-full user=u").unwrap();
+        assert_eq!(mode.as_deref(), Some("verify-full"));
+        assert_eq!(rewritten, "host=h sslmode=require user=u");
+    }
+
+    // ---- Live TLS tests ---------------------------------------------------
+    //
+    // Against the servers `scripts/sql-mirror-tls-lab.sh` starts:
+    //
+    //   scripts/sql-mirror-tls-lab.sh up /tmp/lab && . /tmp/lab/env
+    //   cargo test -p hoike-sign --features mirror-postgres mirror::postgres::tests::tls_live
+    //
+    // Skipped with a note when the lab is not running, unless
+    // `HOIKE_REQUIRE_SQL_MIRROR_TLS` is set (CI). The lab's server
+    // certificate names `localhost` only, so `127.0.0.1` is the
+    // wrong-name case.
+
+    fn lab_dsn(host: &str, port_var: &str, user: &str, mode: &str) -> String {
+        let auth = if user == "hoike" {
+            "hoike:hoike-ci"
+        } else {
+            user
+        };
+        format!(
+            "postgres://{auth}@{host}:{}/hoike_mirror?sslmode={mode}&connect_timeout=10",
+            lab::port(port_var)
+        )
+    }
+
+    fn connect_err(dsn: &str, tls: &MirrorTls) -> String {
+        match PostgresBackend::open(dsn, tls) {
+            Ok(_) => panic!("{dsn} must not connect"),
+            Err(e) => e.to_string(),
+        }
+    }
+
+    /// What the server says about this session's transport.
+    fn session_tls(backend: &mut PostgresBackend) -> (bool, String) {
+        let row = backend
+            .client
+            .query_one(
+                "SELECT ssl, COALESCE(version, '') FROM pg_stat_ssl WHERE pid = pg_backend_pid()",
+                &[],
+            )
+            .unwrap();
+        (row.get(0), row.get(1))
+    }
+
+    #[test]
+    fn tls_live_verify_full_connects_over_tls_and_stores_rows() {
+        if lab::dir().is_none() {
+            return;
+        }
+        let dsn = lab_dsn(
+            "localhost",
+            "HOIKE_TEST_PG_TLS_PORT",
+            "hoike",
+            "verify-full",
+        );
+        let mut backend = PostgresBackend::open(&dsn, &lab::pinned()).expect("verify-full");
+        let (ssl, version) = session_tls(&mut backend);
+        assert!(ssl, "the server must see a TLS session");
+        assert!(
+            matches!(version.as_str(), "TLSv1.3" | "TLSv1.2"),
+            "{version}"
+        );
+        // The password exchange ran SCRAM with channel binding where the
+        // server offered it; a wrong end-point hash would have failed it.
+
+        let binding = "tls-live-roundtrip";
+        backend.replace_population(binding, &[]).unwrap();
+        let rows = [row(&[0x0A], MirrorStatus::Good, 100)];
+        assert_eq!(backend.upsert_rows(binding, &rows).unwrap(), 1);
+        assert_eq!(
+            backend.point_lookup(binding, &[0x0A]).unwrap().unwrap(),
+            rows[0]
+        );
+        backend.replace_population(binding, &[]).unwrap();
+    }
+
+    #[test]
+    fn tls_live_host_name_is_checked_by_verify_full_only() {
+        if lab::dir().is_none() {
+            return;
+        }
+        // The certificate names `localhost`; this connects to the same
+        // server by address.
+        let err = connect_err(
+            &lab_dsn(
+                "127.0.0.1",
+                "HOIKE_TEST_PG_TLS_PORT",
+                "hoike",
+                "verify-full",
+            ),
+            &lab::pinned(),
+        );
+        assert!(err.contains("postgres connect"), "{err}");
+
+        let dsn = lab_dsn("127.0.0.1", "HOIKE_TEST_PG_TLS_PORT", "hoike", "verify-ca");
+        let mut backend = PostgresBackend::open(&dsn, &lab::pinned()).expect("verify-ca");
+        assert!(session_tls(&mut backend).0);
+    }
+
+    #[test]
+    fn tls_live_untrusted_and_expired_certificates_are_refused() {
+        if lab::dir().is_none() {
+            return;
+        }
+        for mode in ["verify-full", "verify-ca"] {
+            // The right server, a CA that did not issue its certificate.
+            let err = connect_err(
+                &lab_dsn("localhost", "HOIKE_TEST_PG_TLS_PORT", "hoike", mode),
+                &lab::with_ca("other-ca.crt"),
+            );
+            assert!(err.contains("postgres connect"), "{mode}: {err}");
+            // The right CA, a certificate that expired yesterday.
+            let err = connect_err(
+                &lab_dsn("localhost", "HOIKE_TEST_PG_EXPIRED_PORT", "hoike", mode),
+                &lab::pinned(),
+            );
+            assert!(err.contains("postgres connect"), "{mode}: {err}");
+        }
+    }
+
+    #[test]
+    fn tls_live_a_server_without_tls_is_refused_not_downgraded() {
+        if lab::dir().is_none() {
+            return;
+        }
+        let err = connect_err(
+            &lab_dsn(
+                "localhost",
+                "HOIKE_TEST_PG_PLAIN_PORT",
+                "hoike",
+                "verify-full",
+            ),
+            &lab::pinned(),
+        );
+        assert!(err.contains("postgres connect"), "{err}");
+        // The same server is reachable when cleartext is asked for.
+        let dsn = lab_dsn("localhost", "HOIKE_TEST_PG_PLAIN_PORT", "hoike", "disable");
+        let mut backend = PostgresBackend::open(&dsn, &MirrorTls::default()).expect("cleartext");
+        assert!(!session_tls(&mut backend).0);
+    }
+
+    #[test]
+    fn tls_live_client_certificate_authenticates() {
+        if lab::dir().is_none() {
+            return;
+        }
+        // `hoike_cert` has no password; the server admits it only with a
+        // certificate naming it.
+        let dsn = lab_dsn(
+            "localhost",
+            "HOIKE_TEST_PG_TLS_PORT",
+            "hoike_cert",
+            "verify-full",
+        );
+        let mut backend = PostgresBackend::open(&dsn, &lab::with_client_cert()).expect("cert auth");
+        let user: String = backend
+            .client
+            .query_one("SELECT current_user::text", &[])
+            .unwrap()
+            .get(0);
+        assert_eq!(user, "hoike_cert");
+
+        let err = connect_err(&dsn, &lab::pinned());
         assert!(err.contains("postgres connect"), "{err}");
     }
 
@@ -756,7 +1289,12 @@ mod tests {
                 );
                 return None;
             };
-            match Store::open_postgres(&dsn) {
+            // `HOIKE_TEST_PG_TLS_CA` runs the same tests over a TLS DSN.
+            let tls = MirrorTls {
+                ca: std::env::var_os("HOIKE_TEST_PG_TLS_CA").map(Into::into),
+                ..MirrorTls::default()
+            };
+            match Store::open_postgres(&dsn, &tls) {
                 Ok(store) => Some(store),
                 Err(e) => panic!("HOIKE_TEST_PG_DSN is set but the store failed to open: {e}"),
             }

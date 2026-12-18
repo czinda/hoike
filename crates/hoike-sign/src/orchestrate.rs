@@ -154,6 +154,9 @@ pub fn create_persistent_sources(
                     reconcile_secs,
                     mirror_backend,
                     mirror_dsn_env,
+                    mirror_tls_ca,
+                    mirror_tls_cert,
+                    mirror_tls_key,
                 } => {
                     let password = resolve_ldap_password(
                         bind_password.as_deref(),
@@ -168,6 +171,15 @@ pub fn create_persistent_sources(
                     let backend = mirror_backend.as_deref().unwrap_or("sqlite");
                     let mirror_dsn =
                         resolve_mirror_dsn(mirror_dsn_env.as_deref(), &ca_config.label)?;
+                    #[cfg_attr(
+                        not(any(feature = "mirror-postgres", feature = "mirror-mariadb")),
+                        allow(unused_variables)
+                    )]
+                    let mirror_tls = mirror::MirrorTls {
+                        ca: mirror_tls_ca.clone(),
+                        client_cert: mirror_tls_cert.clone(),
+                        client_key: mirror_tls_key.clone(),
+                    };
                     let store = match backend {
                         // One SQLite database per CA label under the state
                         // directory (one writer per state directory); the
@@ -193,7 +205,7 @@ pub fn create_persistent_sources(
                                     ca_config.label
                                 )
                             })?;
-                            mirror::Store::open_postgres(dsn)
+                            mirror::Store::open_postgres(dsn, &mirror_tls)
                                 .map_err(|e| format!("CA '{}': {e}", ca_config.label))?
                         }
                         // MariaDB connects to the same kind of resolved
@@ -206,7 +218,7 @@ pub fn create_persistent_sources(
                                     ca_config.label
                                 )
                             })?;
-                            mirror::Store::open_mariadb(dsn)
+                            mirror::Store::open_mariadb(dsn, &mirror_tls)
                                 .map_err(|e| format!("CA '{}': {e}", ca_config.label))?
                         }
                         // Any other backend — or a known backend compiled

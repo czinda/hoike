@@ -6,6 +6,27 @@
 - **Blocks:** [C4](C4-signer-election.md) Phase B (a lease over cleartext is not acceptable)
 - **Verified at:** `d7dd932`
 
+## Progress (2026-12-18)
+
+Built and run in CI: both connectors, the `mirror_tls_*` settings, `hoike check`
+reporting, the TLS lab and its ten tests, the docs and
+[`docs/qualification/sql-mirrors.md`](../qualification/sql-mirrors.md).
+
+Differences from the plan below:
+
+- PostgreSQL uses a connector written here over `tokio-rustls` (task 1's
+  second option), with SCRAM `tls-server-end-point` channel binding.
+- MariaDB: the `mysql` crate's rustls path always adds the public web roots to
+  the pinned CA and cannot be told not to. The exit criterion's "pinned CA" is
+  therefore met for PostgreSQL only. Closing it needs an upstream option or a
+  different client.
+- The plan's shared `ClientConfig` builder with the LDAP path was not done;
+  the mirror has its own in `mirror/tls.rs`.
+- Not done: the "TLS 1.1-only server refused" test, the NIAP gap matrix and
+  security-target text, the site.
+
+The sections below are the plan as written before the work.
+
 ## What exists
 
 Since 2026-12-17 both backends run against live servers on every pull request

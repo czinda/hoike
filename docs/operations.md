@@ -945,10 +945,12 @@ Collected from the sections above, for the person reading this at 3 a.m.:
 - **Live 389 DS, HSM and power-loss qualification.** Feature-enabled tests
   exercise the code paths; they do not establish qualification against real
   directory servers, real HSMs, or sudden power loss.
-- **SQL mirror TLS.** The PostgreSQL and MariaDB mirror backends connect
-  cleartext (with a loud warning and an explicit `sslmode=disable` /
-  `ssl-mode=DISABLED` opt-out) or fail with a connector-not-implemented error.
-  Use a TLS tunnel or a host-local socket until the rustls connector lands.
+- **SQL mirror TLS beyond the tested servers.** The PostgreSQL and MariaDB
+  mirror connections verify the server against `mirror_tls_ca` (README, "SQL
+  backend TLS posture"; `docs/qualification/sql-mirrors.md` for what was run).
+  Managed and clustered databases, servers limited to TLS 1.1 or older, and
+  certificate revocation checking are not covered, and the MariaDB client
+  also trusts the public web roots.
 - **RHEL package qualification.** Red Hat Enterprise Linux is supported from
   RHEL 10; RHEL 9 is not a supported platform. `deploy/rpm/hoike.spec` is a
   reference spec; `deploy/README.md` records that it has not yet been built or

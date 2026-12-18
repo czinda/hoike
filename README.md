@@ -141,6 +141,7 @@ sets:
 | PKCS#11 with ML-DSA against Kryoptic (`pkcs11_kryoptic`) | the Kryoptic module (`HOIKE_KRYOPTIC_MODULE` or a standard path) | `HOIKE_REQUIRE_KRYOPTIC` |
 | ML-DSA against OpenSSL — responses, CRLs and bundle seals (`crypto_agility`) | `openssl` 3.5 or later | `HOIKE_REQUIRE_OPENSSL_MLDSA` |
 | PostgreSQL and MariaDB mirrors (`mirror::`, features `mirror-postgres,mirror-mariadb`) | servers reachable at `HOIKE_TEST_PG_DSN` and `HOIKE_TEST_MY_DSN` | `HOIKE_REQUIRE_SQL_MIRRORS` |
+| Mirror TLS (`mirror::…::tls_live_*`, same features) | the lab `scripts/sql-mirror-tls-lab.sh up DIR` starts (Docker, OpenSSL); source `DIR/env` | `HOIKE_REQUIRE_SQL_MIRROR_TLS` |
 
 Supply-chain checks run the same way CI runs them:
 
@@ -694,14 +695,18 @@ reconcile_secs = 86400        # timestamp feed: delete-visibility bound, require
 mirror_backend = "sqlite"     # sqlite (default) | postgres | mariadb
 # mirror_dsn_env = "HOIKE_MIRROR_DSN"   # postgres/mariadb only: NAME of the env
                                         # var holding the DSN — never the DSN itself
+# mirror_tls_ca   = "/etc/hoike/db-ca.pem"      # postgres/mariadb: PEM CA that issued the
+                                        # database server's certificate (required for TLS)
+# mirror_tls_cert = "/etc/hoike/db-client.pem"  # optional client certificate, with
+# mirror_tls_key  = "/etc/hoike/db-client.key"  # its private key
 ```
 
 > **`tls` defaults to `"none"`, and that default is inconsistent with the rest
 > of the tree.** With `tls` unset, the directory bind password crosses the
 > network in cleartext. Every other transport added since requires an explicit
 > decision — cleartext forwarding needs `forward_insecure`, and the SQL mirror
-> backends need `sslmode=disable` / `ssl-mode=DISABLED` spelled out and warn
-> loudly at open. The LDAP path kept a permissive default for backward
+> backends take either verified TLS or `sslmode=disable` / `ssl-mode=DISABLED`
+> spelled out, which warns loudly at open. The LDAP path kept a permissive default for backward
 > compatibility with configurations written before those gates existed.
 > Set `tls = "ldaps"` or `tls = "starttls"` on anything but a loopback
 > directory; with `starttls` the upgrade completes *before* the bind, so the
@@ -749,16 +754,37 @@ Operational warnings:
   `storage.state_db` (`mirror/<label>.sqlite3` for the default backend) and
   follows the same single-writer invariant as the rest of the signer state.
   Multi-signer shared databases are not supported.
-- **SQL backend TLS posture** — the PostgreSQL and MariaDB backends require an
-  *explicit* TLS decision in the DSN; there is no silent cleartext default.
-  Cleartext requires an explicit opt-out (`sslmode=disable` for PostgreSQL,
-  `ssl-mode=DISABLED` for MariaDB) and emits a loud warning at open: issuance
-  data and credentials transit unencrypted (FTP_ITC.1) — lab use only.
-  TLS-requesting values fail with an honest connector-not-implemented error;
-  use TLS tunnels or host-local sockets for encrypted transports until the
-  connectors land. Selecting `postgres`/`mariadb` in a build without the
-  matching `mirror-postgres`/`mirror-mariadb` feature fails at signer startup
-  with a feature-gate error.
+- **SQL backend TLS posture** — the PostgreSQL and MariaDB backends take the
+  channel from the DSN and the trust material from the config file, and there
+  is no silent cleartext default:
+
+  | PostgreSQL `sslmode` | MariaDB `ssl-mode` | Result |
+  |---|---|---|
+  | `verify-full` | `VERIFY_IDENTITY` | TLS; the server certificate must chain to `mirror_tls_ca` and name the host in the DSN. Use this. |
+  | `verify-ca` | `VERIFY_CA` | TLS; chain checked, host name not. Accepted with a warning. |
+  | `require` | `REQUIRED` | Refused: encrypts without authenticating the server. |
+  | `prefer`, absent | `PREFERRED`, absent | Refused: the server could choose cleartext. |
+  | `disable` | `DISABLED` | Cleartext, with a loud warning at open (FTP_ITC.1) — lab use only. Refused if `mirror_tls_*` is set. |
+
+  TLS is rustls with AWS-LC, TLS 1.2 or 1.3. `mirror_tls_cert` /
+  `mirror_tls_key` present a client certificate to a server that asks for
+  one. The DSN must not carry certificate paths or the MariaDB client's own
+  TLS parameters. After a MariaDB TLS connect the signer asks the server
+  whether the session is encrypted and refuses to use it otherwise; with a
+  TLS mode it never switches to a unix socket, and a DSN naming both is
+  refused. `hoike check` reports the channel each mirror would use when run
+  with the signer's environment.
+
+  **MariaDB trusts more than the pinned CA.** The `mysql` client library
+  always adds the public web roots (the Mozilla set) to `mirror_tls_ca`, so a
+  server certificate from a public CA for the DSN's host name would also be
+  accepted. PostgreSQL trusts `mirror_tls_ca` and nothing else. Give the
+  MariaDB server a name no public CA would certify, or use PostgreSQL where
+  that matters.
+
+  Selecting `postgres`/`mariadb` in a build without the matching
+  `mirror-postgres`/`mirror-mariadb` feature fails at signer startup with a
+  feature-gate error.
 - **Qualification** — the feeds' wire-level behavior against real directories
   (retro changelog changenumber contiguity, `modifyTimestamp` formats) is not
   established by the test suite: feature-enabled tests do not constitute live
@@ -861,8 +887,8 @@ are in [`docs/delivery-plans/`](docs/delivery-plans/README.md).
 | Sources | 389 DS syncrepl (RFC 4533) feed | 0.2.0 | **No** | Never run against a directory server. Evidence: crates/hoike-sign/src/dogtag_sync.rs (unit tests, synthetic entries). | [#24](https://github.com/czinda/hoike/issues/24) |
 | Sources | 389 DS full-poll feed | 0.3.0 | **No** | Never run against a directory server. Evidence: crates/hoike-sign/src/dogtag_sync.rs (unit tests, synthetic entries). | [#24](https://github.com/czinda/hoike/issues/24) |
 | Sources | SQL issuance mirror: SQLite | 0.3.0 | **Partly** | A real, bundled SQLite. Power-loss behaviour is untested. Evidence: crates/hoike-sign/src/mirror/sqlite.rs (tests); CI: test. | [#27](https://github.com/czinda/hoike/issues/27) |
-| Sources | SQL issuance mirror: PostgreSQL | 0.3.0 | **Partly** | Live servers in CI since 0.3.2, cleartext only. No TLS connector. Evidence: CI: sql-mirrors (PostgreSQL 14, 17). | [#25](https://github.com/czinda/hoike/issues/25) |
-| Sources | SQL issuance mirror: MariaDB | 0.3.0 | **Partly** | Live servers in CI since 0.3.2, cleartext only. No TLS connector. Evidence: CI: sql-mirrors (MariaDB 10.11, 11.4). | [#25](https://github.com/czinda/hoike/issues/25) |
+| Sources | SQL issuance mirror: PostgreSQL | 0.3.0 | **Partly** | Live servers in CI, cleartext and TLS with a pinned CA. Managed and clustered databases untested. Evidence: CI: sql-mirrors (PostgreSQL 14, 17); `docs/qualification/sql-mirrors.md`. | [#25](https://github.com/czinda/hoike/issues/25) |
+| Sources | SQL issuance mirror: MariaDB | 0.3.0 | **Partly** | Live servers in CI, cleartext and TLS. The client also trusts public web roots, not only the pinned CA. Evidence: CI: sql-mirrors (MariaDB 10.11, 11.4); `docs/qualification/sql-mirrors.md`. | [#25](https://github.com/czinda/hoike/issues/25) |
 | Fleet | Gossip membership, signed generation announcements, fleet view | 0.2.0 | **No** | Loopback tests. An announcement is recorded; nothing is fetched. Channel not encrypted. Evidence: `crates/hoike-server/tests/gossip_announcements.rs`; `crates/hoike-cli/tests/gossip_startup.rs`. | [#21](https://github.com/czinda/hoike/issues/21) |
 | Fleet | Signer exclusion and failover | 0.2.0 | **No** | A single-host file lock. No election, no fencing; failover is manual and has no written procedure. Evidence: `crates/hoike-core/tests/state_lock.rs`. | [#20](https://github.com/czinda/hoike/issues/20) |
 | Management | Admin API: status, on-demand signing, bundle tooling, serials queries | 0.3.0 | **No** | In-process tests only. No external tool has driven it in any gate. Evidence: `crates/hoike-server/tests/serials_api.rs`; `crates/hoike-server/tests/e2e.rs`. |  |
@@ -927,11 +953,12 @@ changes, regression evidence, migration requirements, and remaining release gate
   keys, and P-384/P-521/EdDSA seals, are not implemented.
 - **CRL profile** — authenticated direct complete CRLs only; unsupported algorithms,
   delta/indirect CRLs and unsupported critical extensions reject explicitly.
-- **SQL mirror TLS connectors** — the PostgreSQL and MariaDB mirror backends connect
-  cleartext or not at all: an explicit `sslmode=disable` / `ssl-mode=DISABLED` opt-out
-  proceeds with a loud warning, and TLS-requesting DSN values fail with a
-  connector-not-implemented error. Use TLS tunnels or host-local sockets for encrypted
-  transports; a rustls connector with CA pinning is a tracked follow-up.
+- **SQL mirror TLS** — tested against PostgreSQL 14 and 17 and MariaDB 10.11 and
+  11.4 containers in CI, not against a managed or clustered database, and not
+  with servers limited to TLS 1.1 or older. The MariaDB client also trusts the
+  public web roots (see the mirror section); there is no certificate revocation
+  checking on either connection, and no certificate-only pinning (the trust
+  anchor is a CA, not a leaf).
 - **Change feeds and SQL backends: lab qualification outstanding** — the feeds'
   wire-level behavior against real 389 DS directories (retro changelog changenumber
   contiguity, `modifyTimestamp` formats) and the SQL backends' behavior against live

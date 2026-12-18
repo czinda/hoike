@@ -41,6 +41,9 @@ mod mariadb;
 #[cfg(feature = "mirror-postgres")]
 mod postgres;
 mod sqlite;
+mod tls;
+
+pub use tls::{Channel, MirrorTls};
 
 use crate::error::{Result, SignError};
 
@@ -253,6 +256,26 @@ fn split_page<T, C>(
     (rows, cursor)
 }
 
+/// Decide what channel a non-sqlite mirror connection would use, from the
+/// DSN and the configured trust material, without connecting. This is the
+/// same gate the backend applies when it opens, so `hoike check` reports
+/// what the signer will do. A backend compiled out of this build is an
+/// error, as it is at signer startup.
+pub fn channel_posture(backend: &str, dsn: &str, tls: &MirrorTls) -> Result<Channel> {
+    match backend {
+        #[cfg(feature = "mirror-postgres")]
+        "postgres" => postgres::gate_tls(dsn, tls).map(|(channel, _)| channel),
+        #[cfg(feature = "mirror-mariadb")]
+        "mariadb" => mariadb::gate_tls(dsn, tls).map(|(channel, _)| channel),
+        other => {
+            let _ = (dsn, tls);
+            Err(crate::error::SignError::Config(format!(
+                "mirror store: mirror_backend '{other}' is not available in this build"
+            )))
+        }
+    }
+}
+
 impl Store {
     /// Open (creating if needed) the SQLite-backed mirror database at `path`.
     ///
@@ -274,9 +297,9 @@ impl Store {
     /// synchronous, matching the blocking `Backend` calls on the sync
     /// thread. See the backend module for the connection's TLS posture.
     #[cfg(feature = "mirror-postgres")]
-    pub fn open_postgres(dsn: &str) -> Result<Store> {
+    pub fn open_postgres(dsn: &str, tls: &MirrorTls) -> Result<Store> {
         Ok(Store {
-            backend: Mutex::new(Box::new(postgres::PostgresBackend::open(dsn)?)),
+            backend: Mutex::new(Box::new(postgres::PostgresBackend::open(dsn, tls)?)),
         })
     }
 
@@ -290,9 +313,9 @@ impl Store {
     /// thread. See the backend module for the connection's TLS posture
     /// (an explicit `ssl-mode` is required before any connection).
     #[cfg(feature = "mirror-mariadb")]
-    pub fn open_mariadb(dsn: &str) -> Result<Store> {
+    pub fn open_mariadb(dsn: &str, tls: &MirrorTls) -> Result<Store> {
         Ok(Store {
-            backend: Mutex::new(Box::new(mariadb::MariadbBackend::open(dsn)?)),
+            backend: Mutex::new(Box::new(mariadb::MariadbBackend::open(dsn, tls)?)),
         })
     }
 
