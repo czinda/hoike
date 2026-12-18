@@ -174,9 +174,8 @@ area = "Signing"
 title = "`[crypto]` policy profiles"
 implemented = "0.3.1"
 qualified = "no"
-evidence = ["crates/hoike-sign/tests/crypto_agility.rs"]
-tracking = 14
-notes = "`hoike check` does not apply the policy to file signing keys."
+evidence = ["crates/hoike-sign/tests/crypto_agility.rs", "crates/hoike-sign/tests/signer_preflight.rs", "crates/hoike-cli/tests/sign_materials.rs"]
+notes = "Enforced for signing and seal keys at `hoike check`, at startup and at each pass. Exercised by this project's tests only."
 
 [[capability]]
 id = "sign.batching"

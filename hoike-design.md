@@ -545,6 +545,7 @@ hoike_bundle_next_update_seconds{ca}            # alert well before this hits 0
 hoike_bundle_load_failures_total{ca,reason}     # reason: rollback|fork|digest|seal
 hoike_gossip_members{state}
 hoike_signer_generation_duration_seconds{ca}
+hoike_signer_generation_failures_total{trigger} # startup|scheduled|urgent|on_demand|on_demand_all
 ```
 
 The two alerts that matter most: `bundle_next_update_seconds` trending toward

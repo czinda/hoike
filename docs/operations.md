@@ -270,14 +270,26 @@ source that knows about issuance (the 389 DS feeds, which populate the SQL
 issuance mirror). Operators who see `unauthorized` for a certificate they know
 is good should check this first.
 
-A related trap: a revoked serial that also appears in `--good-serials` *with
-different zero-padding* (`0A` in the CRL, `000A` in your list) produces two
-entries with the same CertID. `hoike sign` writes that bundle without
-complaint; the server rejects it at load with
-`bundle error: duplicate entry key at index N: <hex>`. A byte-identical repeat
-is harmless — the revocation wins. Write good serials in the CA's own hex form
-(`openssl x509 -noout -serial`), and run `hoike check` on the bundle before it
-leaves the signer.
+A serial is a number, and `hoike sign` reads it as one: `0A`, `000A`, `0x0a`
+and `00:0a` are the same serial, in the CRL and in `--good-serials` alike. A
+serial that is in both is signed once, as revoked, and the run says so:
+
+```
+Note: 1 serial(s) in good.txt are revoked in the CRL; they are signed as revoked.
+```
+
+A line in `--good-serials` that is not a hexadecimal serial of at most 20
+octets stops the run and names the line; nothing is written. Blank lines and
+lines starting with `#` are skipped.
+
+```
+Invalid serial in good.txt line 3: '0AZZ' — 'Z' is not a hexadecimal digit
+```
+
+Releases through 0.3.2 skipped such a line with a warning, and wrote a bundle
+with a duplicate entry key when a revoked serial was repeated with different
+zero-padding; readers refuse that bundle at load
+(`bundle error: duplicate entry key at index N: <hex>`).
 
 ---
 
@@ -289,7 +301,11 @@ snapshot and hot-reloads its own router. With `urgent_revocation = true` a
 newly seen revocation triggers an off-cycle pass for that scope alone. Each
 pass logs `signer_generation` on the `audit` target with the CA label, epoch,
 entry count and `bundle_id`, and records
-`hoike_signer_generation_duration_seconds`.
+`hoike_signer_generation_duration_seconds`. A pass that fails logs
+`signer_generation_failed` with its `trigger` (`startup`, `scheduled`,
+`urgent`, `on_demand`, `on_demand_all`) and counts in
+`hoike_signer_generation_failures_total{trigger}`; the node keeps serving the
+generation it has, and the loop tries again at the next `batch_interval`.
 
 You can also produce on demand through the admin plane:
 `POST /api/admin/sign/{label}` or `POST /api/admin/sign/all`. Both share the
@@ -318,7 +334,7 @@ than an epoch number, which only orders generations within a scope.
 
 ## 6. Monitoring
 
-`deploy/prometheus/hoike.rules.yml` ships 17 alerts with promtool unit tests
+`deploy/prometheus/hoike.rules.yml` ships 18 alerts with promtool unit tests
 (`deploy/prometheus/tests/`), and `deploy/grafana/hoike-dashboard.json` is a
 reference dashboard. The `for:` durations and thresholds are calibrated for a
 24-hour validity window with a 1-hour batch interval; retune them to your own
@@ -344,6 +360,7 @@ refused at startup rather than silently ignored.
 | `HoikeUnauthorizedSurge` | warning | A rising share of `unauthorized`. | Usually the good-serials trap in §4, a CertID the bundle does not cover, or a client querying the wrong responder. |
 | `HoikeRequestLatencyHigh` | warning | p99 above threshold. | Check bundle size and reload interval before blaming the network. |
 | `HoikeSignerGenerationSlow` | warning | Signing passes taking too long. | Source size, HSM latency, or contention with on-demand signing. |
+| `HoikeSignerPassFailing` | warning | A signing pass failed in the last hour, or the node started on a failed first pass and no pass has succeeded since. The node is serving its last generation. | Read the `signer_generation_failed` audit event; usually the revocation source. `hoike check` on the signer rules out its own material. |
 | `HoikeGossipMembersDown` / `HoikeGossipNoPeers` | warning / info | Fleet membership shrank or is empty. | Informational only: gossip carries no serving dependency today. |
 | `HoikeSha1CertIdsPersist` | info | Clients still sending SHA-1 CertIDs after 24 hours. | Plan the client migration before narrowing `certid_compat` from `dual`. |
 
@@ -632,8 +649,10 @@ The OCSP signing key and the seal key have different lifetimes and must be
 distinct keys — hoike enforces this and refuses a half-configured seal pair.
 
 **Monitoring.** When `responder_cert` is configured, the signer checks its
-validity once before startup and again before every generation pass — so the
-effective cadence is `batch_interval`, not a separate timer. It warns
+validity once before startup and again before every generation pass. A CA
+with a `[ca.X.key_rotation]` block is also checked every
+`check_interval_hours` (default 1, minimum 1) between passes, so a
+`batch_interval` of a day does not mean a daily check. It warns
 `renew_before_days` (default 7, and applied even with no `[ca.X.key_rotation]`
 block) before expiry, and if `[ca.X.key_rotation].rotation_command` is set it
 is run as `sh -c <command>` — with **no arguments**, so the command must know
@@ -641,9 +660,17 @@ which CA and certificate it renews — then the certificate is re-read. It runs
 when the certificate is inside the renewal window *or already expired*. hoike **monitors and invokes**; it does not itself
 obtain a new certificate. What your command does is your integration.
 
-One caveat: `check_interval_hours` is accepted by the configuration parser but
-is not consumed by anything. Setting it changes no behaviour. Treat the check
-cadence as `batch_interval` until that is wired up.
+`hoike check` prints the cadence that results, per CA:
+
+```
+Expiry check: every 21600 s (key_rotation.check_interval_hours = 6), and at each signing pass
+```
+
+Without a `[ca.X.key_rotation]` block there is no timer and the check runs at
+each signing pass only. A check between passes renews the certificate and
+reloads the live signer; it does not produce a generation. In releases through
+0.3.2 `check_interval_hours` was parsed and ignored, and the cadence was
+`batch_interval` whatever it said.
 
 Rotation is also reachable on demand: `POST /api/admin/rotate/{label}`, and
 `GET /api/admin/rotation` reports the current posture.
@@ -772,37 +799,74 @@ The demo key signs ECDSA P-256 and ML-DSA only; every other algorithm needs a
 file or PKCS#11 key.
 
 **Tightening the policy.** A policy the CA's current key or algorithm violates
-stops that node signing — and, at startup, stops it altogether:
+stops that node at startup, before it signs or serves anything:
 
 ```
-Initial signer pass failed: CA 'internal-ca': sig_alg ecdsa-p384: cryptographic policy 'cnsa-2.0' forbids sha384 in ecdsa-with-sha384 signatures
+Signing material preflight failed for internal-ca: CA 'internal-ca': sig_alg ecdsa-p384: cryptographic policy 'cnsa-2.0' forbids sha384 in ecdsa-with-sha384 signatures
 ```
 
-The process exits 1. A combined node therefore stops *serving* as well, even
-though the bundle on disk is still valid. So move the key and algorithm first,
+The process exits 1, on a combined node too: a configuration the signer cannot
+use is refused, not served around. So move the key and algorithm first,
 confirm a generation under the new algorithm, and tighten the policy last.
 
-What `hoike check` tells you beforehand depends on the key backend:
+`hoike check` is the dry run. On a signer or combined node it loads each CA's
+signing material through the code the first pass uses and exits 1 with the
+message the node would stop with:
 
-| Key | `hoike check` on a policy violation |
+```
+  ── Signing Material (internal-ca) ──
+    Policy:    compatibility
+    sig_alg:   ecdsa-p384 — allowed
+    Key:       file /etc/hoike/ocsp.p8 — loaded (software provider)
+    CertID:    sha256 — allowed
+    Responder cert: none configured
+    Live nonce: off
+    Status:    OK
+```
+
+```
+  ── Signing Material (internal-ca) ──
+    Status:    FAIL — CA 'internal-ca': signing key: key/algorithm mismatch: key is ec-p384 but sig_alg is ecdsa-p256 (which needs a ec-p256 key)
+```
+
+It covers the policy against `sig_alg` and `certid_compat`, the signing key
+(file, PKCS#11 or demo), that `responder_cert` certifies that key, the seal
+pair, the separation of seal and signing keys, and the live-nonce signer. It
+runs for file, PKCS#11 and demo keys alike. It does not read the revocation
+source, so it cannot tell you the source is reachable or fresh; that is what
+the first pass finds. Run it as the service user, so the key files are read
+with the permissions the node will have. On an edge the section is absent: an
+edge holds no signing key. Releases through 0.3.2 did not load a file signing
+key in `hoike check` at all, and a policy violation or key mismatch showed
+only at the restart.
+
+**When the first pass fails.** After the preflight, `hoike serve` runs one
+signing pass before it loads bundles. What happens when that pass fails
+depends on the mode:
+
+| Mode | First pass fails |
 |---|---|
-| PKCS#11 | Reports it and exits 1 — the token probe applies the policy. |
-| File | **Exits 0 and says nothing.** The violation appears only when the node starts. |
-| Any, unknown profile name | Fails, naming the valid profiles. |
+| `signer` | Exits 1 with `Initial signer pass failed: …`. |
+| `combined` | Prints the same line, then `Continuing in combined mode: serving the generation already on disk`, and serves it. The loop retries at the next `batch_interval`; `POST /api/admin/sign/all` retries sooner. |
+| `combined`, no loadable generation | Exits 1 at the bundle load. |
 
-`hoike check` does not load a file signing key at all, so the same holds for
-a key whose type does not match `sig_alg` (`key/algorithm mismatch: key is
-ec-p384 but sig_alg is ecdsa-p256`): check passes, start fails. For a file key
-there is no dry run: the restart is the test. Do it on a signer
-while the edges have budget (§1), keep the previous configuration to hand, and
-on a combined node treat it as a change that can take the responder down.
+With the signing material already checked, what fails here is the revocation
+source: unreachable, or older than `validity_secs`. A combined node used to
+exit there, which turned a source outage at restart into an OCSP outage with
+a valid generation on disk. It now reports the failure three ways — stderr,
+the `signer_generation_failed` audit event with `trigger="startup"`, and
+`hoike_signer_generation_failures_total{trigger="startup"}` — and the
+`HoikeSignerPassFailing` alert holds until a later pass succeeds. The
+generation on disk is only served while its window is open: the freshness
+alerts in §6 say how long that is.
 
 **Turning off SHA-1 CertIDs.** `allow_sha1_certid = false` (implied by the
 `cnsa-1.0` and `cnsa-2.0` profiles) forbids `certid_compat = "dual"` and
-`"sha1"`; the signer refuses to start and names the fix:
+`"sha1"`; the signer refuses to start and names the fix (`hoike check` reports
+the same line):
 
 ```
-Initial signer pass failed: CA 'internal-ca': certid_compat = "dual": cryptographic policy 'enterprise (customized)' forbids SHA-1 CertIDs (use certid_compat = "sha256")
+Signing material preflight failed for internal-ca: CA 'internal-ca': certid_compat = "dual": cryptographic policy 'enterprise (customized)' forbids SHA-1 CertIDs (use certid_compat = "sha256")
 ```
 
 With `certid_compat = "sha256"` the bundle carries SHA-256 CertIDs only, and a
@@ -902,21 +966,25 @@ Collected from the sections above, for the person reading this at 3 a.m.:
   cold volume.
 - No `good_serials` config key exists; only `--good-serials` on the CLI. A
   CRL-only signer answers `unauthorized` for good certificates.
-- A revoked serial repeated in the good-serial list with different zero-padding
-  produces a duplicate entry key that only fails at load, not at signing.
-- `server.mode` is not validated: a typo of `signer` or `combined` runs as a
-  serving-only node that never signs. Read the `Mode:` line of `hoike check`.
+- An unreadable line in `--good-serials` stops `hoike sign`; it is not skipped.
+  A serial that is also revoked is signed as revoked, however it is padded.
+- `server.mode` is `edge`, `signer` or `combined`, exact lowercase. Anything
+  else, `Signer` included, is refused by `hoike check` and `hoike serve`.
+  Releases through 0.3.2 ran a mistyped mode as a node that never signed.
 - With a CRL source, a response's validity counts from the CRL's `thisUpdate`,
   not from when hoike signed it. Re-signing does not extend it; a newer CRL
   does. `validity_secs` must exceed the CA's CRL publication interval (§1).
-- A signer or combined node whose initial signing pass fails **exits** — it
-  does not fall back to serving the bundle already on disk. A CRL older than
-  `validity_secs` and a `[crypto]` policy the key violates both do this. A
-  failed pass on a node that is already running is only logged
-  (`signer_generation_failed`), and it keeps serving.
-- `hoike check` does not load file signing keys (0.3.1): a `[crypto]` policy
-  violation or a key that does not match `sig_alg` passes the check and then
-  refuses to start (§11). PKCS#11 keys are probed and do fail the check.
+- A **signer** whose initial signing pass fails exits. A **combined** node
+  reports the failure and serves the generation already on disk, until that
+  generation's window closes (§11). A CRL older than `validity_secs` does
+  this. A failed pass on a node that is already running is logged
+  (`signer_generation_failed`) and counted, and it keeps serving.
+- Signing material the node cannot use — a `[crypto]` policy the key violates,
+  a key that does not match `sig_alg`, an unreadable key file — stops a signer
+  and a combined node at startup. `hoike check` loads the same material and
+  fails first (§11). It does not read the revocation source.
+- `key_rotation.check_interval_hours` is a timer only for a CA with a
+  `[ca.X.key_rotation]` block; `0` is refused.
 - `[crypto]` policy is signer-side. It does not filter what an edge admits or
   serves.
 - `certid_compat = "sha256"` answers `unauthorized` to SHA-1 CertID requests,

@@ -109,7 +109,21 @@ cargo run --bin hoike -- query --url http://localhost:2560 --serial 0A --issuer-
   proven full directory snapshots may generate `authoritative-complete` bundles.
   Tests producing responses must use fresh source windows, not historic constants.
 - **Key rotation**: Monitors responder cert expiry, logs warnings, executes
-  `rotation_command` when configured.
+  `rotation_command` when configured. Checked at each signing pass and, for a CA
+  with a `[ca.X.key_rotation]` block, every `check_interval_hours` between passes
+  (`SignerSchedule` in `hoike-cli/src/main.rs`).
+- **Signer preflight**: `orchestrate::preflight_signer_material` loads everything a
+  pass needs that does not depend on the revocation source (policy, CertID digests,
+  signing key, responder cert, seal pair, live signer) through `load_scope_material`,
+  the loader `sign_ca_scope` itself uses. `hoike check` and `hoike serve` startup both
+  call it — a new material check goes in `load_scope_material`, never in one caller.
+  After the preflight, a failed first pass stops a `signer` but not a `combined` node,
+  which serves the generation on disk (`hoike_signer_generation_failures_total`).
+- **Serials**: `source::canonical_serial` / `parse_hex_serial` give one byte form per
+  serial number (no leading zeros); the CRL adapter and `--good-serials` use it.
+  `generate::prepare_entries` and `ahu::BundleBuilder::build` refuse a repeated entry key.
+- **`server.mode`** is the closed enum `hoike_core::config::ServerMode`; compare with
+  `signs()` / `is_combined()`, never with strings.
 - **ML-DSA post-quantum signing**: ML-DSA-44/65/87 via PKCS#8 key loading with
   auto-detection (`MlDsaSignerVariant`). Dual-algorithm bundles with RFC 6960
   §4.4.7.1 PreferredSignatureAlgorithms negotiation. PKCS#11 ML-DSA via
