@@ -24,7 +24,7 @@ pub async fn get_status(State(state): State<AppState>, auth: Authenticated) -> i
     let uptime = state.admin.started_at.elapsed().as_secs();
     Json(ServerStatus {
         version: env!("CARGO_PKG_VERSION"),
-        mode: state.admin.config.server.mode.clone(),
+        mode: state.admin.config.server.mode.to_string(),
         listen: state.admin.config.server.listen.clone(),
         uptime_secs: uptime,
         bundle_count: state.responder.bundle_count(),

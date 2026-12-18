@@ -320,7 +320,7 @@ async fn run_server(config_path: PathBuf) {
     // on disk (signer).
     if let Some(sources) = persistent_sources.as_ref() {
         info!(
-            mode = config.server.mode,
+            mode = config.server.mode.as_str(),
             "running initial bundle production"
         );
         if let Err(e) = hoike_sign::sign_and_write_all(&config, sources) {
@@ -551,7 +551,7 @@ async fn run_server(config_path: PathBuf) {
             std::process::exit(1);
         });
 
-    info!(listen = %listen, mode = config.server.mode, "hoike OCSP responder starting");
+    info!(listen = %listen, mode = config.server.mode.as_str(), "hoike OCSP responder starting");
     axum::serve(listener, app).await.unwrap();
 }
 
@@ -689,7 +689,7 @@ async fn run_signer_loop(
         interval_secs = min_interval,
         poll_secs = poll_interval,
         urgent = any_urgent,
-        mode = config.server.mode,
+        mode = config.server.mode.as_str(),
         "signer loop starting"
     );
 
@@ -1411,7 +1411,17 @@ fn run_check(config_path: PathBuf) {
         }
     };
 
-    println!("  Mode:      {}", config.server.mode);
+    // The value cannot be an unrecognised string here: `server.mode` is a
+    // closed set and anything else failed the parse above (C17).
+    println!(
+        "  Mode:      {} ({})",
+        config.server.mode,
+        if config.server.mode.signs() {
+            "produces bundles: yes"
+        } else {
+            "produces bundles: no, holds no signing key"
+        }
+    );
     println!("  Listen:    {}", config.server.listen);
     println!("  Bundle:    {}", config.storage.bundle_dir.display());
 

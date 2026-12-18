@@ -1,0 +1,88 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! `hoike check` must refuse what `hoike serve` would mis-run.
+//!
+//! Each case here is a configuration that used to print `Config: OK` and then
+//! behave differently from what the file said.
+
+use std::path::Path;
+use std::process::{Command, Output};
+
+fn check(config: &Path) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_hoike"))
+        .arg("check")
+        .arg("--config")
+        .arg(config)
+        .output()
+        .expect("failed to run hoike check")
+}
+
+fn text(output: &Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+}
+
+fn write_config(dir: &Path, body: &str) -> std::path::PathBuf {
+    std::fs::create_dir_all(dir.join("bundles")).unwrap();
+    let path = dir.join("hoike.toml");
+    std::fs::write(&path, body.replace("{dir}", &dir.display().to_string())).unwrap();
+    path
+}
+
+/// C17: a mistyped `server.mode` used to print `Config: OK` and `Mode: signr`,
+/// and `hoike serve` then ran with no signer loop and no signing-key checks.
+#[test]
+fn check_refuses_an_unrecognised_server_mode() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = write_config(
+        dir.path(),
+        "[server]\nmode = \"signr\"\n[storage]\nbundle_dir = \"{dir}/bundles\"\n",
+    );
+    let output = check(&config);
+    let out = text(&output);
+    assert_eq!(output.status.code(), Some(1), "{out}");
+    assert!(out.contains("Config:    FAIL"), "{out}");
+    assert!(out.contains("invalid server.mode \"signr\""), "{out}");
+    assert!(
+        out.contains("expected one of: edge, signer, combined"),
+        "{out}"
+    );
+    assert!(!out.contains("Mode:"), "no mode may be reported: {out}");
+}
+
+/// `hoike serve` reads the same file through the same parser.
+#[test]
+fn serve_refuses_an_unrecognised_server_mode() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = write_config(
+        dir.path(),
+        "[server]\nmode = \"Signer\"\nlisten = \"127.0.0.1:0\"\n[storage]\nbundle_dir = \"{dir}/bundles\"\n",
+    );
+    let output = Command::new(env!("CARGO_BIN_EXE_hoike"))
+        .arg("serve")
+        .arg("--config")
+        .arg(&config)
+        .output()
+        .expect("failed to run hoike serve");
+    let out = text(&output);
+    assert!(!output.status.success(), "{out}");
+    assert!(out.contains("invalid server.mode \"Signer\""), "{out}");
+}
+
+/// The mode line says what the mode implies, so a reader does not have to
+/// know that `edge` holds no key.
+#[test]
+fn check_reports_what_the_mode_implies() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = write_config(
+        dir.path(),
+        "[server]\nmode = \"edge\"\n[storage]\nbundle_dir = \"{dir}/bundles\"\n",
+    );
+    let out = text(&check(&config));
+    assert!(
+        out.contains("Mode:      edge (produces bundles: no, holds no signing key)"),
+        "{out}"
+    );
+}
