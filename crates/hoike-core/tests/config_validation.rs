@@ -1181,3 +1181,71 @@ fn crl_source_takes_exactly_one_of_path_and_url() {
         assert!(err.contains("CA 'a'"), "{bad}: {err}");
     }
 }
+
+/// `[signer]` is for nodes that sign; `on_foreign_signer` is a closed set;
+/// and a stall needs the channel another signer is seen through.
+#[test]
+fn signer_block_is_for_signing_nodes_and_stall_needs_gossip() {
+    use hoike_core::config::OnForeignSigner;
+
+    let parse = |mode: &str, signer: &str, gossip: &str| -> Result<Config, String> {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("hoike.toml");
+        std::fs::write(
+            &config_path,
+            format!(
+                "[server]\nmode = \"{mode}\"\n[storage]\nbundle_dir = \"{}\"\n{signer}\n{gossip}\n\
+                 [[ca]]\nlabel = \"a\"\n[ca.source]\ntype = \"crl\"\n\
+                 path = \"/x/ca.crl\"\nissuer_cert = \"/x/ca.pem\"\n\
+                 [ca.signing_key]\ntype = \"demo\"\n",
+                dir.path().display()
+            ),
+        )
+        .unwrap();
+        let config = Config::from_file(&config_path).map_err(|e| e.to_string())?;
+        config.validate_for_mode().map_err(|e| e.to_string())?;
+        Ok(config)
+    };
+    let gossip = "[gossip]\nenabled = true\nbind = \"127.0.0.1:7946\"\nnode_name = \"a\"\n";
+
+    let defaults = parse("signer", "", "").unwrap().signer;
+    assert!(!defaults.standby && !defaults.chain_generations);
+    assert_eq!(defaults.on_foreign_signer, OnForeignSigner::Alert);
+
+    let set = parse(
+        "combined",
+        "[signer]\nstandby = true\nchain_generations = true\non_foreign_signer = \"stall\"\n",
+        gossip,
+    )
+    .unwrap()
+    .signer;
+    assert!(set.standby && set.chain_generations);
+    assert_eq!(set.on_foreign_signer, OnForeignSigner::Stall);
+
+    let err = parse("edge", "[signer]\nstandby = true\n", "").unwrap_err();
+    assert!(
+        err.contains("[signer] settings apply to signer and combined nodes only"),
+        "{err}"
+    );
+    // An empty block on an edge changes nothing and is not refused.
+    parse("edge", "[signer]\n", "").unwrap();
+
+    let err = parse("signer", "[signer]\non_foreign_signer = \"stall\"\n", "").unwrap_err();
+    assert!(err.contains("needs gossip"), "{err}");
+
+    for bad in ["Stall", "stop", ""] {
+        let err = parse(
+            "signer",
+            &format!("[signer]\non_foreign_signer = \"{bad}\"\n"),
+            gossip,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains(&format!("invalid signer.on_foreign_signer \"{bad}\""))
+                && err.contains("expected one of: alert, stall"),
+            "{bad:?}: {err}"
+        );
+    }
+    let err = parse("signer", "[signer]\nstandbye = true\n", "").unwrap_err();
+    assert!(err.contains("standbye"), "{err}");
+}

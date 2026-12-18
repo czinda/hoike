@@ -347,7 +347,21 @@ async fn run_server(config_path: PathBuf) {
     // In signing modes, run an initial signing pass before loading bundles so
     // there's something to serve immediately (combined) or a fresh generation
     // on disk (signer).
-    if let Some(sources) = persistent_sources.as_ref() {
+    if config.signer.standby && persistent_sources.is_some() {
+        // A standby signs nothing, at startup included: the generation it
+        // serves and numbers from is whatever the active signer delivered to
+        // its bundle directory.
+        warn!(
+            mode = config.server.mode.as_str(),
+            "signer.standby is set: no generation is produced until \
+             POST /api/admin/signer/activate"
+        );
+        hoike_server::obs::audit!(
+            event = "signer_standby",
+            trigger = "startup",
+            "signer started in standby"
+        );
+    } else if let Some(sources) = persistent_sources.as_ref() {
         info!(
             mode = config.server.mode.as_str(),
             "running initial bundle production"
@@ -400,6 +414,15 @@ async fn run_server(config_path: PathBuf) {
                 "initial bundle load failed"
             );
             eprintln!("Failed to initialize responder: {e}");
+            if config.signer.standby {
+                eprintln!(
+                    "signer.standby is set, so this node produced no generation of its own. \
+                     A standby starts from the active signer's current bundle: install it \
+                     with `hoike import --bundle <file> --ca <label> --config {}` (or \
+                     deliver it to the bundle directory) and start again.",
+                    config_path.display()
+                );
+            }
             std::process::exit(1);
         });
 
@@ -415,9 +438,7 @@ async fn run_server(config_path: PathBuf) {
     // Attach the shared signing context (holds the persistent sources behind a
     // mutex) so the admin API and the background loop serialize on one lock.
     if let Some(sources) = persistent_sources {
-        let ctx = hoike_server::SignerContext {
-            sources: tokio::sync::Mutex::new(sources),
-        };
+        let ctx = hoike_server::SignerContext::from_config(sources, &config.signer);
         app_state = app_state.with_signer_context(ctx);
     }
 
@@ -480,6 +501,7 @@ async fn run_server(config_path: PathBuf) {
             // table so the fleet view can attribute epochs to nodes and
             // compute per-node staleness.
             let consumer_node = gossip_node.clone();
+            let consumer_state = app_state.clone();
             tokio::spawn(async move {
                 while let Some(msg) = msg_rx.recv().await {
                     match &msg {
@@ -498,6 +520,9 @@ async fn run_server(config_path: PathBuf) {
                                 "received generation announcement"
                             );
                             consumer_node.record_generation(&msg).await;
+                            // On a signer: is this another signer producing
+                            // for one of this node's own CAs?
+                            hoike_server::weigh_generation_announcement(&consumer_state, &msg);
                             // Bundle pull-on-announce is future work: fetch
                             // from bundle_url, verify anti-rollback, then
                             // swap into the router via responder.reload().
@@ -530,6 +555,13 @@ async fn run_server(config_path: PathBuf) {
             let signer_state = app_state.clone();
             let signer_config = config.clone();
             let signer_gossip = app_state.gossip.clone();
+            if ctx.control.is_standby() {
+                let follower_state = app_state.clone();
+                let follower_ctx = ctx.clone();
+                tokio::spawn(async move {
+                    follow_bundles_in_standby(follower_state, follower_ctx).await;
+                });
+            }
             tokio::spawn(async move {
                 run_signer_loop(signer_state, signer_config, ctx, signer_gossip).await;
             });
@@ -543,11 +575,7 @@ async fn run_server(config_path: PathBuf) {
         // checks and is a no-op-safe swap when nothing changed.
         let edge_state = app_state.responder.clone();
         tokio::spawn(async move {
-            let interval = std::env::var("HOIKE_RELOAD_INTERVAL_SECS")
-                .ok()
-                .and_then(|v| v.parse::<u64>().ok())
-                .filter(|v| *v > 0)
-                .unwrap_or(15);
+            let interval = reload_interval_secs();
             loop {
                 tokio::time::sleep(std::time::Duration::from_secs(interval)).await;
                 if let Err(e) = edge_state.reload() {
@@ -882,6 +910,67 @@ async fn rotation_check_pass(
     }
 }
 
+/// How often a node that does not sign re-reads its bundle directory.
+fn reload_interval_secs() -> u64 {
+    std::env::var("HOIKE_RELOAD_INTERVAL_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(15)
+}
+
+/// A standby signer follows the active one the way an edge does: it re-reads
+/// its bundle directory on an interval, with the same admission checks. Its
+/// state store therefore records each generation the active signer delivers,
+/// and the first epoch it signs after activation follows the last of them.
+/// Ends at activation — from then on this node writes the directory itself.
+/// Runs under the signing-context lock, so a reload and an activation never
+/// interleave.
+async fn follow_bundles_in_standby(
+    state: hoike_server::AppState,
+    ctx: Arc<hoike_server::SignerContext>,
+) {
+    let interval = reload_interval_secs();
+    info!(
+        interval_secs = interval,
+        "standby: following the bundle directory"
+    );
+    loop {
+        tokio::time::sleep(std::time::Duration::from_secs(interval)).await;
+        let _sources = ctx.sources.lock().await;
+        if !ctx.control.is_standby() {
+            info!("standby ended: this node signs its own generations now");
+            return;
+        }
+        if let Err(e) = state.responder.reload() {
+            hoike_server::obs::record_bundle_load_failure(
+                "all",
+                hoike_server::obs::load_failure_reason(&e),
+            );
+            warn!(error = %e, "standby bundle reload failed; keeping the previous generation");
+        }
+    }
+}
+
+/// Whether a signing pass may start. Logs why not, once per state change.
+fn signer_may_sign(ctx: &hoike_server::SignerContext, held: &mut Option<&'static str>) -> bool {
+    match ctx.control.hold() {
+        None => {
+            if held.take().is_some() {
+                info!("signer loop: signing resumed");
+            }
+            true
+        }
+        Some(hold) => {
+            if *held != Some(hold.as_str()) {
+                warn!(state = hold.as_str(), "signer loop: not signing — {hold}");
+                *held = Some(hold.as_str());
+            }
+            false
+        }
+    }
+}
+
 async fn run_signer_loop(
     state: hoike_server::AppState,
     config: hoike_core::Config,
@@ -920,6 +1009,9 @@ async fn run_signer_loop(
         }
     }
 
+    // The hold (standby or stalled) last logged, so it is logged on change.
+    let mut held: Option<&'static str> = None;
+
     loop {
         let sleep_secs = schedule.next_sleep();
         tokio::time::sleep(std::time::Duration::from_secs(sleep_secs)).await;
@@ -932,7 +1024,7 @@ async fn run_signer_loop(
             if !wake.rotation_due.is_empty() {
                 rotation_check_pass(&state, &config, &ctx, &wake.rotation_due).await;
             }
-            if wake.urgent {
+            if wake.urgent && signer_may_sign(&ctx, &mut held) {
                 urgent_revocation_pass(&state, &config, &ctx, &gossip, &mut known_revoked).await;
             }
             continue;
@@ -940,6 +1032,11 @@ async fn run_signer_loop(
 
         // Serialize key rotation and generation against on-demand management.
         let sources = ctx.sources.lock().await;
+        // Checked under the lock: an activation that is in progress has
+        // finished, and its reload of the bundle directory with it.
+        if !signer_may_sign(&ctx, &mut held) {
+            continue;
+        }
         let mut material_ready = true;
         for ca in &config.ca {
             match prepare_signer_material(ca, &config.crypto).await {
@@ -1049,6 +1146,9 @@ async fn urgent_revocation_pass(
     known_revoked: &mut std::collections::HashMap<String, std::collections::BTreeSet<Vec<u8>>>,
 ) {
     let sources = ctx.sources.lock().await;
+    if ctx.control.hold().is_some() {
+        return;
+    }
     for ca in &config.ca {
         if !(ca.urgent_revocation && ca.source.is_some()) {
             continue;
@@ -1687,6 +1787,7 @@ fn run_check(config_path: PathBuf, online: bool) {
     check_seal_keys(&config);
     check_signing_material(&config);
     check_crl_urls(&config, online);
+    check_signer_roles(&config);
 
     // ── Transport / Trusted Channels (NIAP PPCA v2.1) ──
     // Surface cleartext management and inter-component channels. The OCSP data
@@ -1802,6 +1903,51 @@ fn check_pkcs11_keys(config: &hoike_core::Config) {
 /// signer that has not run yet has none. Online, a CRL that cannot be fetched
 /// or does not verify is a failure. Nothing is written either way: the cache
 /// belongs to the running signer.
+/// Report how this node behaves as one of several signer hosts.
+fn check_signer_roles(config: &hoike_core::Config) {
+    if !config.needs_signing() {
+        return;
+    }
+    let signer = &config.signer;
+    let gossip = config.gossip.as_ref().is_some_and(|g| g.enabled);
+    println!("\n  Signer role:");
+    if signer.standby {
+        println!(
+            "    Start:     STANDBY — signs nothing until POST /api/admin/signer/activate \
+             (Administrator); follows the bundle directory meanwhile"
+        );
+    } else {
+        println!("    Start:     active — signs at startup and on schedule");
+    }
+    if gossip {
+        println!(
+            "    2nd signer: on_foreign_signer={} — another node's generation for a CA this \
+             node signs is {}",
+            signer.on_foreign_signer,
+            match signer.on_foreign_signer {
+                hoike_core::config::OnForeignSigner::Alert =>
+                    "logged, audited and counted; signing continues",
+                hoike_core::config::OnForeignSigner::Stall =>
+                    "logged, audited and counted, and signing stops until activation",
+            }
+        );
+    } else {
+        println!(
+            "    2nd signer: NOT DETECTED — gossip is off, so this node cannot see another \
+             signer; only one signer host may run per CA"
+        );
+    }
+    if signer.chain_generations {
+        println!(
+            "    Chain:     on — each generation names the one it follows. Readers from \
+             0.3.2 and earlier refuse a chained generation after a missed one: every edge \
+             must be upgraded"
+        );
+    } else {
+        println!("    Chain:     off — generations name no predecessor");
+    }
+}
+
 fn check_crl_urls(config: &hoike_core::Config, online: bool) {
     use hoike_sign::RevocationSource;
     let mut failed = false;
@@ -3276,9 +3422,9 @@ rotation_command = "echo run >> '{0}/runs' && cp '{0}/renewed.der' '{0}/active.d
         let responder = hoike_core::ResponderState::load(config.clone(), guard).unwrap();
         let state = hoike_server::AppState::new(responder, config.clone())
             .unwrap()
-            .with_signer_context(hoike_server::SignerContext {
-                sources: tokio::sync::Mutex::new(hoike_sign::PersistentSources::new()),
-            });
+            .with_signer_context(hoike_server::SignerContext::new(
+                hoike_sign::PersistentSources::new(),
+            ));
         let ctx = state.signer.clone().unwrap();
         let bundle_before = std::fs::read(d.join("bundles/test.ahu")).unwrap();
 

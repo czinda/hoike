@@ -287,9 +287,9 @@ area = "Fleet"
 title = "Signer exclusion and failover"
 implemented = "0.2.0"
 qualified = "no"
-evidence = ["crates/hoike-core/tests/state_lock.rs"]
+evidence = ["crates/hoike-core/tests/state_lock.rs", "crates/hoike-cli/tests/signer_failover.rs", "crates/hoike-server/tests/e2e.rs"]
 tracking = 20
-notes = "A single-host file lock. No election, no fencing; failover is manual and has no written procedure."
+notes = "No election, no lease, no fencing token. Manual active/standby with a written procedure: a standby that signs nothing until activated, a second signer reported (and optionally stalled) when seen over gossip, optional chained generations. Two-process loopback tests; no real outage, and gossip between two signer processes is not exercised."
 
 # ── Management ───────────────────────────────────────────────────────────────
 

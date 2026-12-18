@@ -426,15 +426,25 @@ pub fn sign_ca_scope(
     // Derive epoch from the persisted high-water mark — never from wall-clock
     // time, which can step backward (NTP correction, VM restore) and permanently
     // lock out mirrors.
-    let epoch = {
+    let (epoch, prev_manifest_digest) = {
         let state_db_path = config.storage.state_db.join("state.json");
         let store = hoike_core::StateStore::open(&state_db_path)
             .map_err(|e| format!("state store: {e}"))?;
         let issuer_key_hash_hex = hex::encode(sha2::Sha256::digest(&ca.issuer_key_bytes));
-        store
+        let epoch = store
             .get_high_water(COMBINED_PRODUCER_ID, &issuer_key_hash_hex)
             .unwrap_or(0)
-            .saturating_add(1)
+            .saturating_add(1);
+        // The generation this one follows is the one recorded at the
+        // high-water mark the epoch was derived from — the two are written
+        // as a pair. Chained, an edge holding that generation sees a second
+        // signer as a break in the chain, not only as a same-epoch clash.
+        let prev = config
+            .signer
+            .chain_generations
+            .then(|| store.get_manifest_digest(COMBINED_PRODUCER_ID, &issuer_key_hash_hex))
+            .flatten();
+        (epoch, prev)
     };
 
     // The completeness claim is proven per generation. An
@@ -490,6 +500,7 @@ pub fn sign_ca_scope(
         certid_compat: material.certid_compat,
         completeness,
         archive_cutoff_secs: ca_config.archive_cutoff_secs,
+        prev_manifest_digest,
         ..Default::default()
     };
 

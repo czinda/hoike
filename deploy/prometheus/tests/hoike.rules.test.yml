@@ -416,3 +416,76 @@ tests:
                 one has been fetched. Once it passes, signing passes for this CA
                 fail and the responder serves its last generation until that
                 expires too.
+
+  # ────────────────────────────────────────────────────────────────
+  - interval: 1m
+    name: a second signer pages at once, a stalled signer pages, and a fleet with only standbys warns
+    input_series:
+      # Signer A sees signer B's generation at minute 30 and stalls.
+      - series: 'hoike_signer_foreign_generation_total{ca="issuing",instance="a"}'
+        values: '0x29 1x60'
+      - series: 'hoike_signer_state{state="active",instance="a"}'
+        values: '1x29 0x60'
+      - series: 'hoike_signer_state{state="stalled",instance="a"}'
+        values: '0x29 1x60'
+      - series: 'hoike_signer_state{state="standby",instance="a"}'
+        values: '0x90'
+      # The standby stays a standby throughout.
+      - series: 'hoike_signer_state{state="active",instance="s"}'
+        values: '0x90'
+      - series: 'hoike_signer_state{state="stalled",instance="s"}'
+        values: '0x90'
+      - series: 'hoike_signer_state{state="standby",instance="s"}'
+        values: '1x90'
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: HoikeForeignSignerSeen
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: HoikeNoActiveSigner
+        exp_alerts: []
+      # The sighting itself, with no hold.
+      - eval_time: 30m
+        alertname: HoikeForeignSignerSeen
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              ca: issuing
+            exp_annotations:
+              summary: "a second signer is producing for CA issuing"
+              description: >-
+                A signer for CA issuing received another node's generation
+                announcement that is ahead of, or forked from, its own. Only one
+                signer may be active per CA. Find both nodes in the
+                `foreign_signer_seen` audit events and `GET /api/admin/signer`,
+                stop one, and follow the runbook section "Signer failover".
+      - eval_time: 32m
+        alertname: HoikeSignerStalled
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              state: stalled
+              instance: a
+            exp_annotations:
+              summary: "a hoike signer has stopped signing after seeing a second signer"
+              description: >-
+                This signer runs with `signer.on_foreign_signer = "stall"` and saw
+                another node's generation for one of its CAs. It serves the
+                generation it has and signs nothing until an administrator calls
+                `POST /api/admin/signer/activate`. Decide which signer is the
+                active one first.
+      # Fifteen minutes with nobody signing.
+      - eval_time: 40m
+        alertname: HoikeNoActiveSigner
+        exp_alerts: []
+      - eval_time: 46m
+        alertname: HoikeNoActiveSigner
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+            exp_annotations:
+              summary: "no hoike signer is active"
+              description: >-
+                Every signer Prometheus scrapes is in standby or stalled, so no new
+                generation is being produced. If the active signer is down, follow
+                the runbook section "Signer failover" and activate the standby.

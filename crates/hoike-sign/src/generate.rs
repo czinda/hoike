@@ -32,6 +32,10 @@ pub struct GenerationConfig {
     /// 1 = one signature per certificate (default).
     /// >1 = batch N certificates under one signature, amortizing signature cost.
     pub bucket_size: usize,
+    /// Digest of the manifest this generation follows, written to
+    /// `continuity.prev_manifest_digest`. `None` leaves the generation
+    /// unchained.
+    pub prev_manifest_digest: Option<[u8; 32]>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,6 +72,7 @@ impl Default for GenerationConfig {
             completeness: Completeness::Partial,
             archive_cutoff_secs: 0,
             bucket_size: 1,
+            prev_manifest_digest: None,
         }
     }
 }
@@ -181,7 +186,7 @@ where
         },
         entry_count: 0,
         continuity: Continuity {
-            prev_manifest_digest: None,
+            prev_manifest_digest: config.prev_manifest_digest,
             base_manifest_digest: None,
             chain_length: 0,
         },
@@ -367,7 +372,7 @@ where
         },
         entry_count: 0,
         continuity: Continuity {
-            prev_manifest_digest: None,
+            prev_manifest_digest: config.prev_manifest_digest,
             base_manifest_digest: None,
             chain_length: 0,
         },

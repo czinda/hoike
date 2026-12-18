@@ -36,6 +36,30 @@ pub struct LiveSignerState {
 /// `{label}.ahu` writes never interleave.
 pub struct SignerContext {
     pub sources: Mutex<hoike_sign::PersistentSources>,
+    /// Whether this node may sign right now. Every signing path reads it
+    /// after taking `sources`, and activation changes it under `sources`, so
+    /// activation never lands in the middle of a pass. A stall can: the pass
+    /// already running finishes, the next one does not start.
+    pub control: crate::signer_control::SignerControl,
+}
+
+impl SignerContext {
+    /// A context for an active signer that reports a second signer and
+    /// keeps signing.
+    pub fn new(sources: hoike_sign::PersistentSources) -> Self {
+        Self::from_config(sources, &hoike_core::config::SignerConfig::default())
+    }
+
+    /// A context whose starting state comes from the `[signer]` block.
+    pub fn from_config(
+        sources: hoike_sign::PersistentSources,
+        signer: &hoike_core::config::SignerConfig,
+    ) -> Self {
+        SignerContext {
+            sources: Mutex::new(sources),
+            control: crate::signer_control::SignerControl::new(signer),
+        }
+    }
 }
 
 pub struct AdminState {

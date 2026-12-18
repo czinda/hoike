@@ -12,6 +12,94 @@ pub struct Config {
     /// Cryptographic policy. Omitted means the `compatibility` profile.
     #[serde(default)]
     pub crypto: CryptoConfig,
+    /// How this node behaves as one of several signers. Omitted means an
+    /// active signer that reports a second signer and keeps signing.
+    #[serde(default)]
+    pub signer: SignerConfig,
+}
+
+/// `[signer]` — settings for running more than one signer host for a CA.
+///
+/// hoike has no election: one signer is active because an operator made it
+/// so. These settings make the other one a real state (`standby`), make a
+/// second active signer visible (`on_foreign_signer`), and let edges see a
+/// fork in the generation chain (`chain_generations`).
+#[derive(Debug, Deserialize, Clone, Default, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SignerConfig {
+    /// Start without signing. The node loads and checks everything a signing
+    /// pass needs, follows the bundles delivered to its bundle directory, and
+    /// signs nothing until `POST /api/admin/signer/activate` or a restart
+    /// without this setting.
+    #[serde(default)]
+    pub standby: bool,
+    /// What to do when another node announces a generation for a CA this
+    /// node signs.
+    #[serde(default)]
+    pub on_foreign_signer: OnForeignSigner,
+    /// Put the digest of the previous generation's manifest in every
+    /// generation. Readers from 0.3.2 and earlier refuse a chained generation
+    /// that does not directly follow the one they hold, so every edge is
+    /// upgraded before this is switched on.
+    #[serde(default)]
+    pub chain_generations: bool,
+}
+
+/// What a signer does when it sees another signer's generation for one of its
+/// own CAs. A closed set, like `ServerMode`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OnForeignSigner {
+    /// Log, write an audit event, count it, and keep signing.
+    #[default]
+    Alert,
+    /// The same, and stop signing until an operator activates this node
+    /// again: a stall rather than a fork.
+    Stall,
+}
+
+impl OnForeignSigner {
+    /// Every accepted spelling, in documentation order.
+    pub const NAMES: [&'static str; 2] = ["alert", "stall"];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            OnForeignSigner::Alert => "alert",
+            OnForeignSigner::Stall => "stall",
+        }
+    }
+
+    /// Exact lowercase match only.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "alert" => Some(OnForeignSigner::Alert),
+            "stall" => Some(OnForeignSigner::Stall),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for OnForeignSigner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl serde::Serialize for OnForeignSigner {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for OnForeignSigner {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = String::deserialize(deserializer)?;
+        OnForeignSigner::parse(&value).ok_or_else(|| {
+            serde::de::Error::custom(format!(
+                "invalid signer.on_foreign_signer \"{value}\" — expected one of: {} (exact lowercase)",
+                OnForeignSigner::NAMES.join(", ")
+            ))
+        })
+    }
 }
 
 /// `[crypto]` — administrator cryptographic policy, enforced by the signer
@@ -963,6 +1051,21 @@ impl Config {
     }
 
     pub fn validate_for_mode(&self) -> crate::error::Result<()> {
+        if self.signer != SignerConfig::default() && !self.server.mode.signs() {
+            return Err(crate::error::CoreError::Config(format!(
+                "[signer] settings apply to signer and combined nodes only (server.mode is \"{}\")",
+                self.server.mode
+            )));
+        }
+        if self.signer.on_foreign_signer == OnForeignSigner::Stall
+            && !self.gossip.as_ref().is_some_and(|g| g.enabled)
+        {
+            return Err(crate::error::CoreError::Config(
+                "signer.on_foreign_signer = \"stall\" needs gossip: another signer is seen \
+                 only through its generation announcements"
+                    .into(),
+            ));
+        }
         if let Some(g) = self.gossip.as_ref() {
             if !g.peer_keys.is_empty() {
                 return Err(crate::error::CoreError::Config("replace gossip.peer_keys with peer_identities mapping node names to public-key files".into()));

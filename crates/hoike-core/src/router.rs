@@ -366,6 +366,20 @@ impl ResponderState {
         out
     }
 
+    /// The generation recorded for one scope: its epoch and manifest digest.
+    /// `None` when this node has never admitted a bundle for the scope.
+    pub fn generation_mark(
+        &self,
+        producer_id: &str,
+        issuer_key_hash_hex: &str,
+    ) -> Option<(u64, [u8; 32])> {
+        let store = self.state_store.lock().ok()?;
+        Some((
+            store.get_high_water(producer_id, issuer_key_hash_hex)?,
+            store.get_manifest_digest(producer_id, issuer_key_hash_hex)?,
+        ))
+    }
+
     /// Hot-reload all bundles from disk with anti-rollback checks.
     pub fn reload(&self) -> Result<()> {
         let mut store = self

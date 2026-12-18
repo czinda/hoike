@@ -76,6 +76,7 @@ fn build_conformance_bundle() -> (Vec<u8>, Vec<u8>) {
         completeness: ahu::Completeness::AuthoritativeComplete,
         archive_cutoff_secs: 0,
         bucket_size: 1,
+        prev_manifest_digest: None,
     };
 
     let key = signing_key();

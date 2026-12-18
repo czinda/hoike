@@ -44,6 +44,13 @@ pub async fn sign_ca(
     // Lock the shared signing mutex so on-demand signing and the background loop
     // never interleave epoch derivation (from the state store) with `.ahu` writes.
     let sources = ctx.sources.lock().await;
+    if let Some(hold) = ctx.control.hold() {
+        return (
+            axum::http::StatusCode::CONFLICT,
+            Json(serde_json::json!({"detail": hold.to_string(), "signer_state": hold.as_str()})),
+        )
+            .into_response();
+    }
     let gen_start = std::time::Instant::now();
     let signed = match hoike_sign::sign_and_write_scope(&state.admin.config, &sources, ca_config) {
         Ok(signed) => signed,
@@ -134,6 +141,13 @@ pub async fn sign_all(State(state): State<AppState>, auth: Authenticated) -> imp
     };
 
     let sources = ctx.sources.lock().await;
+    if let Some(hold) = ctx.control.hold() {
+        return (
+            axum::http::StatusCode::CONFLICT,
+            Json(serde_json::json!({"detail": hold.to_string(), "signer_state": hold.as_str()})),
+        )
+            .into_response();
+    }
     let gen_start = std::time::Instant::now();
     let signed = match hoike_sign::sign_and_write_all(&state.admin.config, &sources) {
         Ok(signed) => signed,

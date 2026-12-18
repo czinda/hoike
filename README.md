@@ -362,6 +362,11 @@ listen = "0.0.0.0:2560"
 max_request = 8192
 # multi_certid = "first"   # or "reject": malformedRequest for more than one CertID
 
+# [signer]                      # signer and combined nodes only
+# standby = false               # true: sign nothing until POST /api/admin/signer/activate
+# on_foreign_signer = "alert"   # or "stall": stop signing when another signer is seen (needs gossip)
+# chain_generations = false     # true: each generation names its predecessor; upgrade every edge first
+
 [storage]
 bundle_dir = "/var/lib/hoike/bundles"
 state_db = "/var/lib/hoike/state"
@@ -950,7 +955,7 @@ are in [`docs/delivery-plans/`](docs/delivery-plans/README.md).
 | Sources | SQL issuance mirror: PostgreSQL | 0.3.0 | **Partly** | Live servers in CI, cleartext and TLS with a pinned CA. Managed and clustered databases untested. Evidence: CI: sql-mirrors (PostgreSQL 14, 17); `docs/qualification/sql-mirrors.md`. | [#25](https://github.com/czinda/hoike/issues/25) |
 | Sources | SQL issuance mirror: MariaDB | 0.3.0 | **Partly** | Live servers in CI, cleartext and TLS. The client also trusts public web roots, not only the pinned CA. Evidence: CI: sql-mirrors (MariaDB 10.11, 11.4); `docs/qualification/sql-mirrors.md`. | [#25](https://github.com/czinda/hoike/issues/25) |
 | Fleet | Gossip membership, signed generation announcements, fleet view | 0.2.0 | **No** | Loopback tests. An announcement is recorded; nothing is fetched. Channel not encrypted. Evidence: `crates/hoike-server/tests/gossip_announcements.rs`; `crates/hoike-cli/tests/gossip_startup.rs`. | [#21](https://github.com/czinda/hoike/issues/21) |
-| Fleet | Signer exclusion and failover | 0.2.0 | **No** | A single-host file lock. No election, no fencing; failover is manual and has no written procedure. Evidence: `crates/hoike-core/tests/state_lock.rs`. | [#20](https://github.com/czinda/hoike/issues/20) |
+| Fleet | Signer exclusion and failover | 0.2.0 | **No** | No election, no lease, no fencing token. Manual active/standby with a written procedure: a standby that signs nothing until activated, a second signer reported (and optionally stalled) when seen over gossip, optional chained generations. Two-process loopback tests; no real outage, and gossip between two signer processes is not exercised. Evidence: `crates/hoike-core/tests/state_lock.rs`; `crates/hoike-cli/tests/signer_failover.rs`; `crates/hoike-server/tests/e2e.rs`. | [#20](https://github.com/czinda/hoike/issues/20) |
 | Management | Admin API: status, on-demand signing, bundle tooling, serials queries | 0.3.0 | **No** | In-process tests only. No external tool has driven it in any gate. Evidence: `crates/hoike-server/tests/serials_api.rs`; `crates/hoike-server/tests/e2e.rs`. |  |
 | Management | Web UI | 0.3.0 | **Partly** | Unit tests for the API client, session and role gating and three pages; a Chromium smoke of login, every page, a signing pass and viewer refusal. No accessibility audit, no upload-page tests, one browser. Evidence: `webui/src/App.test.tsx`; `webui/e2e/smoke.mjs`; `crates/hoike-server/tests/admin_headers.rs`; CI: check; CI: webui. | [#32](https://github.com/czinda/hoike/issues/32) |
 | Management | Prometheus metrics, alert rules, audit log | 0.3.0 | **Partly** | Alert rules are unit-tested with promtool. No Prometheus has scraped a deployment in any gate. Evidence: `deploy/prometheus/tests/hoike.rules.test.yml`; CI: deploy-assets. |  |
@@ -1031,9 +1036,18 @@ changes, regression evidence, migration requirements, and remaining release gate
   notice. The design's `[--full|--delta]` CLI and "full and delta generations"
   milestone describe an intent, not shipped behaviour.
 - **No signer election** — one active signer per CA is an operational
-  convention, not an enforced one. There is no lease, fencing token or
-  automatic failover; the `.writer.lock` below bounds writers on one host
-  only. Signer failover is a manual procedure.
+  convention. There is no lease, fencing token or automatic failover; the
+  `.writer.lock` below bounds writers on one host only. What exists is a
+  manual active/standby: `signer.standby = true` holds a second signer host
+  ready without signing, `POST /api/admin/signer/activate` (Administrator)
+  starts it, a signer that sees another signer's generation over gossip
+  reports it (`foreign_signer_seen`, `hoike_signer_foreign_generation_total`)
+  and with `signer.on_foreign_signer = "stall"` stops signing, and
+  `signer.chain_generations = true` lets edges refuse a forked next epoch.
+  Proving the old signer is stopped is the operator's step, nothing checks
+  it, and without gossip between the signers a second one is noticed only
+  when an edge refuses its bundle. The procedure is in
+  [`docs/operations.md`](docs/operations.md) §5.
 - **CRL by URL: limits** — `[ca.source] type = "crl"` takes `path` or `url`.
   The fetcher ignores proxy environment variables and has no proxy setting,
   trusts the public web roots for `https://` unless `ca_cert` is set, follows

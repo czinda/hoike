@@ -146,6 +146,15 @@ mod imp {
             .increment(0);
         }
         describe_counter!(
+            "hoike_signer_foreign_generation_total",
+            "Generations announced by another node for a CA this node signs, \
+             ahead of or forked from this node's own, by CA"
+        );
+        describe_gauge!(
+            "hoike_signer_state",
+            "1 for the state this signer is in (active|standby|stalled), 0 for the others"
+        );
+        describe_counter!(
             "hoike_crl_fetch_total",
             "Fetch attempts for a CRL source configured by URL, by CA and result \
              (fetched|not_modified|error|rejected|replayed)"
@@ -172,6 +181,28 @@ mod imp {
             "status" => status,
         )
         .increment(1);
+    }
+
+    pub fn record_foreign_signer(ca: &str) {
+        metrics::counter!("hoike_signer_foreign_generation_total", "ca" => ca.to_string())
+            .increment(1);
+    }
+
+    /// Export the signer's state, and the foreign-signer counter at zero for
+    /// every CA this node signs so a first sighting is an increase. Called on
+    /// each scrape.
+    pub fn update_signer_state(state: &'static str, signed_cas: &[String]) {
+        for name in ["active", "standby", "stalled"] {
+            metrics::gauge!("hoike_signer_state", "state" => name).set(if name == state {
+                1.0
+            } else {
+                0.0
+            });
+        }
+        for ca in signed_cas {
+            metrics::counter!("hoike_signer_foreign_generation_total", "ca" => ca.clone())
+                .increment(0);
+        }
     }
 
     pub fn record_multi_certid(ca: &str, handling: &'static str) {
@@ -346,6 +377,10 @@ mod imp {
     pub fn record_request(_ca: &str, _method: &'static str, _status: &'static str) {}
     #[inline]
     pub fn record_multi_certid(_ca: &str, _handling: &'static str) {}
+    #[inline]
+    pub fn record_foreign_signer(_ca: &str) {}
+    #[inline]
+    pub fn update_signer_state(_state: &'static str, _signed_cas: &[String]) {}
 
     pub fn record_request_duration(_ca: &str, _seconds: f64) {}
     #[inline]

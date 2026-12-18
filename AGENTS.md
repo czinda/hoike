@@ -169,6 +169,21 @@ cargo run --bin hoike -- query --url http://localhost:2560 --serial 0A --issuer-
   interrupted initial refresh self-heals from degraded meta), with UUID deletion/present
   handling and positive issuance after successful complete refresh. Legacy cookie-only
   checkpoint files require reconstruction.
+- **Signer standby and foreign-signer detection (C4 phase A)**: `[signer]` block
+  (`hoike_core::config::SignerConfig`; `on_foreign_signer` is the closed enum
+  `OnForeignSigner`). Runtime state is `hoike_server::signer_control::SignerControl` on
+  `SignerContext.control`: every signing path (signer loop, urgent pass, admin
+  `sign/*`) takes `ctx.sources` and then checks `control.hold()` — a new signing path
+  must do the same. A standby skips the startup pass and runs
+  `follow_bundles_in_standby` (edge-style reload poll) until
+  `POST /api/admin/signer/activate` (Administrator; refuses while
+  `behind_the_fleet`, `force` overrides). `hoike_server::weigh_generation_announcement`
+  turns a gossip `GenerationAnnouncement` from another node for a signed CA — ahead of
+  or forked from `ResponderState::generation_mark` — into `foreign_signer_seen` and,
+  under `stall`, a hold. `signer.chain_generations` sets `prev_manifest_digest` from
+  the state store in `sign_ca_scope`; `StateStore::check_continuity` lets a *full*
+  bundle more than one epoch ahead skip the link (deltas never). Construct contexts
+  with `SignerContext::new` / `from_config`, not a struct literal.
 - **On-demand signing endpoint**: `POST /api/admin/sign/{label}` and `/api/admin/sign/all`
   produce a bundle and hot-reload it, sharing the background loop's `SignerContext`
   mutex so epoch derivation and `.ahu` writes never race. Orchestration lives in
@@ -265,6 +280,9 @@ cargo run --bin hoike -- query --url http://localhost:2560 --serial 0A --issuer-
   *encrypted*, and foca's SWIM liveness traffic (pings/acks) is not authenticated. Signing
   covers the trust-bearing broadcasts (design §6.3); channel encryption is the remaining
   surface.
+- **Signer election / lease / fencing (C4 phase B)**: none. Active/standby is manual
+  (runbook §5); nothing proves the old signer is stopped, and no token reaches the
+  edge. The lease on the SQL backends is the planned next step.
 - **Gossip bundle pull-on-announce**: Receiving a `GenerationAnnouncement` records it in
   the generation table but does not yet fetch/verify/swap the peer's bundle.
 - **SQL mirror TLS remainder**: the MariaDB client cannot be limited to the pinned CA

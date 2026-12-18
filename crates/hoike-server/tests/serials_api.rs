@@ -208,9 +208,7 @@ path = '{dir}/test.crl'
         let store = Arc::new(Store::open_sqlite(&dir.path().join("mirror.sqlite")).unwrap());
         let mut sources = PersistentSources::new();
         sources.insert_mirror(ca_label.to_string(), store.clone());
-        app_state = app_state.with_signer_context(hoike_server::SignerContext {
-            sources: tokio::sync::Mutex::new(sources),
-        });
+        app_state = app_state.with_signer_context(hoike_server::SignerContext::new(sources));
         Some(store)
     } else {
         None

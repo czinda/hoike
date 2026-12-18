@@ -53,6 +53,16 @@ these can stop a node or a script that ran on 0.3.2** — a mistyped
   runs when it is due. The setting used to be parsed and ignored, so the
   cadence was `batch_interval`. `hoike check` prints the resulting cadence.
 
+### Changed
+
+- **A chained full bundle may skip generations.** A full bundle that names a
+  predecessor (`prev_manifest_digest`) and is more than one epoch above the
+  reader's high-water mark is admitted on its epoch and seal; until now any
+  full bundle whose predecessor was not the recorded generation was refused
+  as a fork. A full bundle at the next epoch, and every delta, is still held
+  to the link. Only `ahu apply` output carried a link on a full bundle before
+  this release. `ahu-format-spec.md` §3 step 5 says the same.
+
 ### Security
 
 - The container image's base, `gcr.io/distroless/cc-debian13`, carries
@@ -65,6 +75,29 @@ these can stop a node or a script that ran on 0.3.2** — a mistyped
 
 ### Added
 
+- **A standby signer, and a written failover**
+  ([#20](https://github.com/czinda/hoike/issues/20), phase A). A new
+  `[signer]` block for signer and combined nodes. `standby = true` starts a
+  node that loads and checks all its signing material, follows the bundles
+  delivered to its bundle directory, and signs nothing — at startup, on
+  schedule, on a new revocation or on demand — until an Administrator calls
+  `POST /api/admin/signer/activate`. Activation is refused while another node
+  has announced a generation the standby does not hold (`{"force": true}`
+  overrides). `GET /api/admin/signer` reports the state. A signer that
+  receives another node's generation announcement for a CA it signs, ahead of
+  or forked from its own, writes the audit event `foreign_signer_seen` and
+  counts it in `hoike_signer_foreign_generation_total{ca}`;
+  `on_foreign_signer = "stall"` (needs gossip) also stops it signing until it
+  is activated again. New gauge `hoike_signer_state{state}`; alerts
+  `HoikeForeignSignerSeen`, `HoikeSignerStalled` and `HoikeNoActiveSigner`;
+  `hoike check` prints the signer role. The procedure is `docs/operations.md`
+  §5, "Signer failover". There is still no election and no lease: proving
+  the old signer is stopped is the operator's step.
+- **Chained generations** (`signer.chain_generations = true`, off by
+  default). Each generation carries the digest of the manifest it follows, so
+  an edge refuses a next-epoch generation built on a different predecessor.
+  **Upgrade every edge before switching it on**: readers from 0.3.2 and
+  earlier refuse every chained generation after one they missed.
 - **A CRL source can be a URL.** `[ca.source] type = "crl"` takes `url`
   instead of `path`, and the signer fetches the CRL itself: conditional
   requests, the last accepted CRL cached under `state_db/crl-cache/`, and

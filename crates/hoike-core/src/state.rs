@@ -299,16 +299,32 @@ impl StateStore {
         Ok(())
     }
 
+    /// Check a bundle's link to the generation recorded for its scopes.
+    ///
+    /// A bundle that names a predecessor (`prev_manifest_digest`) either
+    /// names the generation this store holds, or it does not follow it. For a
+    /// delta that is always a fork: a delta applies to exactly one base. A
+    /// full bundle stands on its own, so a reader that was down for a pass —
+    /// or polls less often than the signer signs — legitimately meets a full
+    /// generation whose predecessor it never saw. That case is told apart by
+    /// the epoch: a signer numbers its generations consecutively, so a full
+    /// bundle at `high_water + 1` whose predecessor is not the recorded
+    /// generation was built on a *different* generation at `high_water` — two
+    /// signers. A full bundle further ahead has skipped generations and is
+    /// admitted on its epoch and seal alone, as an unchained bundle is.
     pub fn check_continuity(&self, bundle: &Bundle) -> Result<()> {
         if let Some(prev_digest) = &bundle.manifest.continuity.prev_manifest_digest {
             let producer_id = &bundle.manifest.producer_id;
+            let full = bundle.manifest.bundle_type == ahu::BundleType::Full;
             for scope in &bundle.manifest.ca_scopes {
                 let ikh = hex::encode(&scope.issuer_key_hash);
                 if let Some(recorded) = self.get_manifest_digest(producer_id, &ikh) {
+                    let high_water = self.get_high_water(producer_id, &ikh);
                     let digest: [u8; 32] = Sha256::digest(&bundle.manifest_bytes).into();
-                    let identical = self.get_high_water(producer_id, &ikh) == Some(scope.epoch)
-                        && digest == recorded;
-                    if !identical && *prev_digest != recorded {
+                    let identical = high_water == Some(scope.epoch) && digest == recorded;
+                    let skipped =
+                        full && high_water.is_some_and(|hw| scope.epoch > hw.saturating_add(1));
+                    if !identical && !skipped && *prev_digest != recorded {
                         return Err(CoreError::ForkDetected {
                             scope: format!("{}:{}", producer_id, &ikh[..16.min(ikh.len())]),
                         });
