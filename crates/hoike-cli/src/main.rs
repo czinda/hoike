@@ -294,7 +294,18 @@ async fn run_server(config_path: PathBuf) {
                     std::process::exit(1);
                 }
             }
-            if let Err(e) = prepare_signer_material(ca).await {
+            if let Err(e) = prepare_signer_material(ca, &config.crypto).await {
+                eprintln!("Signing material preflight failed for {}: {e}", ca.label);
+                std::process::exit(1);
+            }
+            // C18: load and check everything the first pass needs that does
+            // not depend on the revocation source — policy, CertID digests,
+            // signing key, responder certificate, seal pair — through the
+            // loader the pass itself uses, so a configuration error is a
+            // preflight error naming the CA rather than a failed first pass.
+            // After the rotation step above: a renewed certificate is the one
+            // checked.
+            if let Err(e) = hoike_sign::orchestrate::preflight_signer_material(ca, &config.crypto) {
                 eprintln!("Signing material preflight failed for {}: {e}", ca.label);
                 std::process::exit(1);
             }
@@ -597,7 +608,14 @@ async fn serve_listener(
 
 /// Renewal runs before startup and every generation; an invalid replacement
 /// must never reach bundle publication. Valid external renewals need no command.
-async fn prepare_signer_material(ca: &hoike_core::config::CaConfig) -> Result<(), String> {
+///
+/// Live-nonce material is validated under the configured `[crypto]` policy —
+/// the policy the serving signer is loaded with — not the compatibility
+/// default, so this check cannot pass material the real load then refuses.
+async fn prepare_signer_material(
+    ca: &hoike_core::config::CaConfig,
+    crypto: &hoike_core::config::CryptoConfig,
+) -> Result<(), String> {
     if let Some(cert) = hoike_sign::orchestrate::load_responder_cert(ca)? {
         let renew_before = ca
             .key_rotation
@@ -651,7 +669,7 @@ async fn prepare_signer_material(ca: &hoike_core::config::CaConfig) -> Result<()
         }
     }
     if ca.nonce_policy == "live" {
-        load_live_signer(ca)?;
+        load_live_signer(ca, crypto)?;
     }
     Ok(())
 }
@@ -812,7 +830,7 @@ async fn rotation_check_pass(
 ) {
     let _sources = ctx.sources.lock().await;
     for ca in config.ca.iter().filter(|ca| due.contains(&ca.label)) {
-        match prepare_signer_material(ca).await {
+        match prepare_signer_material(ca, &config.crypto).await {
             Ok(()) => {
                 if let Err(e) = state.reload_live_signer(ca) {
                     error!(ca = ca.label, error = %e, "rotation check: live material reload failed");
@@ -885,7 +903,7 @@ async fn run_signer_loop(
         let sources = ctx.sources.lock().await;
         let mut material_ready = true;
         for ca in &config.ca {
-            match prepare_signer_material(ca).await {
+            match prepare_signer_material(ca, &config.crypto).await {
                 Ok(()) => {
                     if let Err(e) = state.reload_live_signer(ca) {
                         error!(ca = ca.label, error = %e, "live material reload failed");
@@ -1011,7 +1029,7 @@ async fn urgent_revocation_pass(
         // Newly-revoked serials detected — produce an off-cycle bundle for this
         // scope. Prepare and reload its signing material first, mirroring the
         // scheduled path, so a bad key/cert preserves the active generation.
-        if let Err(e) = prepare_signer_material(ca).await {
+        if let Err(e) = prepare_signer_material(ca, &config.crypto).await {
             error!(ca = ca.label, error = %e, "urgent: signing material rejected");
             continue;
         }
@@ -1097,8 +1115,9 @@ fn decode_b64_field(
 
 fn load_live_signer(
     ca: &hoike_core::config::CaConfig,
+    crypto: &hoike_core::config::CryptoConfig,
 ) -> std::result::Result<hoike_server::LiveSignerState, String> {
-    hoike_server::LiveSignerState::from_config(ca)
+    hoike_server::LiveSignerState::from_config_with_crypto(ca, crypto)
 }
 
 /// The three values a CertID is built from, however the operator supplied them.
@@ -1625,6 +1644,7 @@ fn run_check(config_path: PathBuf) {
 
     check_pkcs11_keys(&config);
     check_seal_keys(&config);
+    check_signing_material(&config);
 
     // ── Transport / Trusted Channels (NIAP PPCA v2.1) ──
     // Surface cleartext management and inter-component channels. The OCSP data
@@ -1719,6 +1739,59 @@ fn check_pkcs11_keys(config: &hoike_core::Config) {
         {
             eprintln!("    Status:    FAIL — this build has no 'pkcs11' feature");
             failed = true;
+        }
+    }
+    if failed {
+        std::process::exit(1);
+    }
+}
+
+/// Load and check each signing CA's material exactly as a signing pass does
+/// before it touches the revocation source (C18): `[crypto]` policy against
+/// `sig_alg` and `certid_compat`, the signing key (file, PKCS#11 or demo),
+/// the responder certificate against that key, the seal pair, key
+/// separation, and live-nonce material. Any failure exits 1 with the message
+/// the first signing pass would have failed with. Reads keys and, for a
+/// PKCS#11 key, makes one self-test signature; writes nothing and does not
+/// contact the revocation source. Skipped on an edge, which holds no key.
+fn check_signing_material(config: &hoike_core::Config) {
+    if !config.needs_signing() {
+        return;
+    }
+    let mut failed = false;
+    for ca in &config.ca {
+        println!("\n  ── Signing Material ({}) ──", ca.label);
+        match hoike_sign::orchestrate::preflight_signer_material(ca, &config.crypto) {
+            Ok(report) => {
+                println!("    Policy:    {}", report.policy);
+                println!("    sig_alg:   {} — allowed", report.algorithm);
+                println!(
+                    "    Key:       {} — loaded ({} provider)",
+                    report.key_source, report.provider
+                );
+                println!("    CertID:    {} — allowed", report.certid_compat);
+                println!(
+                    "    Responder cert: {}",
+                    if report.responder_cert {
+                        "certifies the signing key"
+                    } else {
+                        "none configured"
+                    }
+                );
+                println!(
+                    "    Live nonce: {}",
+                    if report.live {
+                        "signing material loaded"
+                    } else {
+                        "off"
+                    }
+                );
+                println!("    Status:    OK");
+            }
+            Err(e) => {
+                eprintln!("    Status:    FAIL — {e}");
+                failed = true;
+            }
         }
     }
     if failed {
@@ -2641,17 +2714,86 @@ rotation_command = "cp '{0}/valid.der' '{0}/active.der'"
         )
         .unwrap();
         let config = hoike_core::Config::from_file(&config_path).unwrap();
-        assert!(load_live_signer(&config.ca[0]).is_err());
-        prepare_signer_material(&config.ca[0]).await.unwrap();
+        assert!(load_live_signer(&config.ca[0], &config.crypto).is_err());
+        prepare_signer_material(&config.ca[0], &config.crypto)
+            .await
+            .unwrap();
         assert_eq!(std::fs::read(dir.path().join("active.der")).unwrap(), valid);
-        assert!(load_live_signer(&config.ca[0]).is_ok());
+        assert!(load_live_signer(&config.ca[0], &config.crypto).is_ok());
         let other = p256::ecdsa::SigningKey::from_bytes((&[13u8; 32]).into()).unwrap();
         std::fs::write(
             dir.path().join("key.der"),
             other.to_pkcs8_der().unwrap().as_bytes(),
         )
         .unwrap();
-        assert!(prepare_signer_material(&config.ca[0]).await.is_err());
+        assert!(
+            prepare_signer_material(&config.ca[0], &config.crypto)
+                .await
+                .is_err()
+        );
+    }
+}
+
+/// C18: the material check that guards startup and every pass validates
+/// live-nonce material under the configured `[crypto]` policy. It used to
+/// substitute the compatibility policy, so it passed a key the serving signer
+/// — loaded with the real policy — then refused.
+#[cfg(test)]
+mod live_policy_preflight_tests {
+    use super::*;
+    use p256::pkcs8::EncodePrivateKey;
+
+    #[tokio::test]
+    async fn live_material_is_checked_under_the_configured_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = hoike_sign::demo_ecdsa_p256_key();
+        std::fs::write(
+            dir.path().join("key.der"),
+            key.to_pkcs8_der().unwrap().as_bytes(),
+        )
+        .unwrap();
+        let config = |crypto: &str| {
+            let path = dir.path().join("config.toml");
+            std::fs::write(
+                &path,
+                format!(
+                    r#"
+[server]
+mode = "combined"
+[storage]
+bundle_dir = '{0}'
+{crypto}
+[[ca]]
+label = "test"
+nonce_policy = "live"
+issuer_name_der_b64 = "bmFtZQ=="
+issuer_key_bytes_b64 = "{1}"
+[ca.signing_key]
+type = "file"
+path = '{0}/key.der'
+"#,
+                    dir.path().display(),
+                    {
+                        use base64::Engine;
+                        base64::engine::general_purpose::STANDARD
+                            .encode(key.verifying_key().to_sec1_point(false).as_bytes())
+                    }
+                ),
+            )
+            .unwrap();
+            hoike_core::Config::from_file(&path).unwrap()
+        };
+
+        let allowed = config("");
+        prepare_signer_material(&allowed.ca[0], &allowed.crypto)
+            .await
+            .unwrap();
+
+        let refused = config("[crypto]\nallowed_curves = [\"p384\"]\n");
+        let err = prepare_signer_material(&refused.ca[0], &refused.crypto)
+            .await
+            .unwrap_err();
+        assert!(err.contains("policy") && err.contains("p256"), "{err}");
     }
 }
 

@@ -1015,3 +1015,118 @@ fn check_reports_and_validates_the_seal_key() {
     assert!(!output.status.success());
     assert!(stderr(&output).contains("FAIL"), "{}", stderr(&output));
 }
+
+/// C18: `hoike check` loads a file signing key and applies `[crypto]` policy
+/// to it, as it already did for PKCS#11 keys. Each refused configuration
+/// here used to exit 0 and fail the node's first signing pass.
+#[test]
+fn check_loads_file_signing_keys_and_applies_policy() {
+    let fixture = SignFixture::new();
+    let rsa = SealFiles::write(fixture.dir(), "rsa", &rsa_pkcs8(3072), None);
+    let seal = format!(
+        "seal_key = \"{}\"\nseal_cert = \"{}\"\n",
+        rsa.key(),
+        rsa.cert()
+    );
+    let section = |output: &Output| {
+        let text = format!("{}{}", stdout(output), stderr(output));
+        assert!(
+            text.contains("── Signing Material (test) ──"),
+            "no signing material section in:\n{text}"
+        );
+        text
+    };
+
+    // A valid signer: the section says what was evaluated.
+    let config = check_config(&fixture, "ok", "ecdsa-p256", &fixture.ocsp_key, &seal, "");
+    let text = section(&check(&config));
+    for expected in [
+        "Policy:    compatibility",
+        "sig_alg:   ecdsa-p256 — allowed",
+        &format!("Key:       file {} — loaded", fixture.ocsp_key.display()),
+        "CertID:    dual — allowed",
+        "Responder cert: none configured",
+        "Live nonce: off",
+    ] {
+        assert!(text.contains(expected), "no '{expected}' in:\n{text}");
+    }
+    assert!(!text.contains("Status:    FAIL"), "{text}");
+
+    // A key the policy forbids. The RSA seal satisfies this policy, so the
+    // refusal is the signing key's.
+    let p384_only = "\n[crypto]\nallowed_curves = [\"p384\"]\n";
+    let config = check_config(
+        &fixture,
+        "curve",
+        "ecdsa-p256",
+        &fixture.ocsp_key,
+        &seal,
+        p384_only,
+    );
+    let output = check(&config);
+    let text = section(&output);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert!(
+        text.contains("Status:    FAIL — CA 'test': sig_alg ecdsa-p256: cryptographic policy")
+            && text.contains("forbids the p256 curve"),
+        "{text}"
+    );
+
+    // A key that is not the type sig_alg names.
+    let config = check_config(
+        &fixture,
+        "mismatch",
+        "rsa-pss-sha256",
+        &fixture.ocsp_key,
+        &seal,
+        "",
+    );
+    let output = check(&config);
+    let text = section(&output);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert!(text.contains("key/algorithm mismatch"), "{text}");
+
+    // SHA-1 CertIDs requested under a policy that refuses them.
+    let no_sha1 = "\n[crypto]\nallow_sha1_certid = false\n";
+    let config = check_config(
+        &fixture,
+        "sha1",
+        "ecdsa-p256",
+        &fixture.ocsp_key,
+        &seal,
+        no_sha1,
+    );
+    let output = check(&config);
+    let text = section(&output);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert!(
+        text.contains("forbids SHA-1 CertIDs (use certid_compat = \"sha256\")"),
+        "{text}"
+    );
+
+    // A signing key file that is not there.
+    let missing = fixture.dir().join("no-such-key.p8");
+    let config = check_config(&fixture, "missing", "ecdsa-p256", &missing, &seal, "");
+    let output = check(&config);
+    let text = section(&output);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert!(text.contains("CA 'test': signing key:"), "{text}");
+}
+
+/// An edge holds no key: `hoike check` neither prints the section nor opens
+/// the key file a stray `signing_key` table names.
+#[test]
+fn check_does_not_touch_signing_material_on_an_edge() {
+    let fixture = SignFixture::new();
+    let missing = fixture.dir().join("no-such-key.p8");
+    let config = check_config(&fixture, "edge", "ecdsa-p256", &missing, "", "");
+    let text = fs::read_to_string(&config)
+        .unwrap()
+        .replace("mode = \"signer\"", "mode = \"edge\"");
+    fs::write(&config, text).unwrap();
+    let output = check(&config);
+    let text = format!("{}{}", stdout(&output), stderr(&output));
+    assert!(text.contains("Mode:      edge"), "{text}");
+    assert!(!text.contains("Signing Material"), "{text}");
+    assert!(!text.contains("no-such-key.p8"), "{text}");
+}
