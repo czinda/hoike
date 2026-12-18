@@ -8,6 +8,26 @@ use crate::source::{
     CaIdentity, CertificateStatus, Epoch, RevocationSource, StatusChange, StatusSnapshot,
 };
 
+/// What orders two CRLs of one issuer in time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CrlVersion {
+    pub this_update: u64,
+    pub next_update: Option<u64>,
+    /// `cRLNumber`, big-endian without leading zeros.
+    pub number: Option<Vec<u8>>,
+}
+
+impl CrlVersion {
+    /// Whether this CRL was issued before `other`: by `cRLNumber` when both
+    /// carry one, by `thisUpdate` otherwise.
+    pub fn is_older_than(&self, other: &CrlVersion) -> bool {
+        match (&self.number, &other.number) {
+            (Some(mine), Some(theirs)) => (mine.len(), mine) < (theirs.len(), theirs),
+            _ => self.this_update < other.this_update,
+        }
+    }
+}
+
 pub struct CrlSource {
     crl: CertificateList,
     issuer: Option<x509_cert::Certificate>,
@@ -143,6 +163,43 @@ impl CrlSource {
     pub fn from_pem(pem_text: &str) -> Result<Self> {
         let der_data = pem_to_der(pem_text)?;
         Self::from_der(der_data)
+    }
+
+    /// A CRL in either encoding: PEM when it starts with a `-----BEGIN` line,
+    /// DER otherwise.
+    pub fn from_bytes(data: Vec<u8>) -> Result<Self> {
+        if data.starts_with(b"-----BEGIN") {
+            let pem = String::from_utf8(data)
+                .map_err(|e| SignError::CrlParse(format!("CRL not valid UTF-8: {e}")))?;
+            Self::from_pem(&pem)
+        } else {
+            Self::from_der(data)
+        }
+    }
+
+    /// `thisUpdate`, `nextUpdate` and the `cRLNumber` extension, unauthenticated
+    /// until `snapshot` has accepted the CRL. The number is the big-endian
+    /// integer without leading zeros.
+    pub fn version(&self) -> CrlVersion {
+        let tbs = &self.crl.tbs_cert_list;
+        let number = tbs.crl_extensions.as_ref().and_then(|extensions| {
+            extensions
+                .iter()
+                .find(|ext| ext.extn_id == x509_cert::ext::pkix::CrlNumber::OID)
+                .and_then(|ext| {
+                    x509_cert::ext::pkix::CrlNumber::from_der(ext.extn_value.as_bytes()).ok()
+                })
+                .map(|number| {
+                    let bytes = number.0.as_bytes();
+                    let start = bytes.iter().position(|b| *b != 0).unwrap_or(bytes.len());
+                    bytes[start..].to_vec()
+                })
+        });
+        CrlVersion {
+            this_update: time_to_epoch(tbs.this_update),
+            next_update: tbs.next_update.map(time_to_epoch),
+            number,
+        }
     }
 }
 

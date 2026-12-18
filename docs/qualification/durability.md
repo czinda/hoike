@@ -157,3 +157,14 @@ HOIKE_REQUIRE_STRACE=1 cargo test -p hoike-cli --test power_loss
 `HOIKE_POWER_LOSS_SHOW_CALLS=1` with `--nocapture` prints the recorded calls.
 Without `strace`, or where the container forbids tracing, the power-loss
 tests skip with a note; `HOIKE_REQUIRE_STRACE` turns that into a failure.
+
+### The CRL cache
+
+A CRL source configured by URL writes `crl-cache/<label>.crl` and
+`<label>.json` in the state directory, each through `storage::write_atomic`,
+the CRL first. Neither suite above covers these writes: both drive
+`hoike import`, not the signer. A cache whose two files disagree — the state a
+crash between the two writes leaves — is read as no cache and replaced by the
+next fetch (`a_torn_cache_is_ignored_and_replaced` in
+`crates/hoike-sign/tests/crl_fetch.rs`). Losing the cache loses the memory of
+the newest CRL seen, which is what refuses a replayed older one.

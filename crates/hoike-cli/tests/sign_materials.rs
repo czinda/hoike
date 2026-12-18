@@ -1130,3 +1130,141 @@ fn check_does_not_touch_signing_material_on_an_edge() {
     assert!(!text.contains("Signing Material"), "{text}");
     assert!(!text.contains("no-such-key.p8"), "{text}");
 }
+
+/// A loopback HTTP server that answers every request with `body`, or with
+/// `404` when there is none. Returns its base URL.
+fn serve_crl(body: Option<Vec<u8>>) -> String {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap_or(0) == 1 {
+                head.push(byte[0]);
+            }
+            let (status, body) = match &body {
+                Some(body) => ("200 OK", body.as_slice()),
+                None => ("404 Not Found", &[][..]),
+            };
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(body);
+        }
+    });
+    url
+}
+
+/// C3: `hoike sign --crl-url` fetches the CRL and then treats it exactly as a
+/// file — and `hoike check --online` fetches and verifies the configured URL
+/// without writing a cache.
+#[test]
+fn a_crl_can_be_fetched_from_a_url() {
+    let fixture = SignFixture::new();
+    let good = serve_crl(Some(fs::read(&fixture.crl).unwrap()));
+    let missing = serve_crl(None);
+    let sign = |url: &str| {
+        Command::new(env!("CARGO_BIN_EXE_hoike"))
+            .args(["sign", "--ca", "test", "--crl-url", url, "--issuer"])
+            .arg(&fixture.issuer)
+            .arg("--output")
+            .arg(&fixture.output)
+            .arg("--signing-key")
+            .arg(&fixture.ocsp_key)
+            .arg("--seal-key")
+            .arg(&fixture.seal_key)
+            .arg("--seal-cert")
+            .arg(&fixture.seal_cert)
+            .env_remove("RUST_LOG")
+            .output()
+            .unwrap()
+    };
+
+    let failed = sign(&format!("{missing}/ca.crl"));
+    assert!(!failed.status.success());
+    assert!(stderr(&failed).contains("HTTP 404"), "{}", stderr(&failed));
+    assert!(!fixture.output.exists());
+
+    let signed = sign(&format!("{good}/ca.crl"));
+    assert!(signed.status.success(), "{}", stderr(&signed));
+    assert!(fixture.output.exists());
+
+    // --crl and --crl-url together are refused by the argument parser.
+    let both = Command::new(env!("CARGO_BIN_EXE_hoike"))
+        .args(["sign", "--ca", "test", "--crl-url", &good, "--crl"])
+        .arg(&fixture.crl)
+        .output()
+        .unwrap();
+    assert!(!both.status.success());
+
+    let config = |name: &str, url: &str| {
+        let dir = fixture.dir();
+        let path = dir.join(format!("{name}.toml"));
+        fs::write(
+            &path,
+            format!(
+                r#"
+[server]
+mode = "signer"
+[storage]
+bundle_dir = "{dir}/bundles"
+state_db = "{dir}/state-{name}"
+seal_signer_pins = ["{seal_cert}"]
+[[ca]]
+label = "test"
+seal_key = "{seal_key}"
+seal_cert = "{seal_cert}"
+[ca.source]
+type = "crl"
+url = "{url}/ca.crl"
+issuer_cert = "{issuer}"
+[ca.signing_key]
+type = "file"
+path = "{signing_key}"
+"#,
+                dir = dir.display(),
+                issuer = fixture.issuer.display(),
+                signing_key = fixture.ocsp_key.display(),
+                seal_key = fixture.seal_key.display(),
+                seal_cert = fixture.seal_cert.display(),
+            ),
+        )
+        .unwrap();
+        path
+    };
+    let online = |config: &Path| {
+        Command::new(env!("CARGO_BIN_EXE_hoike"))
+            .args(["check", "--online", "--config", config.to_str().unwrap()])
+            .env("RUST_LOG", "error")
+            .output()
+            .unwrap()
+    };
+
+    // Offline: the URL and the empty cache are reported, nothing is fetched.
+    let reachable = config("reachable", &good);
+    let out = check(&reachable);
+    let text = stdout(&out);
+    assert!(text.contains("CRL by URL (test)"), "{text}");
+    assert!(text.contains("none yet"), "{text}");
+    assert!(text.contains("not attempted"), "{text}");
+
+    let out = online(&reachable);
+    let text = stdout(&out);
+    assert!(
+        text.contains("Fetch:     OK — verified"),
+        "{text}\n{}",
+        stderr(&out)
+    );
+    assert!(
+        !fixture.dir().join("state-reachable/crl-cache").exists(),
+        "hoike check must not write the signer's CRL cache"
+    );
+
+    let out = online(&config("unreachable", &missing));
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("Fetch:     FAIL"), "{}", stderr(&out));
+}

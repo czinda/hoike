@@ -77,6 +77,31 @@ async fn process_request(state: &AppState, der_bytes: &[u8], method: &'static st
     resp
 }
 
+/// Log a multi-CertID request, at most once every ten seconds: a client that
+/// does this does it on every request.
+fn log_multi_certid(ca: &str, cert_ids: usize, handling: hoike_core::config::MultiCertId) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let last = LAST.load(Ordering::Relaxed);
+    if now.saturating_sub(last) >= 10
+        && LAST
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        tracing::info!(
+            ca,
+            cert_ids,
+            handling = handling.as_str(),
+            "OCSP request carries more than one CertID (RFC 9919 allows one); \
+             see hoike_requests_multi_certid_total"
+        );
+    }
+}
+
 async fn process_request_inner(
     state: &AppState,
     der_bytes: &[u8],
@@ -122,6 +147,24 @@ async fn process_request_inner(
     };
 
     let has_nonce = parsed.nonce.is_some();
+
+    // RFC 9919 §4.1: a client sends exactly one Request, and a pre-signed
+    // answer cannot cover several. Whatever the setting, a request with more
+    // is counted and logged so an operator can see that a client does this.
+    let extra_cert_ids = parsed.cert_ids.len() - 1;
+    let multi_certid = state.responder.config.server.multi_certid;
+    if extra_cert_ids > 0 {
+        let ca = state
+            .responder
+            .scope_for_certid(cert_id)
+            .map(|(ca, _, _)| ca)
+            .unwrap_or_else(unknown);
+        crate::obs::record_multi_certid(&ca, multi_certid.as_str());
+        log_multi_certid(&ca, parsed.cert_ids.len(), multi_certid);
+        if multi_certid == hoike_core::config::MultiCertId::Reject {
+            return (ocsp_error_response(MALFORMED_REQUEST), ca, "malformed");
+        }
+    }
 
     match state.responder.lookup(cert_id, &parsed.preferred_sig_algs) {
         Some(result) => {

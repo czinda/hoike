@@ -119,6 +119,54 @@ fn bundle_id_of(bytes: &[u8]) -> std::result::Result<uuid::Uuid, String> {
         .bundle_id)
 }
 
+/// How a CA's CRL is fetched, when its source is a CRL configured by `url`.
+/// Reads the issuer certificate and the optional TLS roots; contacts nothing.
+pub fn crl_fetch_settings(
+    config: &Config,
+    ca_config: &CaConfig,
+) -> std::result::Result<Option<crate::crl_fetch::CrlFetchSettings>, String> {
+    let Some(hoike_core::config::SourceConfig::Crl {
+        url: Some(url),
+        issuer_cert,
+        fetch_timeout_secs,
+        max_bytes,
+        ca_cert,
+        ..
+    }) = &ca_config.source
+    else {
+        return Ok(None);
+    };
+    let label = &ca_config.label;
+    let issuer_path = issuer_cert.as_ref().ok_or_else(|| {
+        format!("CA '{label}': CRL source requires issuer_cert for authentication")
+    })?;
+    let issuer_cert = std::fs::read(issuer_path).map_err(|e| {
+        format!(
+            "CA '{label}': read issuer certificate {}: {e}",
+            issuer_path.display()
+        )
+    })?;
+    let tls_roots = ca_cert
+        .as_ref()
+        .map(|path| {
+            std::fs::read(path)
+                .map_err(|e| format!("CA '{label}': read ca_cert {}: {e}", path.display()))
+        })
+        .transpose()?;
+    Ok(Some(crate::crl_fetch::CrlFetchSettings {
+        label: label.clone(),
+        url: url.clone(),
+        issuer_cert,
+        cache_dir: Some(crate::crl_fetch::cache_dir(&config.storage.state_db)),
+        timeout: std::time::Duration::from_secs(
+            fetch_timeout_secs.unwrap_or(crate::crl_fetch::DEFAULT_FETCH_TIMEOUT_SECS),
+        ),
+        min_interval: std::time::Duration::from_secs(crate::crl_fetch::MIN_FETCH_INTERVAL),
+        max_bytes: max_bytes.unwrap_or(crate::crl_fetch::DEFAULT_MAX_BYTES),
+        tls_roots,
+    }))
+}
+
 /// Build the persistent revocation sources for a config. Only stateful sources
 /// (DogtagSync) are created here; stateless sources (CRL) are resolved fresh at
 /// signing time. Each DogtagSync CA also gets its issuance mirror store opened
@@ -139,6 +187,13 @@ pub fn create_persistent_sources(
         };
         let (source, mirror): (Box<dyn RevocationSource>, Option<Arc<mirror::Store>>) =
             match source_config {
+                hoike_core::config::SourceConfig::Crl { url: Some(_), .. } => {
+                    let settings = crl_fetch_settings(config, ca_config)?
+                        .expect("a crl source with url has fetch settings");
+                    let source = crate::crl_fetch::CrlUrlSource::new(settings)
+                        .map_err(|e| format!("CA '{}': {e}", ca_config.label))?;
+                    (Box::new(source), None)
+                }
                 #[cfg(feature = "dogtag-sync")]
                 hoike_core::config::SourceConfig::DogtagSync {
                     ldap_url,
@@ -302,16 +357,21 @@ fn resolve_source<'a>(
         .ok_or_else(|| format!("CA '{}': no revocation source configured", ca_config.label))?;
 
     let fresh: Box<dyn RevocationSource> = match source_config {
-        hoike_core::config::SourceConfig::Crl { path, issuer_cert } => {
+        hoike_core::config::SourceConfig::Crl {
+            path, issuer_cert, ..
+        } => {
+            // A crl source with `url` is persistent (`create_persistent_sources`)
+            // and was returned above.
+            let path = path.as_ref().ok_or_else(|| {
+                format!(
+                    "CA '{}': a crl source with url must be created with the persistent \
+                     sources",
+                    ca_config.label
+                )
+            })?;
             let crl_data = std::fs::read(path)
                 .map_err(|e| format!("failed to read CRL {}: {e}", path.display()))?;
-            let source = if crl_data.starts_with(b"-----BEGIN") {
-                let pem =
-                    String::from_utf8(crl_data).map_err(|e| format!("CRL not valid UTF-8: {e}"))?;
-                CrlSource::from_pem(&pem).map_err(|e| format!("CRL parse: {e}"))?
-            } else {
-                CrlSource::from_der(crl_data).map_err(|e| format!("CRL parse: {e}"))?
-            };
+            let source = CrlSource::from_bytes(crl_data).map_err(|e| format!("CRL parse: {e}"))?;
             let issuer_path = issuer_cert.as_ref().ok_or_else(|| {
                 format!(
                     "CA '{}': CRL source requires issuer_cert for authentication",
@@ -366,15 +426,25 @@ pub fn sign_ca_scope(
     // Derive epoch from the persisted high-water mark — never from wall-clock
     // time, which can step backward (NTP correction, VM restore) and permanently
     // lock out mirrors.
-    let epoch = {
+    let (epoch, prev_manifest_digest) = {
         let state_db_path = config.storage.state_db.join("state.json");
         let store = hoike_core::StateStore::open(&state_db_path)
             .map_err(|e| format!("state store: {e}"))?;
         let issuer_key_hash_hex = hex::encode(sha2::Sha256::digest(&ca.issuer_key_bytes));
-        store
+        let epoch = store
             .get_high_water(COMBINED_PRODUCER_ID, &issuer_key_hash_hex)
             .unwrap_or(0)
-            .saturating_add(1)
+            .saturating_add(1);
+        // The generation this one follows is the one recorded at the
+        // high-water mark the epoch was derived from — the two are written
+        // as a pair. Chained, an edge holding that generation sees a second
+        // signer as a break in the chain, not only as a same-epoch clash.
+        let prev = config
+            .signer
+            .chain_generations
+            .then(|| store.get_manifest_digest(COMBINED_PRODUCER_ID, &issuer_key_hash_hex))
+            .flatten();
+        (epoch, prev)
     };
 
     // The completeness claim is proven per generation. An
@@ -430,6 +500,7 @@ pub fn sign_ca_scope(
         certid_compat: material.certid_compat,
         completeness,
         archive_cutoff_secs: ca_config.archive_cutoff_secs,
+        prev_manifest_digest,
         ..Default::default()
     };
 

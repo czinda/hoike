@@ -5,7 +5,36 @@
 - **Decision needed:** **yes — open decision 2** (implement the lease, or ship documented manual failover)
 - **Verified at:** `d7dd932`
 
-## What exists
+## Progress (2026-12-18)
+
+Decision 2 is "both, in order". **Phase A is built**; phase B is not started.
+
+- Runbook: `docs/operations.md` §5, "A standby signer", "Signer failover",
+  "Chained generations". Both ways of bringing a standby level (following
+  delivered bundles; `hoike import` into a stopped one) are run against two
+  real `hoike serve` processes in `crates/hoike-cli/tests/signer_failover.rs`.
+- `signer.standby` and `POST /api/admin/signer/activate`
+  (`hoike-server/src/signer_control.rs`, `admin/signer.rs`). Beyond the plan:
+  the standby follows its bundle directory like an edge, so its epoch is right
+  at activation, and activation refuses while another node's announced
+  generation is ahead of the standby's (`force` overrides).
+- Foreign-signer detection: `weigh_generation_announcement`, audit
+  `foreign_signer_seen` / `signer_stalled`, `hoike_signer_foreign_generation_total`,
+  `hoike_signer_state`, three alert rules with promtool tests,
+  `on_foreign_signer = "stall"`. The rule is "ahead of this node, or level
+  with a different manifest" rather than the plan's "epoch ≥ its own", so the
+  fleet re-announcing this node's own generation is not a sighting.
+- Chaining: `signer.chain_generations`, **off by default**. The first chained
+  generation after an upgrade was the open question in item 4: the 0.3.2
+  reader refuses a chained full bundle after any missed generation, for good.
+  The reader now admits a full bundle more than one epoch ahead without the
+  link, and the setting waits until every edge is upgraded.
+
+Not done in phase A: detection between two signer *processes* over real gossip
+is not in a test (the unit under test is fed the announcement); no web UI
+page; `signer_activated` does not trigger a pass by itself.
+
+## What exists (before phase A)
 
 - Design §6.2 (`hoike-design.md:405-414`): one active signer per CA, "a lease
   in shared state (etcd, Consul, or a database row with a fencing token)",

@@ -3,6 +3,7 @@ mod bundles;
 mod query;
 mod rbac;
 mod serials;
+mod signer;
 mod signing;
 mod status;
 
@@ -42,6 +43,9 @@ pub fn build_admin_router(state: AppState) -> Router {
         .route("/sign/all", post(signing::sign_all))
         .route("/sign/{label}", post(signing::sign_ca))
         .route("/rotate/{label}", post(signing::rotate_ca))
+        // Signer state (Viewer+) and activation (Administrator)
+        .route("/signer", get(signer::get_signer))
+        .route("/signer/activate", post(signer::activate))
         // Serial query over the issuance mirror (Viewer+, read-only).
         // `/serials/changes` is a literal route so it wins over the
         // `/serials/{serial}` parameter route (axum matches literals

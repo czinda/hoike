@@ -5,7 +5,20 @@
 - **Decision needed:** **yes — open decision 4** (build a fetcher, or document that the operator supplies it). Recommendation: **build.**
 - **Verified at:** `d7dd932`
 
-## What exists
+## Progress (2026-12-18)
+
+Decision 4: **build**. Built: tasks 1, 2, 4, 5 and 6, `hoike check` with
+`--online` (task 3), `hoike sign --crl-url`, and the documentation except the
+compose example. The exit criterion is met in tests against an in-process
+HTTP server (`crates/hoike-sign/tests/crl_fetch.rs`).
+
+Differences from the design above: the client is an unconditional dependency
+(it was already linked for `hoike query`), not a feature; every snapshot
+attempts a conditional GET, at most once in ten seconds, instead of a refresh
+point; there is no `http_proxy` setting — proxy environment variables are
+ignored and that is all. Open: a fetch over TLS in a test (`ca_cert` is
+unit-level only), a real CA's CRL host, the compose example, and putting the
+cache writes under the crash-point and power-loss suites.
 
 `SourceConfig::Crl { path, issuer_cert }` (`hoike-core/src/config.rs:466`).
 `orchestrate::resolve_source` does `std::fs::read(path)` on every pass

@@ -5,6 +5,14 @@
 - **Decision needed:** a light one — confirm the profile-only exit below
 - **Verified at:** `d7dd932`
 
+## Progress (2026-12-18)
+
+Decided: the profile-only exit. Built: the counter, the rate-limited log,
+`server.multi_certid = "first" | "reject"`, conformance tests for both modes
+and for mixed issuers, and the documentation. `reject` also refuses requests
+that the forward policy would have sent upstream; `first` forwards them
+untouched as before. Exit criterion met.
+
 ## What exists
 
 `parse_ocsp_request` collects every `Request` into `cert_ids`
