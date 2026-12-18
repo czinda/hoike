@@ -207,6 +207,66 @@ impl<'de> Deserialize<'de> for ServerMode {
     }
 }
 
+/// What to do with an OCSP request that carries more than one `CertID`.
+///
+/// RFC 9919 (and RFC 5019 before it) requires a client to send exactly one
+/// `Request`, and a responder that serves pre-signed answers cannot combine
+/// them: the response is one signed object. A closed set, like `ServerMode`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MultiCertId {
+    /// Answer for the first `CertID` and ignore the rest. The behaviour of
+    /// every release before the setting existed.
+    #[default]
+    First,
+    /// Answer `malformedRequest`.
+    Reject,
+}
+
+impl MultiCertId {
+    /// Every accepted spelling, in documentation order.
+    pub const NAMES: [&'static str; 2] = ["first", "reject"];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MultiCertId::First => "first",
+            MultiCertId::Reject => "reject",
+        }
+    }
+
+    /// Exact lowercase match only.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "first" => Some(MultiCertId::First),
+            "reject" => Some(MultiCertId::Reject),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for MultiCertId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl serde::Serialize for MultiCertId {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for MultiCertId {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = String::deserialize(deserializer)?;
+        MultiCertId::parse(&value).ok_or_else(|| {
+            serde::de::Error::custom(format!(
+                "invalid server.multi_certid \"{value}\" — expected one of: {} (exact lowercase)",
+                MultiCertId::NAMES.join(", ")
+            ))
+        })
+    }
+}
+
 #[derive(Debug, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct ServerConfig {
@@ -216,6 +276,11 @@ pub struct ServerConfig {
     pub listen: String,
     #[serde(default = "default_max_request")]
     pub max_request: usize,
+    /// Handling of a request with more than one `CertID`: `"first"` (default)
+    /// answers for the first, `"reject"` answers `malformedRequest`. Either
+    /// way the request is counted in `hoike_requests_multi_certid_total`.
+    #[serde(default)]
+    pub multi_certid: MultiCertId,
     pub admin: Option<AdminConfig>,
     pub webui: Option<WebUiConfig>,
     /// Optional dedicated listener for the Prometheus `/metrics` endpoint, e.g.

@@ -86,6 +86,11 @@ mod imp {
             "hoike_requests_total",
             "OCSP requests processed, by CA, HTTP method, and response status"
         );
+        describe_counter!(
+            "hoike_requests_multi_certid_total",
+            "OCSP requests carrying more than one CertID, by CA (of the first \
+             CertID) and handling (first|reject)"
+        );
         describe_histogram!(
             "hoike_request_duration_seconds",
             "OCSP request processing latency in seconds, by CA"
@@ -152,6 +157,15 @@ mod imp {
             "ca" => ca.to_string(),
             "method" => method,
             "status" => status,
+        )
+        .increment(1);
+    }
+
+    pub fn record_multi_certid(ca: &str, handling: &'static str) {
+        metrics::counter!(
+            "hoike_requests_multi_certid_total",
+            "ca" => ca.to_string(),
+            "handling" => handling,
         )
         .increment(1);
     }
@@ -291,6 +305,8 @@ mod imp {
     #[inline]
     pub fn record_request(_ca: &str, _method: &'static str, _status: &'static str) {}
     #[inline]
+    pub fn record_multi_certid(_ca: &str, _handling: &'static str) {}
+
     pub fn record_request_duration(_ca: &str, _seconds: f64) {}
     #[inline]
     pub fn record_certid_alg(_ca: &str, _alg: &str) {}

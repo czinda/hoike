@@ -40,7 +40,7 @@ Each plan has a build path and a retire path. "L / S" is build / retire.
 | C4 | Signer election and fencing | [C4-signer-election.md](C4-signer-election.md) | [czinda/hoike#20](https://github.com/czinda/hoike/issues/20) | S then L | **Decision 2** |
 | C5 | Gossip pull-on-announce | [C5-gossip-pull-on-announce.md](C5-gossip-pull-on-announce.md) | [czinda/hoike#21](https://github.com/czinda/hoike/issues/21) | L | With decision 1 |
 | C6 | Batching control and size curve | [C6-response-batching.md](C6-response-batching.md) | [czinda/hoike#22](https://github.com/czinda/hoike/issues/22) | M | After measurement |
-| C10 | Multi-CertID requests | [C10-multi-certid-requests.md](C10-multi-certid-requests.md) | [czinda/hoike#23](https://github.com/czinda/hoike/issues/23) | S | Confirm profile-only exit |
+| C10 | Multi-CertID requests — **done**, profile-only (`server.multi_certid`) | [C10-multi-certid-requests.md](C10-multi-certid-requests.md) | [czinda/hoike#23](https://github.com/czinda/hoike/issues/23) | S | Confirm profile-only exit |
 
 ## Not qualified
 

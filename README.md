@@ -360,6 +360,7 @@ per state directory is enforced with an OS lock.
 mode = "edge"
 listen = "0.0.0.0:2560"
 max_request = 8192
+# multi_certid = "first"   # or "reject": malformedRequest for more than one CertID
 
 [storage]
 bundle_dir = "/var/lib/hoike/bundles"
@@ -1008,9 +1009,14 @@ changes, regression evidence, migration requirements, and remaining release gate
   with `ahu apply` first.
 - **Delta apply output** — unsigned intermediate by default; authenticate inputs and
   use an authorized real CMS sealing callback before trusted installation.
-- **Multi-CertID requests** — only the first `CertID` in a multi-Request
-  `OCSPRequest` is answered. Defensible under RFC 9919's single-Request profile
-  but provides no signal to the client.
+- **Multi-CertID requests** — by design, one `CertID` per request (RFC 9919
+  single-Request profile; a pre-signed answer cannot cover several).
+  `server.multi_certid = "first"` (default) answers for the first `CertID` and
+  ignores the rest; `"reject"` answers `malformedRequest`, including for
+  requests that `nonce_policy = "forward"` would otherwise send upstream.
+  Either way the request is counted in
+  `hoike_requests_multi_certid_total{ca,handling}` and logged at most once
+  every ten seconds.
 - **SCVP** — Server-based Certificate Validation Protocol (RFC 5055) is not
   implemented. Separate protocol, niche use case.
 - **No production deployments** — lab-tested only.

@@ -166,9 +166,10 @@ the first by configuration order, and expose a metric. Silently picking one is
 how you end up debugging a "wrong status" ticket for a week.
 
 Because a `BasicOCSPResponse` carries a single signature, a multi-`CertID`
-request that spans two CAs cannot be answered in one response. Answer only the
-`CertID`s covered by one signer and omit the rest; RFC 9919 profiles requests to
-a single `Request` anyway, so this is an edge case, but it must not panic.
+request cannot be assembled from pre-signed answers at all. RFC 9919 profiles
+requests to a single `Request`, so hoike answers one `CertID` per request by
+design: `server.multi_certid` chooses between answering the first (default) and
+`malformedRequest`, and every such request is counted.
 
 ### 3.3 Revocation sources
 

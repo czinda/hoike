@@ -1062,6 +1062,36 @@ fn unrecognised_server_mode_is_a_parse_error() {
     }
 }
 
+/// C10: `server.multi_certid` is a closed set, and omitting it keeps the
+/// behaviour every earlier release had.
+#[test]
+fn multi_certid_is_first_by_default_and_a_closed_set() {
+    use hoike_core::config::MultiCertId;
+
+    assert_eq!(
+        parse_with_server_section("").unwrap().server.multi_certid,
+        MultiCertId::First
+    );
+    for (text, expected) in [
+        ("first", MultiCertId::First),
+        ("reject", MultiCertId::Reject),
+    ] {
+        let config = parse_with_server_section(&format!("multi_certid = \"{text}\"")).unwrap();
+        assert_eq!(config.server.multi_certid, expected);
+    }
+    for bad in ["all", "Reject", "", "first "] {
+        let err = match parse_with_server_section(&format!("multi_certid = \"{bad}\"")) {
+            Ok(config) => panic!("{bad:?} was accepted as {}", config.server.multi_certid),
+            Err(e) => e,
+        };
+        assert!(
+            err.contains(&format!("invalid server.multi_certid \"{bad}\""))
+                && err.contains("expected one of: first, reject"),
+            "{bad:?}: {err}"
+        );
+    }
+}
+
 #[test]
 fn recognised_server_modes_parse_and_an_omitted_mode_is_edge() {
     use hoike_core::config::ServerMode;

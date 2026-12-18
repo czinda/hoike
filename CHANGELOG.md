@@ -65,6 +65,14 @@ these can stop a node or a script that ran on 0.3.2** — a mistyped
 
 ### Added
 
+- **`server.multi_certid`** decides what happens to an OCSP request with more
+  than one `CertID`: `"first"` (default, unchanged behaviour) answers for the
+  first, `"reject"` answers `malformedRequest`. Both count the request in the
+  new `hoike_requests_multi_certid_total{ca,handling}` and log it at most once
+  every ten seconds — until now nothing recorded that a client did this. One
+  `CertID` per request is the RFC 9919 profile and is now the documented
+  design, not an unbuilt promise.
+
 - **ML-DSA is checked against three more implementations.** Bouncy Castle
   1.87 issues an ML-DSA CA, a delegated responder certificate and a CRL;
   hoike authenticates the CRL and signs with the Bouncy Castle key file; and
