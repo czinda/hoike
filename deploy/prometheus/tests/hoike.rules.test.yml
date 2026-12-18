@@ -209,6 +209,42 @@ tests:
         exp_alerts: []
 
   # ────────────────────────────────────────────────────────────────
+  # A forward that this node itself refuses (an upstream body over the
+  # size bound) is counted as internalError, not as a relayed answer, so
+  # the rule sees it. Relayed answers alone raise nothing.
+  - interval: 1m
+    name: an internalError generated while forwarding raises HoikeInternalErrors
+    input_series:
+      - series: 'hoike_requests_total{ca="prod-ca",status="forwarded",method="post"}'
+        values: '0+10x40'
+      - series: 'hoike_requests_total{ca="prod-ca",status="internalError",method="post"}'
+        values: '0x10 1+1x10 11x20'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: HoikeInternalErrors
+        exp_alerts: []
+      - eval_time: 18m
+        alertname: HoikeInternalErrors
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              ca: prod-ca
+              status: internalError
+              method: post
+            exp_annotations:
+              summary: "hoike is returning internalError for CA prod-ca"
+              description: >-
+                An internalError response means the responder could not answer a
+                request it should have been able to answer — a live-signing
+                failure, a malformed stored response, or a forward that this
+                node refused: no forward URL, a target that is not permitted, or
+                an upstream answer over the size bound.
+      # Fifteen minutes after the last error the rule clears.
+      - eval_time: 40m
+        alertname: HoikeInternalErrors
+        exp_alerts: []
+
+  # ────────────────────────────────────────────────────────────────
   - interval: 1m
     name: a responder that stops answering scrapes pages
     input_series:

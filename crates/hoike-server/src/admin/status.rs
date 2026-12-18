@@ -40,7 +40,12 @@ struct BundleInfo {
     producer_id: String,
     bundle_id: String,
     epoch: u64,
+    /// The completeness in force: `authoritative-complete` only when both
+    /// the configuration and the admitted generation claim it.
     completeness: String,
+    /// What the configuration asks for. Differs from `completeness` while a
+    /// downgraded generation is in service.
+    configured_completeness: String,
     entry_count: u64,
     window: Option<WindowInfo>,
 }
@@ -73,6 +78,7 @@ pub async fn get_bundles(State(state): State<AppState>, auth: Authenticated) -> 
             bundle_id: s.bundle_id,
             epoch: s.epoch,
             completeness: s.completeness,
+            configured_completeness: s.configured_completeness,
             entry_count: s.entry_count,
             window: Some(WindowInfo {
                 produced_at: s.window.produced_at,

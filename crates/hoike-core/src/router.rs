@@ -25,7 +25,20 @@ pub struct ScopeEntry {
     pub bundle_idx: usize,
     pub ca_label: String,
     pub nonce_policy: String,
+    /// The completeness in force for this scope: `authoritative-complete`
+    /// only when the local configuration asks for it *and* the admitted
+    /// manifest scope claims it. Either side saying `partial` makes it
+    /// `partial`. The signer downgrades a generation whose proof lapsed by
+    /// writing `partial` into the manifest, so this value follows each
+    /// generation without a configuration change.
     pub completeness: String,
+    /// What the local configuration asks for (`CaConfig.completeness`).
+    pub configured_completeness: String,
+    /// This manifest scope's own epoch.
+    pub epoch: u64,
+    /// The CertID digest this scope was built for, dotted-decimal, or `None`
+    /// when the manifest's value is not an OID.
+    pub hash_alg_oid: Option<String>,
     pub forward_to: Option<String>,
     /// Fraction of the validity window advertised as HTTP `max-age` for this
     /// scope's responses (from `CaConfig.max_age_fraction`).
@@ -59,6 +72,64 @@ pub struct LookupResult {
     pub scopes_matched: usize,
 }
 
+/// The scope a CertID routes to when no bundle holds an entry for its serial.
+///
+/// Taken from the same loaded working set the entry search ran against, so
+/// the decision about a miss can never be made against a different generation
+/// than the one that was searched.
+#[derive(Debug, Clone)]
+pub struct MissScope {
+    pub ca_label: String,
+    pub nonce_policy: String,
+    pub forward_to: Option<String>,
+    /// The effective completeness of the scope (see [`ScopeEntry::completeness`]).
+    pub completeness: String,
+    /// The validity window of the generation that was searched.
+    pub window: ahu::Window,
+    /// Whether the request's CertID is one this scope could hold an entry
+    /// for: its digest is the scope's digest and its digest parameters are
+    /// absent or NULL. A CertID that fails this is not evidence that a
+    /// certificate was never issued — nothing is stored under such a key.
+    pub certid_matches_scope: bool,
+}
+
+impl MissScope {
+    /// Whether this node may state that the serial was never issued: the
+    /// scope is effectively `authoritative-complete` and the CertID is one
+    /// the scope indexes. The caller still has to check the window.
+    pub fn is_authoritative(&self) -> bool {
+        self.completeness == COMPLETE && self.certid_matches_scope
+    }
+
+    /// Whether `now` is inside the generation's validity window.
+    pub fn window_is_active(&self, now: u64) -> bool {
+        now >= self.window.this_update_min && now < self.window.next_update_min
+    }
+}
+
+/// Where a CertID resolves against one loaded working set.
+pub enum Resolution {
+    /// A bundle holds an entry for the serial.
+    Hit(LookupResult),
+    /// The issuer is one this node serves, but no bundle holds the serial.
+    Miss(MissScope),
+    /// No loaded scope matches the CertID's issuer hashes.
+    OutOfScope,
+}
+
+const COMPLETE: &str = "authoritative-complete";
+const PARTIAL: &str = "partial";
+
+/// The completeness in force for a scope: both the local policy and the
+/// admitted manifest must claim `authoritative-complete`.
+fn effective_completeness(configured: &str, manifest: ahu::Completeness) -> &'static str {
+    if configured == COMPLETE && manifest == ahu::Completeness::AuthoritativeComplete {
+        COMPLETE
+    } else {
+        PARTIAL
+    }
+}
+
 /// Per-bundle scope detail for diagnostic/admin views. Unlike `scope_info`,
 /// this carries each bundle's own window and entry count, so multi-CA
 /// deployments report accurate per-bundle data instead of the first bundle's.
@@ -70,8 +141,12 @@ pub struct ScopeDetail {
     /// coordinates. A string because this is a display surface and `hoike-core`
     /// carries no `uuid` dependency of its own.
     pub bundle_id: String,
+    /// The epoch of this manifest scope.
     pub epoch: u64,
+    /// The completeness in force (see [`ScopeEntry::completeness`]).
     pub completeness: String,
+    /// What the local configuration asks for.
+    pub configured_completeness: String,
     pub entry_count: u64,
     pub window: ahu::Window,
 }
@@ -187,30 +262,41 @@ impl ResponderState {
         })
     }
 
-    /// Resolve the CA scope a CertID routes to, without requiring an entry.
+    /// Resolve a CertID against the loaded working set: an entry, a miss in
+    /// a scope this node serves, or an issuer it does not serve.
     ///
-    /// Returns `(ca_label, is_authoritative_complete, forward_to)` for the
-    /// first scope matching the CertID's issuer hashes. Used by the serving
-    /// path to decide whether a serial with no stored entry is provably
-    /// never-issued (`unknown`) rather than out-of-scope (`unauthorized`),
-    /// and where to forward a nonce-bearing request for it.
-    pub fn scope_for_certid(
-        &self,
-        cert_id: &ParsedCertId,
-    ) -> Option<(String, bool, Option<String>)> {
+    /// The entry search and the scope a miss is judged by come from one
+    /// snapshot of the working set. A reload that lands between two separate
+    /// calls could otherwise pair a miss in one generation with the
+    /// completeness of another.
+    pub fn resolve(&self, cert_id: &ParsedCertId, preferred_algs: &[u16]) -> Resolution {
         let map = self.scope_map.load();
         let key = (
             cert_id.issuer_name_hash.clone(),
             cert_id.issuer_key_hash.clone(),
         );
-        let entries = map.entries.get(&key)?;
-        entries.first().map(|entry| {
-            let authoritative = entry.completeness == "authoritative-complete";
-            (
-                entry.ca_label.clone(),
-                authoritative,
-                entry.forward_to.clone(),
-            )
+        let Some(scope_entries) = map.entries.get(&key) else {
+            return Resolution::OutOfScope;
+        };
+        if let Some(hit) = find_entry(&map, scope_entries, cert_id, preferred_algs) {
+            return Resolution::Hit(hit);
+        }
+        // First scope by configuration order, the rule collisions use too.
+        let Some(entry) = scope_entries.first() else {
+            return Resolution::OutOfScope;
+        };
+        let digest_ok = entry.hash_alg_oid.as_deref() == Some(cert_id.hash_alg_oid.as_str());
+        let parameters_ok = matches!(
+            crate::certid::digest_parameters_of(&cert_id.certid_der),
+            Some(crate::certid::DigestParameters::Absent | crate::certid::DigestParameters::Null)
+        );
+        Resolution::Miss(MissScope {
+            ca_label: entry.ca_label.clone(),
+            nonce_policy: entry.nonce_policy.clone(),
+            forward_to: entry.forward_to.clone(),
+            completeness: entry.completeness.clone(),
+            window: map.bundles[entry.bundle_idx].manifest.window.clone(),
+            certid_matches_scope: digest_ok && parameters_ok,
         })
     }
 
@@ -220,74 +306,18 @@ impl ResponderState {
     /// then searches each by entry_key. On collision (multiple bundles hold
     /// an entry for the same serial), logs a warning and returns the first
     /// by configuration order.
+    ///
+    /// A CertID whose SHA-1 or SHA-2 digest parameters are absent finds the
+    /// entry stored under the NULL encoding, and the reverse
+    /// ([`crate::certid`]). The exact encoding is tried first.
     pub fn lookup(&self, cert_id: &ParsedCertId, preferred_algs: &[u16]) -> Option<LookupResult> {
         let map = self.scope_map.load();
         let key = (
             cert_id.issuer_name_hash.clone(),
             cert_id.issuer_key_hash.clone(),
         );
-
         let scope_entries = map.entries.get(&key)?;
-
-        let mut hits: Vec<(&ScopeEntry, Vec<u8>, ahu::Window)> = Vec::new();
-
-        for entry in scope_entries {
-            let bundle = &map.bundles[entry.bundle_idx];
-            let found = if preferred_algs.is_empty() {
-                bundle.lookup(&cert_id.entry_key)
-            } else {
-                bundle.lookup_preferred(&cert_id.entry_key, preferred_algs)
-            };
-            if let Some(response_bytes) = found {
-                hits.push((
-                    entry,
-                    response_bytes.to_vec(),
-                    bundle.manifest.window.clone(),
-                ));
-            }
-        }
-
-        let matched = hits.len();
-        let make_result =
-            |entry: &ScopeEntry, response_bytes: Vec<u8>, window: ahu::Window| LookupResult {
-                response_bytes,
-                window,
-                ca_label: entry.ca_label.clone(),
-                nonce_policy: entry.nonce_policy.clone(),
-                forward_to: entry.forward_to.clone(),
-                max_age_fraction: entry.max_age_fraction,
-                scopes_matched: matched,
-            };
-
-        match matched {
-            0 => None,
-            1 => {
-                let (entry, response_bytes, window) = hits.into_iter().next().unwrap();
-                Some(make_result(entry, response_bytes, window))
-            }
-            n => {
-                let (entry, response_bytes, window) = hits.into_iter().next().unwrap();
-                warn!(
-                    count = n,
-                    serial = hex::encode(&cert_id.serial_number),
-                    issuer_key_hash = hex::encode(&cert_id.issuer_key_hash),
-                    answered_from = entry.ca_label,
-                    "multiple scopes hold entry for same serial — answering from first by config order"
-                );
-                // Audited as well as logged: a wrong-status investigation
-                // starts from the audit trail, and the warn! line above can be
-                // filtered out by level.
-                warn!(
-                    target: "audit",
-                    event = "routing_collision",
-                    scopes = n,
-                    serial = %hex::encode(&cert_id.serial_number),
-                    ca = entry.ca_label,
-                    "several CA scopes answer for one serial"
-                );
-                Some(make_result(entry, response_bytes, window))
-            }
-        }
+        find_entry(&map, scope_entries, cert_id, preferred_algs)
     }
 
     /// Get the first loaded bundle's window (for backward compatibility
@@ -322,15 +352,9 @@ impl ResponderState {
         let mut info = Vec::new();
         for entries in map.entries.values() {
             for entry in entries {
-                let bundle = &map.bundles[entry.bundle_idx];
                 info.push((
                     entry.ca_label.clone(),
-                    bundle
-                        .manifest
-                        .ca_scopes
-                        .first()
-                        .map(|s| s.epoch)
-                        .unwrap_or(0),
+                    entry.epoch,
                     entry.completeness.clone(),
                 ));
             }
@@ -351,13 +375,9 @@ impl ResponderState {
                     ca_label: entry.ca_label.clone(),
                     producer_id: bundle.manifest.producer_id.clone(),
                     bundle_id: bundle.manifest.bundle_id.to_string(),
-                    epoch: bundle
-                        .manifest
-                        .ca_scopes
-                        .first()
-                        .map(|s| s.epoch)
-                        .unwrap_or(0),
+                    epoch: entry.epoch,
                     completeness: entry.completeness.clone(),
+                    configured_completeness: entry.configured_completeness.clone(),
                     entry_count: bundle.manifest.entry_count,
                     window: bundle.manifest.window.clone(),
                 });
@@ -396,6 +416,78 @@ impl ResponderState {
         info!(total_entries = total, "all bundles reloaded");
         Ok(())
     }
+}
+
+/// Search every scope registered for a CertID's issuer for an entry.
+///
+/// The CertID's own encoding is searched first. If nothing holds it, the
+/// other digest-parameter encoding of the same CertID is searched
+/// ([`crate::certid::alternate_entry_key`]). The second key is only computed
+/// on a miss, so a hit costs what it did before.
+fn find_entry(
+    map: &ScopeMap,
+    scope_entries: &[ScopeEntry],
+    cert_id: &ParsedCertId,
+    preferred_algs: &[u16],
+) -> Option<LookupResult> {
+    let search = |entry_key: &[u8; 32]| {
+        let mut hits: Vec<(&ScopeEntry, Vec<u8>, ahu::Window)> = Vec::new();
+        for entry in scope_entries {
+            let bundle = &map.bundles[entry.bundle_idx];
+            let found = if preferred_algs.is_empty() {
+                bundle.lookup(entry_key)
+            } else {
+                bundle.lookup_preferred(entry_key, preferred_algs)
+            };
+            if let Some(response_bytes) = found {
+                hits.push((
+                    entry,
+                    response_bytes.to_vec(),
+                    bundle.manifest.window.clone(),
+                ));
+            }
+        }
+        hits
+    };
+
+    let mut hits = search(&cert_id.entry_key);
+    if hits.is_empty() {
+        if let Some(other) = crate::certid::alternate_entry_key(&cert_id.certid_der) {
+            hits = search(&other);
+        }
+    }
+
+    let matched = hits.len();
+    let (entry, response_bytes, window) = hits.into_iter().next()?;
+    if matched > 1 {
+        warn!(
+            count = matched,
+            serial = hex::encode(&cert_id.serial_number),
+            issuer_key_hash = hex::encode(&cert_id.issuer_key_hash),
+            answered_from = entry.ca_label,
+            "multiple scopes hold entry for same serial — answering from first by config order"
+        );
+        // Audited as well as logged: a wrong-status investigation starts
+        // from the audit trail, and the warn! line above can be filtered out
+        // by level.
+        warn!(
+            target: "audit",
+            event = "routing_collision",
+            scopes = matched,
+            serial = %hex::encode(&cert_id.serial_number),
+            ca = entry.ca_label,
+            "several CA scopes answer for one serial"
+        );
+    }
+    Some(LookupResult {
+        response_bytes,
+        window,
+        ca_label: entry.ca_label.clone(),
+        nonce_policy: entry.nonce_policy.clone(),
+        forward_to: entry.forward_to.clone(),
+        max_age_fraction: entry.max_age_fraction,
+        scopes_matched: matched,
+    })
 }
 
 fn validate_nonce_config(config: &Config) -> Result<()> {
@@ -546,11 +638,30 @@ fn register_bundle_scopes(
             scope.issuer_key_hash.clone(),
         );
 
+        let effective = effective_completeness(completeness, scope.completeness);
+        if effective != completeness {
+            // The local policy asks for more than this generation proves.
+            // Misses are answered `unauthorized` until a generation that
+            // claims completeness is admitted.
+            warn!(
+                ca = ca_label,
+                epoch = scope.epoch,
+                configured = completeness,
+                effective,
+                "the admitted generation does not claim authoritative completeness; \
+                 serving this scope as partial"
+            );
+        }
         let entry = ScopeEntry {
             bundle_idx,
             ca_label: ca_label.to_string(),
             nonce_policy: nonce_policy.to_string(),
-            completeness: completeness.to_string(),
+            completeness: effective.to_string(),
+            configured_completeness: completeness.to_string(),
+            epoch: scope.epoch,
+            hash_alg_oid: const_oid::ObjectIdentifier::from_bytes(&scope.hash_algorithm)
+                .ok()
+                .map(|oid| oid.to_string()),
             forward_to: forward_to.map(|s| s.to_string()),
             max_age_fraction,
         };
@@ -560,6 +671,7 @@ fn register_bundle_scopes(
         info!(
             ca = ca_label,
             epoch = scope.epoch,
+            completeness = effective,
             issuer_key_hash =
                 hex::encode(&scope.issuer_key_hash[..8.min(scope.issuer_key_hash.len())]),
             "registered CA scope"

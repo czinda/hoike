@@ -71,7 +71,11 @@ cargo run --bin hoike -- query --url http://localhost:2560 --serial 0A --issuer-
 
 ## Conventions
 
-- Entry key = SHA-256(DER of CertID) — used throughout for index lookups
+- Entry key = SHA-256(DER of CertID) — used throughout for index lookups.
+  Bundles store the explicit-NULL digest encoding; a request with the parameter
+  absent (or the reverse) is matched through `hoike_core::certid`
+  (`alternate_entry_key`, `cert_ids_equivalent`) — compare CertIDs with those,
+  never by raw bytes, and never change what is stored or signed
 - CBOR manifest uses integer keys in ascending order (deterministic encoding)
 - Error OCSP responses are static 5-byte DER constants (no signing needed)
 - Seal key must be distinct from OCSP signing key (different lifetimes)
@@ -126,6 +130,15 @@ cargo run --bin hoike -- query --url http://localhost:2560 --serial 0A --issuer-
 - **Serials**: `source::canonical_serial` / `parse_hex_serial` give one byte form per
   serial number (no leading zeros); the CRL adapter and `--good-serials` use it.
   `generate::prepare_entries` and `ahu::BundleBuilder::build` refuse a repeated entry key.
+- **Miss resolution**: `ResponderState::resolve` returns `Hit`, `Miss(MissScope)` or
+  `OutOfScope` from one snapshot of the working set. A scope's completeness is
+  `authoritative-complete` only when the config **and** the admitted manifest scope both
+  claim it (`router::effective_completeness`); `MissScope::is_authoritative()` and
+  `window_is_active()` gate a live or forwarded `unknown` (outside the window: `tryLater`).
+  A new miss rule goes in `resolve` / `MissScope`, not in the handler. `forward_request`
+  returns a `ForwardOutcome` — the request status label is what the client was sent.
+  `[[ca]] issuer_name_hash` / `issuer_key_hash` are retired and refused
+  (`config::RetiredIssuerHash`); routing comes from manifest scopes only.
 - **`server.mode`** is the closed enum `hoike_core::config::ServerMode`; compare with
   `signs()` / `is_combined()`, never with strings.
 - **ML-DSA post-quantum signing**: ML-DSA-44/65/87 via PKCS#8 key loading with

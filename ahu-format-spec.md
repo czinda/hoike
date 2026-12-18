@@ -398,6 +398,17 @@ dual-CertID responses work: one `BasicOCSPResponse` carrying a SHA-1 `CertID`
 `SingleResponse` and a SHA-256 one is indexed under both entry keys, stored
 once, and served to either generation of client. Both records set `ALIAS`.
 
+*Note (informative).* The entry key is taken over the `CertID` bytes exactly
+as the producer signed them, so it depends on how the digest
+`AlgorithmIdentifier` is encoded: with a NULL parameter (what hoike producers
+write) or with the parameter absent. Both encodings name the same certificate,
+and clients send either. When the key of a request's own bytes is not found,
+hoike readers after 0.3.2 look up the key of the other encoding before
+reporting a miss — for SHA-1 and the SHA-2 family only, and never for a
+parameter that is neither absent nor NULL. Readers up to 0.3.2 match the exact
+bytes only. This is a lookup behaviour, not a format change: a producer writes
+one key per `CertID`, and the stored response is served unmodified.
+
 ### 2.5 Data
 
 Each entry payload is a complete DER-encoded `OCSPResponse` — that is, the

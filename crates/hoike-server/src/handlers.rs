@@ -8,8 +8,8 @@ use tracing::{debug, warn};
 
 use hoike_core::{
     CONTENT_TYPE_OCSP_REQUEST, CONTENT_TYPE_OCSP_RESPONSE, INTERNAL_ERROR, LookupResult,
-    MALFORMED_REQUEST, NonceAction, TRY_LATER, UNAUTHORIZED, decode_get_path, parse_ocsp_request,
-    validate_nonce,
+    MALFORMED_REQUEST, NonceAction, Resolution, TRY_LATER, UNAUTHORIZED, decode_get_path,
+    parse_ocsp_request, validate_nonce,
 };
 
 use crate::state::AppState;
@@ -148,17 +148,21 @@ async fn process_request_inner(
 
     let has_nonce = parsed.nonce.is_some();
 
+    // One resolution against one loaded generation: the entry search and the
+    // scope a miss is judged by cannot come from different generations.
+    let resolution = state.responder.resolve(cert_id, &parsed.preferred_sig_algs);
+
     // RFC 9919 §4.1: a client sends exactly one Request, and a pre-signed
     // answer cannot cover several. Whatever the setting, a request with more
     // is counted and logged so an operator can see that a client does this.
     let extra_cert_ids = parsed.cert_ids.len() - 1;
     let multi_certid = state.responder.config.server.multi_certid;
     if extra_cert_ids > 0 {
-        let ca = state
-            .responder
-            .scope_for_certid(cert_id)
-            .map(|(ca, _, _)| ca)
-            .unwrap_or_else(unknown);
+        let ca = match &resolution {
+            Resolution::Hit(result) => result.ca_label.clone(),
+            Resolution::Miss(scope) => scope.ca_label.clone(),
+            Resolution::OutOfScope => unknown(),
+        };
         crate::obs::record_multi_certid(&ca, multi_certid.as_str());
         log_multi_certid(&ca, parsed.cert_ids.len(), multi_certid);
         if multi_certid == hoike_core::config::MultiCertId::Reject {
@@ -166,8 +170,8 @@ async fn process_request_inner(
         }
     }
 
-    match state.responder.lookup(cert_id, &parsed.preferred_sig_algs) {
-        Some(result) => {
+    match resolution {
+        Resolution::Hit(result) => {
             let ca = result.ca_label.clone();
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -267,18 +271,10 @@ async fn process_request_inner(
                                 );
                                 return (ocsp_error_response(INTERNAL_ERROR), ca, "internalError");
                             };
-                            let insecure = state
-                                .admin
-                                .config
-                                .ca
-                                .iter()
-                                .find(|c| c.label == ca)
-                                .is_some_and(|c| c.forward_insecure);
-                            return (
-                                forward_request(client, url, der_bytes, insecure).await,
-                                ca,
-                                "forwarded",
-                            );
+                            let insecure = forward_insecure_for(state, &ca);
+                            let (response, outcome) =
+                                forward_request(client, url, der_bytes, insecure).await;
+                            return (response, ca, outcome.status());
                         }
                         // forward_to missing should be caught at config validation,
                         // but handle gracefully at runtime.
@@ -302,7 +298,7 @@ async fn process_request_inner(
             let status = presigned_status_label(&result.response_bytes);
             (ocsp_success_response(&result), ca, status)
         }
-        None => {
+        Resolution::Miss(scope) => {
             // Authoritative-complete live path: when the matching scope sees
             // the full certificate population, a serial with no entry is
             // provably never-issued — RFC 6960 certStatus `unknown`, signed
@@ -310,73 +306,128 @@ async fn process_request_inner(
             // unsigned `unauthorized` a partial scope must fall back to.
             // On nodes without a live signer (edges), forward the nonce
             // request to the scope's signer, which synthesizes it.
-            if has_nonce {
-                if let Some((ca, authoritative, forward_to)) =
-                    state.responder.scope_for_certid(cert_id)
-                {
-                    if authoritative {
-                        if let Some(live) = state.live_signer_for(&ca) {
-                            let nonce_bytes = parsed.nonce.as_ref().unwrap();
-                            let now = std::time::SystemTime::now()
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .unwrap_or_default()
-                                .as_secs();
-                            match hoike_sign::live::sign_live_response::<
-                                _,
-                                hoike_sign::live::LiveEcdsaSignature,
-                            >(
-                                &cert_id.certid_der,
-                                hoike_sign::live::LiveCertStatus::Unknown,
-                                nonce_bytes,
-                                &live.responder_key_bytes,
-                                &mut *live.signer.lock().await,
-                                now,
-                                live.validity_secs,
-                                live.responder_cert_der.as_deref(),
-                            ) {
-                                Ok(response_der) => {
-                                    crate::obs::record_nonce(&ca, "live", "live");
-                                    return (live_response(&response_der), ca, "unknown");
-                                }
-                                Err(e) => {
-                                    warn!(error = %e, "live unknown signing failed");
-                                }
-                            }
-                        } else if let Some(url) = forward_to {
-                            // Edge node: no live signer here — forward the
-                            // nonce request to the scope's signer, which
-                            // synthesizes the signed unknown.
-                            if let Some(client) = state.forward_client_for(&ca) {
-                                let insecure = state
-                                    .admin
-                                    .config
-                                    .ca
-                                    .iter()
-                                    .find(|c| c.label == ca)
-                                    .is_some_and(|c| c.forward_insecure);
-                                return (
-                                    forward_request(client, &url, der_bytes, insecure).await,
-                                    ca,
-                                    "forwarded",
-                                );
-                            }
+            //
+            // "Authoritative" is the generation's claim as well as the local
+            // policy's: a generation the signer downgraded to `partial` is
+            // answered `unauthorized` here, with no signing and no
+            // forwarding, until a complete generation is admitted again.
+            if has_nonce && scope.is_authoritative() {
+                let ca = scope.ca_label.clone();
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+                // The same rule a stored entry is served under: nothing is
+                // stated about a generation that has not started or has
+                // expired, so no fresh `unknown` outlives what was admitted.
+                if !scope.window_is_active(now) {
+                    return (ocsp_error_response(TRY_LATER), ca, "tryLater");
+                }
+                if let Some(live) = state.live_signer_for(&ca) {
+                    let nonce_bytes = parsed.nonce.as_ref().unwrap();
+                    crate::obs::record_nonce(&ca, "live", "live");
+                    // thisUpdate is now; nextUpdate never passes the
+                    // generation's own deadline (the responder certificate's
+                    // notAfter is applied inside the signer).
+                    let next_update = now
+                        .saturating_add(live.validity_secs)
+                        .min(scope.window.next_update_min);
+                    return match hoike_sign::live::sign_live_response_with_window::<
+                        _,
+                        hoike_sign::live::LiveEcdsaSignature,
+                    >(
+                        &cert_id.certid_der,
+                        hoike_sign::live::LiveCertStatus::Unknown,
+                        nonce_bytes,
+                        &live.responder_key_bytes,
+                        &mut *live.signer.lock().await,
+                        now,
+                        now,
+                        next_update,
+                        live.responder_cert_der.as_deref(),
+                    ) {
+                        Ok(response_der) => (live_response(&response_der), ca, "unknown"),
+                        Err(e) => {
+                            warn!(error = %e, "live unknown signing failed");
+                            (ocsp_error_response(INTERNAL_ERROR), ca, "internalError")
                         }
+                    };
+                } else if let Some(url) = &scope.forward_to {
+                    // Edge node: no live signer here — forward the nonce
+                    // request to the scope's signer, which synthesizes the
+                    // signed unknown.
+                    if let Some(client) = state.forward_client_for(&ca) {
+                        crate::obs::record_nonce(&ca, &scope.nonce_policy, "forwarded");
+                        let insecure = forward_insecure_for(state, &ca);
+                        let (response, outcome) =
+                            forward_request(client, url, der_bytes, insecure).await;
+                        return (response, ca, outcome.status());
                     }
                 }
             }
-            debug!(
-                entry_key = hex::encode(cert_id.entry_key),
-                serial = hex::encode(&cert_id.serial_number),
-                "no entry — returning unauthorized"
-            );
-            crate::obs::record_certid_alg("unknown", &cert_id.hash_alg_oid);
-            crate::obs::audit!(
-                event = "request_rejected",
-                reason = "unauthorized",
-                serial = %hex::encode(&cert_id.serial_number),
-                "no bundle entry for requested serial"
-            );
-            (ocsp_error_response(UNAUTHORIZED), unknown(), "unauthorized")
+            unauthorized_miss(cert_id)
+        }
+        Resolution::OutOfScope => unauthorized_miss(cert_id),
+    }
+}
+
+/// `unauthorized` for a serial this node cannot answer for: an issuer it does
+/// not serve, or a serial its bundle does not hold in a scope that cannot
+/// prove the serial was never issued.
+fn unauthorized_miss(cert_id: &hoike_core::ParsedCertId) -> (Response, String, &'static str) {
+    debug!(
+        entry_key = hex::encode(cert_id.entry_key),
+        serial = hex::encode(&cert_id.serial_number),
+        "no entry — returning unauthorized"
+    );
+    crate::obs::record_certid_alg("unknown", &cert_id.hash_alg_oid);
+    crate::obs::audit!(
+        event = "request_rejected",
+        reason = "unauthorized",
+        serial = %hex::encode(&cert_id.serial_number),
+        "no bundle entry for requested serial"
+    );
+    (
+        ocsp_error_response(UNAUTHORIZED),
+        "unknown".to_string(),
+        "unauthorized",
+    )
+}
+
+/// Whether the CA allows a cleartext `forward_to` (`forward_insecure`).
+fn forward_insecure_for(state: &AppState, ca: &str) -> bool {
+    state
+        .admin
+        .config
+        .ca
+        .iter()
+        .find(|c| c.label == ca)
+        .is_some_and(|c| c.forward_insecure)
+}
+
+/// How a forwarded request ended. The request counter records this, so an
+/// error this node produced while forwarding is counted as that error and
+/// not as a relayed upstream answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ForwardOutcome {
+    /// The upstream answered and its body was relayed.
+    Relayed,
+    /// This node answered `tryLater`: the upstream was unreachable, returned
+    /// a non-success HTTP status or the wrong media type, or its body could
+    /// not be read.
+    TryLater,
+    /// This node answered `internalError`: the target is not permitted, or
+    /// the upstream body exceeded the size bound.
+    InternalError,
+}
+
+impl ForwardOutcome {
+    /// The `status` label of `hoike_requests_total`.
+    fn status(self) -> &'static str {
+        match self {
+            Self::Relayed => "forwarded",
+            Self::TryLater => "tryLater",
+            Self::InternalError => "internalError",
         }
     }
 }
@@ -411,11 +462,19 @@ async fn forward_request(
     url: &str,
     der_bytes: &[u8],
     allow_insecure: bool,
-) -> Response {
+) -> (Response, ForwardOutcome) {
+    let try_later = || (ocsp_error_response(TRY_LATER), ForwardOutcome::TryLater);
+    let internal_error = || {
+        (
+            ocsp_error_response(INTERNAL_ERROR),
+            ForwardOutcome::InternalError,
+        )
+    };
+
     let permitted = reqwest::Url::parse(url)
         .is_ok_and(|u| u.scheme() == "https" || (allow_insecure && u.scheme() == "http"));
     if !permitted {
-        return ocsp_error_response(INTERNAL_ERROR);
+        return internal_error();
     }
     // Defense in depth: `hoike check` refuses a cleartext `forward_to` unless
     // `forward_insecure` is set, but warn at runtime too so an operator who
@@ -444,7 +503,7 @@ async fn forward_request(
                     status = %status,
                     "upstream OCSP responder returned non-success status"
                 );
-                return ocsp_error_response(TRY_LATER);
+                return try_later();
             }
 
             // Validate Content-Type — upstream should return application/ocsp-response.
@@ -464,7 +523,7 @@ async fn forward_request(
                     url = url,
                     "upstream response has unexpected Content-Type, not application/ocsp-response"
                 );
-                return ocsp_error_response(TRY_LATER);
+                return try_later();
             }
 
             const MAX_FORWARD_RESPONSE: usize = 65536;
@@ -472,29 +531,29 @@ async fn forward_request(
                 .content_length()
                 .is_some_and(|n| n > MAX_FORWARD_RESPONSE as u64)
             {
-                return ocsp_error_response(INTERNAL_ERROR);
+                return internal_error();
             }
             let mut body = Vec::new();
             loop {
                 match upstream_resp.chunk().await {
                     Ok(Some(chunk)) => {
                         if chunk.len() > MAX_FORWARD_RESPONSE.saturating_sub(body.len()) {
-                            return ocsp_error_response(INTERNAL_ERROR);
+                            return internal_error();
                         }
                         body.extend_from_slice(&chunk);
                     }
                     Ok(None) => break,
                     Err(e) => {
                         warn!(error = %e, "upstream body read failed");
-                        return ocsp_error_response(TRY_LATER);
+                        return try_later();
                     }
                 }
             }
-            live_response(&body)
+            (live_response(&body), ForwardOutcome::Relayed)
         }
         Err(e) => {
             warn!(url = url, error = %e, "failed to forward request upstream");
-            ocsp_error_response(TRY_LATER)
+            try_later()
         }
     }
 }
@@ -655,10 +714,9 @@ mod forwarding_regressions {
     async fn cleartext_forwarding_requires_explicit_opt_in() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/", listener.local_addr().unwrap());
-        assert_eq!(
-            body(forward_request(&test_client(), &url, b"request", false).await).await,
-            INTERNAL_ERROR
-        );
+        let (response, outcome) = forward_request(&test_client(), &url, b"request", false).await;
+        assert_eq!(body(response).await, INTERNAL_ERROR);
+        assert_eq!(outcome, ForwardOutcome::InternalError);
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(50), listener.accept())
                 .await
@@ -678,10 +736,9 @@ mod forwarding_regressions {
             let _ = socket.read(&mut request).await.unwrap();
             socket.write_all(format!("HTTP/1.1 307 Temporary Redirect\r\nLocation: {location}\r\nContent-Length: 0\r\n\r\n").as_bytes()).await.unwrap();
         });
-        assert_eq!(
-            body(forward_request(&test_client(), &url, b"request", true).await).await,
-            TRY_LATER
-        );
+        let (response, outcome) = forward_request(&test_client(), &url, b"request", true).await;
+        assert_eq!(body(response).await, TRY_LATER);
+        assert_eq!(outcome, ForwardOutcome::TryLater);
         server.await.unwrap();
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(50), target.accept())
@@ -713,13 +770,14 @@ mod forwarding_regressions {
             // No terminating chunk: the bound must trigger without waiting for EOF.
             std::future::pending::<()>().await;
         });
-        let response = tokio::time::timeout(
+        let (response, outcome) = tokio::time::timeout(
             std::time::Duration::from_secs(2),
             forward_request(&test_client(), &url, b"request", true),
         )
         .await
         .unwrap();
         assert_eq!(body(response).await, INTERNAL_ERROR);
+        assert_eq!(outcome, ForwardOutcome::InternalError);
         server.abort();
     }
 }

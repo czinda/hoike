@@ -44,9 +44,9 @@ area = "Serving"
 title = "Live nonce signing (`nonce_policy = \"live\"`)"
 implemented = "0.2.0"
 qualified = "partial"
-evidence = ["crates/hoike-sign/tests/crypto_agility.rs", "CI: test", "CI: pqc"]
+evidence = ["docs/interop-matrix.md", "crates/hoike-server/tests/miss_resolution.rs", "crates/hoike-sign/tests/crypto_agility.rs", "CI: interop", "CI: test", "CI: pqc"]
 tracking = 28
-notes = "OpenSSL verifies live-signed responses. No client matrix."
+notes = "Over HTTP, two clients (OpenSSL and Java) send a nonce in CI and verify a `revoked` answer signed on demand with an ECDSA P-256 delegated responder. No other client, key type or status is measured against a running server. Every other algorithm is signed live and verified by OpenSSL from a file, which shows valid bytes, not client behaviour."
 
 [[capability]]
 id = "serve.nonce-forward"
@@ -166,7 +166,7 @@ implemented = "0.2.0"
 qualified = "partial"
 evidence = ["crates/hoike-server/tests/e2e.rs", "docs/interop-matrix.md", "CI: interop"]
 tracking = 28
-notes = "Five Linux client families validate EC and RSA delegated chains in CI. Windows CryptoAPI, the client most sensitive to this, is untested. Rotation is not exercised against a real CA."
+notes = "Five Linux client families validate EC and RSA delegated chains on pre-signed answers in CI; on live-signed answers, OpenSSL and Java with an EC chain only. Windows CryptoAPI, the client most sensitive to this, is untested. Rotation is not exercised against a real CA."
 
 [[capability]]
 id = "sign.crypto-policy"

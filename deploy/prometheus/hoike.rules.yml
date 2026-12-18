@@ -233,7 +233,9 @@ groups:
           description: >-
             An internalError response means the responder could not answer a
             request it should have been able to answer — a live-signing
-            failure, a forward with no URL, or a malformed stored response.
+            failure, a malformed stored response, or a forward that this
+            node refused: no forward URL, a target that is not permitted, or
+            an upstream answer over the size bound.
 
       - alert: HoikeUnauthorizedSurge
         # `unauthorized` is the correct answer for an out-of-scope serial

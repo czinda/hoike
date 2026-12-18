@@ -469,6 +469,33 @@ pub struct SealAuthorization {
     pub signer_sha256: String,
 }
 
+/// The per-CA `issuer_name_hash` / `issuer_key_hash` settings, which no
+/// longer exist.
+///
+/// They were documented as explicit routing and had no effect: every scope
+/// in a CA's bundle manifest was registered under the CA's label whatever
+/// they said. An operator could write a constraint and believe it held. The
+/// keys are still recognised so that a file that sets one is refused with
+/// this explanation rather than with a bare "unknown field" — whatever the
+/// value is, matching, mismatched, incomplete or malformed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RetiredIssuerHash;
+
+/// The refusal for a configuration that sets a retired issuer hash.
+pub const RETIRED_ISSUER_HASH: &str = "`issuer_name_hash` and `issuer_key_hash` are not CA settings: remove them. \
+     They never restricted anything — a CA is routed by the scopes in its admitted bundle's \
+     manifest. To restrict which producer and seal signer may supply a CA's scope, use \
+     [[storage.seal_authorizations]] (producer_id, issuer_key_hash, signer_sha256)";
+
+impl<'de> Deserialize<'de> for RetiredIssuerHash {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        // Consume whatever was written so the error is about the setting,
+        // not about the shape of its value.
+        serde::de::IgnoredAny::deserialize(deserializer)?;
+        Err(serde::de::Error::custom(RETIRED_ISSUER_HASH))
+    }
+}
+
 #[derive(Debug, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct CaConfig {
@@ -478,12 +505,15 @@ pub struct CaConfig {
     pub nonce_policy: String,
     #[serde(default = "default_completeness")]
     pub completeness: String,
-    /// Hex-encoded issuerNameHash for explicit routing.
-    /// If absent, extracted from the bundle manifest on load.
-    pub issuer_name_hash: Option<String>,
-    /// Hex-encoded issuerKeyHash for explicit routing.
-    /// If absent, extracted from the bundle manifest on load.
-    pub issuer_key_hash: Option<String>,
+    /// Retired. Accepted until 0.3.2 as "explicit routing" and never read:
+    /// a CA is routed by the scopes in its admitted bundle's manifest. A
+    /// configuration that still sets it is refused, with the setting that
+    /// does restrict scopes named in the error ([`RetiredIssuerHash`]).
+    #[serde(default)]
+    pub issuer_name_hash: RetiredIssuerHash,
+    /// Retired; see `issuer_name_hash`.
+    #[serde(default)]
+    pub issuer_key_hash: RetiredIssuerHash,
     /// URL to forward nonce-bearing requests to (for nonce_policy = "forward").
     /// Must be `https://` (trusted channel, FTP_ITC.1) unless `forward_insecure`
     /// is set.
