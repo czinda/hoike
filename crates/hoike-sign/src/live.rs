@@ -423,11 +423,15 @@ pub fn extract_status_for_cert(
 ) -> Result<LiveResponseSource> {
     let requested = CertId::from_der(cert_id_der).map_err(SignError::Der)?;
     let basic = parse_basic(response_der)?;
+    // The same certificate identity, not the same bytes: a request whose
+    // SHA-1 or SHA-2 digest parameters are absent names the entry stored with
+    // an explicit NULL, and the reverse. Two stored entries that both match
+    // are still ambiguous and refused below.
     let mut matches = basic
         .tbs_response_data
         .responses
         .iter()
-        .filter(|r| r.cert_id == requested);
+        .filter(|r| hoike_core::certid::cert_ids_equivalent(&r.cert_id, &requested));
     let single = matches
         .next()
         .ok_or_else(|| SignError::OcspBuilder("requested CertID absent from response".into()))?;
@@ -669,5 +673,105 @@ mod tests {
 
         let extracted = extract_status_from_response(&resp_der).unwrap();
         assert!(matches!(extracted, LiveCertStatus::Good));
+    }
+
+    fn sha256_cert_id(parameters: Option<der::Any>, serial: u8) -> CertId {
+        CertId {
+            hash_algorithm: spki::AlgorithmIdentifierOwned {
+                oid: const_oid::ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.2.1"),
+                parameters,
+            },
+            issuer_name_hash: OctetString::new(vec![0xAA; 32]).unwrap(),
+            issuer_key_hash: OctetString::new(vec![0xBB; 32]).unwrap(),
+            serial_number: x509_cert::serial_number::SerialNumber::new(&[serial]).unwrap(),
+        }
+    }
+
+    /// A signed response holding `singles`, each good except the revoked
+    /// serial 2, valid around `now`.
+    fn batched_response(singles: &[CertId], now: u64) -> Vec<u8> {
+        let mut builder =
+            OcspResponseBuilder::new(ResponderId::ByKey(OctetString::new(vec![1; 20]).unwrap()));
+        for cert_id in singles {
+            let status = if cert_id.serial_number.as_bytes() == [2u8] {
+                CertStatus::revoked(x509_ocsp::RevokedInfo {
+                    revocation_time: ocsp_time(now - 100).unwrap(),
+                    revocation_reason: None,
+                })
+            } else {
+                CertStatus::good()
+            };
+            builder = builder.with_single_response(
+                SingleResponse::new(cert_id.clone(), status, ocsp_time(now - 30).unwrap())
+                    .with_next_update(ocsp_time(now + 60).unwrap()),
+            );
+        }
+        let mut key = crate::EcdsaP256Signer::new(test_key());
+        builder
+            .sign::<_, crate::EcdsaSignatureBytes>(&mut key, None, ocsp_time(now).unwrap())
+            .unwrap()
+            .to_der()
+            .unwrap()
+    }
+
+    /// Issue 60: a stored response is found by either digest-parameter
+    /// encoding of its CertID, and by nothing else.
+    #[test]
+    fn extract_matches_absent_and_null_digest_parameters() {
+        let now = 1_700_000_000;
+        let null = || Some(der::asn1::Null.into());
+        for (stored, requested) in [(null(), None), (None, null()), (null(), null())] {
+            let response = batched_response(
+                &[
+                    sha256_cert_id(stored.clone(), 1),
+                    sha256_cert_id(stored.clone(), 2),
+                ],
+                now,
+            );
+            let good = extract_status_for_cert(
+                &response,
+                &sha256_cert_id(requested.clone(), 1).to_der().unwrap(),
+            )
+            .unwrap();
+            assert!(matches!(good.status, LiveCertStatus::Good));
+            let revoked = extract_status_for_cert(
+                &response,
+                &sha256_cert_id(requested.clone(), 2).to_der().unwrap(),
+            )
+            .unwrap();
+            assert!(matches!(revoked.status, LiveCertStatus::Revoked { .. }));
+            // Another serial is another certificate.
+            assert!(
+                extract_status_for_cert(
+                    &response,
+                    &sha256_cert_id(requested.clone(), 3).to_der().unwrap(),
+                )
+                .is_err()
+            );
+        }
+
+        // Invalid parameters name no stored entry.
+        let junk = der::Any::new(der::Tag::OctetString, vec![1u8, 2, 3]).unwrap();
+        let response = batched_response(&[sha256_cert_id(null(), 1)], now);
+        assert!(
+            extract_status_for_cert(&response, &sha256_cert_id(Some(junk), 1).to_der().unwrap(),)
+                .is_err()
+        );
+    }
+
+    /// Two stored single responses that are the same certificate under the
+    /// two encodings are ambiguous, whichever encoding is asked for.
+    #[test]
+    fn extract_refuses_two_encodings_of_one_cert_id() {
+        let now = 1_700_000_000;
+        let null = || Some(der::asn1::Null.into());
+        let response = batched_response(&[sha256_cert_id(null(), 1), sha256_cert_id(None, 1)], now);
+        for requested in [null(), None] {
+            let err =
+                extract_status_for_cert(&response, &sha256_cert_id(requested, 1).to_der().unwrap())
+                    .err()
+                    .expect("an ambiguous match must fail");
+            assert!(err.to_string().contains("ambiguous"), "{err}");
+        }
     }
 }

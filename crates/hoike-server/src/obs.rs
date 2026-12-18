@@ -396,6 +396,7 @@ mod tests {
             bundle_id: "01939f6e-b000-7000-8000-00000000000a".into(),
             epoch: 3,
             completeness: "authoritative-complete".into(),
+            configured_completeness: "authoritative-complete".into(),
             entry_count: 7,
             window: ahu::Window {
                 produced_at: 1000,
