@@ -86,3 +86,22 @@ fn check_reports_what_the_mode_implies() {
         "{out}"
     );
 }
+
+/// C11: `check_interval_hours` is now read by the signer loop, so a zero —
+/// which would check continuously — is refused, naming the key.
+#[test]
+fn check_refuses_a_zero_rotation_check_interval() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = write_config(
+        dir.path(),
+        "[server]\nmode = \"edge\"\n[storage]\nbundle_dir = \"{dir}/bundles\"\n\
+         [[ca]]\nlabel = \"test\"\n[ca.key_rotation]\ncheck_interval_hours = 0\n",
+    );
+    let output = check(&config);
+    let out = text(&output);
+    assert_eq!(output.status.code(), Some(1), "{out}");
+    assert!(
+        out.contains("CA 'test': key_rotation.check_interval_hours must be at least 1"),
+        "{out}"
+    );
+}

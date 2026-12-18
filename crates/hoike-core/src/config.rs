@@ -524,12 +524,23 @@ pub struct KeyRotationConfigToml {
     /// Days before cert expiry to trigger rotation warning/action (default: 7).
     #[serde(default = "default_renew_before_days")]
     pub renew_before_days: u64,
-    /// Hours between rotation checks (default: 1).
+    /// Hours between checks of the responder certificate's expiry
+    /// (default: 1). The signer loop wakes at this cadence between signing
+    /// passes; a signing pass also checks, so the certificate is never checked
+    /// less often than once per `batch_interval`. Must be at least 1.
     #[serde(default = "default_check_interval_hours")]
     pub check_interval_hours: u64,
-    /// Shell command to execute when rotation is needed.
-    /// The command receives CA label and cert path as arguments.
+    /// Shell command to execute when rotation is needed. It runs as
+    /// `sh -c <command>` with no arguments: name the certificate and key
+    /// paths in the command itself.
     pub rotation_command: Option<String>,
+}
+
+impl KeyRotationConfigToml {
+    /// `check_interval_hours` in seconds.
+    pub fn check_interval_secs(&self) -> u64 {
+        self.check_interval_hours.saturating_mul(3600)
+    }
 }
 
 fn default_renew_before_days() -> u64 {
@@ -932,6 +943,15 @@ impl Config {
                 )));
             }
             ca.validate_source()?;
+            if let Some(rotation) = &ca.key_rotation {
+                if rotation.check_interval_hours == 0 {
+                    return Err(crate::error::CoreError::Config(format!(
+                        "CA '{}': key_rotation.check_interval_hours must be at least 1 — \
+                         0 would check the responder certificate continuously",
+                        ca.label
+                    )));
+                }
+            }
         }
         if self.needs_signing() {
             for ca in &self.ca {

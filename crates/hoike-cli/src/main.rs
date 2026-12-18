@@ -657,10 +657,173 @@ async fn prepare_signer_material(ca: &hoike_core::config::CaConfig) -> Result<()
 }
 
 /// Off-cycle urgent-revocation poll cadence (seconds). When any CA enables
-/// `urgent_revocation`, the loop wakes at `min(batch_interval, URGENT_POLL_SECS)`
-/// and, on the wakes between full passes, checks for newly-revoked serials so a
-/// fresh revocation does not wait a whole batch interval to propagate.
+/// `urgent_revocation`, the loop also wakes every `URGENT_POLL_SECS` between
+/// full passes and checks for newly-revoked serials, so a fresh revocation
+/// does not wait a whole batch interval to propagate.
 const URGENT_POLL_SECS: u64 = 300;
+
+/// What is due on one wake of the signer loop.
+#[derive(Debug, PartialEq, Eq)]
+struct SignerWake {
+    /// A full signing pass. It checks every CA's signing material itself.
+    full: bool,
+    /// CAs whose responder certificate is due an expiry check between
+    /// signing passes (`key_rotation.check_interval_hours`).
+    rotation_due: Vec<String>,
+    /// Run the off-cycle urgent-revocation check.
+    urgent: bool,
+}
+
+/// One CA's between-passes certificate check timer.
+#[derive(Debug)]
+struct RotationTimer {
+    label: String,
+    interval: u64,
+    elapsed: u64,
+}
+
+/// When the signer loop wakes, and what each wake does.
+///
+/// Three cadences share one timer: the full signing pass
+/// (`min(batch_interval)`), the urgent-revocation poll ([`URGENT_POLL_SECS`],
+/// when any CA enables it) and the responder-certificate expiry check
+/// (`key_rotation.check_interval_hours`, per CA with a `key_rotation` block
+/// and a `responder_cert`). The loop sleeps until the earliest of them is
+/// due, so no cadence is rounded up to a multiple of another.
+///
+/// A full pass checks every CA's certificate and covers new revocations, so
+/// it restarts every timer: the certificate is never checked less often than
+/// it was before `check_interval_hours` took effect (C11) — only more often,
+/// when the setting asks for it.
+#[derive(Debug)]
+struct SignerSchedule {
+    full_interval: u64,
+    urgent: bool,
+    rotation: Vec<RotationTimer>,
+    since_full: u64,
+    since_urgent: u64,
+}
+
+impl SignerSchedule {
+    fn from_config(config: &hoike_core::Config) -> Self {
+        let full_interval = config
+            .ca
+            .iter()
+            .map(|c| c.batch_interval)
+            .min()
+            .unwrap_or(3600)
+            .max(1);
+        let urgent = config
+            .ca
+            .iter()
+            .any(|c| c.urgent_revocation && c.source.is_some());
+        let rotation = config
+            .ca
+            .iter()
+            .filter(|c| c.responder_cert.is_some())
+            .filter_map(|c| {
+                c.key_rotation.as_ref().map(|r| RotationTimer {
+                    label: c.label.clone(),
+                    // Validation refuses 0; never spin if it is bypassed.
+                    interval: r.check_interval_secs().max(1),
+                    elapsed: 0,
+                })
+            })
+            .collect();
+        Self {
+            full_interval,
+            urgent,
+            rotation,
+            since_full: 0,
+            since_urgent: 0,
+        }
+    }
+
+    /// The shortest rotation-check interval, if any CA has one.
+    fn rotation_interval(&self) -> Option<u64> {
+        self.rotation.iter().map(|t| t.interval).min()
+    }
+
+    /// Seconds until the earliest cadence is next due.
+    fn next_sleep(&self) -> u64 {
+        let mut next = self.full_interval.saturating_sub(self.since_full);
+        if self.urgent {
+            next = next.min(URGENT_POLL_SECS.saturating_sub(self.since_urgent));
+        }
+        for timer in &self.rotation {
+            next = next.min(timer.interval.saturating_sub(timer.elapsed));
+        }
+        next.max(1)
+    }
+
+    /// Account for `slept` seconds and report what is due.
+    fn advance(&mut self, slept: u64) -> SignerWake {
+        self.since_full = self.since_full.saturating_add(slept);
+        if self.since_full >= self.full_interval {
+            self.since_full = 0;
+            self.since_urgent = 0;
+            for timer in &mut self.rotation {
+                timer.elapsed = 0;
+            }
+            return SignerWake {
+                full: true,
+                rotation_due: Vec::new(),
+                urgent: false,
+            };
+        }
+        let mut rotation_due = Vec::new();
+        for timer in &mut self.rotation {
+            timer.elapsed = timer.elapsed.saturating_add(slept);
+            if timer.elapsed >= timer.interval {
+                timer.elapsed = 0;
+                rotation_due.push(timer.label.clone());
+            }
+        }
+        let mut urgent = false;
+        if self.urgent {
+            self.since_urgent = self.since_urgent.saturating_add(slept);
+            if self.since_urgent >= URGENT_POLL_SECS {
+                self.since_urgent = 0;
+                urgent = true;
+            }
+        }
+        SignerWake {
+            full: false,
+            rotation_due,
+            urgent,
+        }
+    }
+}
+
+/// The responder-certificate check between signing passes: the material half
+/// of a full pass, for the CAs whose `check_interval_hours` has elapsed.
+///
+/// A certificate that has entered its renewal window is logged and, when a
+/// `rotation_command` is configured, renewed now rather than at the next
+/// `batch_interval`; live-nonce signing then picks the replacement up at
+/// once. No generation is produced: batch signing reads the certificate at
+/// its next pass. Runs under the signing-context lock, like every other
+/// writer of signing material.
+async fn rotation_check_pass(
+    state: &hoike_server::AppState,
+    config: &hoike_core::Config,
+    ctx: &Arc<hoike_server::SignerContext>,
+    due: &[String],
+) {
+    let _sources = ctx.sources.lock().await;
+    for ca in config.ca.iter().filter(|ca| due.contains(&ca.label)) {
+        match prepare_signer_material(ca).await {
+            Ok(()) => {
+                if let Err(e) = state.reload_live_signer(ca) {
+                    error!(ca = ca.label, error = %e, "rotation check: live material reload failed");
+                }
+            }
+            Err(e) => {
+                error!(ca = ca.label, error = %e, "rotation check: signing material rejected");
+            }
+        }
+    }
+}
 
 async fn run_signer_loop(
     state: hoike_server::AppState,
@@ -668,27 +831,14 @@ async fn run_signer_loop(
     ctx: Arc<hoike_server::SignerContext>,
     gossip: Option<Arc<hoike_gossip::GossipNode>>,
 ) {
-    let min_interval = config
-        .ca
-        .iter()
-        .map(|c| c.batch_interval)
-        .min()
-        .unwrap_or(3600);
-
-    let any_urgent = config
-        .ca
-        .iter()
-        .any(|c| c.urgent_revocation && c.source.is_some());
-    let poll_interval = if any_urgent {
-        min_interval.min(URGENT_POLL_SECS)
-    } else {
-        min_interval
-    };
+    let mut schedule = SignerSchedule::from_config(&config);
+    let any_urgent = schedule.urgent;
 
     info!(
-        interval_secs = min_interval,
-        poll_secs = poll_interval,
+        interval_secs = schedule.full_interval,
+        poll_secs = schedule.next_sleep(),
         urgent = any_urgent,
+        rotation_check_secs = schedule.rotation_interval(),
         mode = config.server.mode.as_str(),
         "signer loop starting"
     );
@@ -713,23 +863,23 @@ async fn run_signer_loop(
         }
     }
 
-    let mut elapsed_since_full = 0u64;
-
     loop {
-        tokio::time::sleep(std::time::Duration::from_secs(poll_interval)).await;
-        elapsed_since_full = elapsed_since_full.saturating_add(poll_interval);
-        let do_full = elapsed_since_full >= min_interval;
+        let sleep_secs = schedule.next_sleep();
+        tokio::time::sleep(std::time::Duration::from_secs(sleep_secs)).await;
+        let wake = schedule.advance(sleep_secs);
 
-        // Off-cycle urgent-revocation check on the wakes between full passes.
-        // A full pass covers new revocations anyway, so it is skipped there.
-        if any_urgent && !do_full {
-            urgent_revocation_pass(&state, &config, &ctx, &gossip, &mut known_revoked).await;
+        if !wake.full {
+            // Between full passes: the certificate check first, so an urgent
+            // off-cycle bundle is signed under a certificate that was just
+            // looked at. A full pass covers both, so neither runs there.
+            if !wake.rotation_due.is_empty() {
+                rotation_check_pass(&state, &config, &ctx, &wake.rotation_due).await;
+            }
+            if wake.urgent {
+                urgent_revocation_pass(&state, &config, &ctx, &gossip, &mut known_revoked).await;
+            }
             continue;
         }
-        if !do_full {
-            continue;
-        }
-        elapsed_since_full = 0;
 
         // Serialize key rotation and generation against on-demand management.
         let sources = ctx.sources.lock().await;
@@ -1443,6 +1593,9 @@ fn run_check(config_path: PathBuf) {
                         println!("    Subject:  {}", info.subject);
                         println!("    Issuer:   {}", info.issuer);
                         println!("    Days remaining: {}", info.days_remaining);
+                        if config.needs_signing() {
+                            println!("    Expiry check: {}", expiry_check_cadence(&config, ca));
+                        }
                         println!(
                             "    OCSP Signing EKU: {}",
                             if info.has_ocsp_signing_eku {
@@ -1494,6 +1647,33 @@ fn run_check(config_path: PathBuf) {
     if let Err(e) = check_bundles(&config, &bundle_paths) {
         eprintln!("  Bundle:    FAIL — {e}");
         std::process::exit(1);
+    }
+}
+
+/// How often a running signer looks at this CA's responder certificate.
+///
+/// Every signing pass checks it — and passes run at the shortest
+/// `batch_interval` of any CA — and `key_rotation.check_interval_hours` adds
+/// checks between passes. Printed by `hoike check` so the cadence an operator
+/// configured is the one they read back.
+fn expiry_check_cadence(config: &hoike_core::Config, ca: &hoike_core::config::CaConfig) -> String {
+    let pass = config
+        .ca
+        .iter()
+        .map(|c| c.batch_interval)
+        .min()
+        .unwrap_or(ca.batch_interval);
+    match &ca.key_rotation {
+        Some(rotation) if rotation.check_interval_secs() < pass => format!(
+            "every {} s (key_rotation.check_interval_hours = {}), and at each signing pass",
+            rotation.check_interval_secs(),
+            rotation.check_interval_hours
+        ),
+        Some(rotation) => format!(
+            "at each signing pass, every {pass} s (check_interval_hours = {} is not shorter)",
+            rotation.check_interval_hours
+        ),
+        None => format!("at each signing pass, every {pass} s (no key_rotation block)"),
     }
 }
 
@@ -2472,6 +2652,365 @@ rotation_command = "cp '{0}/valid.der' '{0}/active.der'"
         )
         .unwrap();
         assert!(prepare_signer_material(&config.ca[0]).await.is_err());
+    }
+}
+
+/// C11: `key_rotation.check_interval_hours` used to be parsed and never read,
+/// so the responder certificate was looked at once per `batch_interval`.
+#[cfg(test)]
+mod signer_schedule_tests {
+    use super::*;
+    use der::{Decode, Encode};
+    use p256::pkcs8::EncodePrivateKey;
+
+    fn config(dir: &std::path::Path, ca_blocks: &str) -> hoike_core::Config {
+        let path = dir.join("schedule.toml");
+        std::fs::write(
+            &path,
+            format!(
+                "[server]\nmode = \"signer\"\n[storage]\nbundle_dir = '{}'\n{ca_blocks}",
+                dir.display()
+            ),
+        )
+        .unwrap();
+        hoike_core::Config::from_file(&path).unwrap()
+    }
+
+    fn ca_block(label: &str, batch: u64, urgent: bool, extra: &str) -> String {
+        format!(
+            "[[ca]]\nlabel = \"{label}\"\nbatch_interval = {batch}\n\
+             urgent_revocation = {urgent}\n{extra}\n\
+             [ca.source]\ntype = \"crl\"\npath = \"unused.crl\"\nissuer_cert = \"unused.pem\"\n"
+        )
+    }
+
+    /// Run the schedule for `total` seconds; return `(time, wake)` per wake.
+    fn run(schedule: &mut SignerSchedule, total: u64) -> Vec<(u64, SignerWake)> {
+        let mut now = 0;
+        let mut wakes = Vec::new();
+        loop {
+            let sleep = schedule.next_sleep();
+            if now + sleep > total {
+                return wakes;
+            }
+            now += sleep;
+            wakes.push((now, schedule.advance(sleep)));
+        }
+    }
+
+    #[test]
+    fn an_hourly_check_runs_between_daily_passes() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(
+            dir.path(),
+            &ca_block(
+                "a",
+                86400,
+                false,
+                "responder_cert = \"r.pem\"\n[ca.key_rotation]\ncheck_interval_hours = 1",
+            ),
+        );
+        let mut schedule = SignerSchedule::from_config(&config);
+        assert_eq!(schedule.next_sleep(), 3600);
+        assert_eq!(schedule.rotation_interval(), Some(3600));
+
+        let wakes = run(&mut schedule, 2 * 86400);
+        let rotation: Vec<u64> = wakes
+            .iter()
+            .filter(|(_, w)| w.rotation_due == ["a"])
+            .map(|(t, _)| *t)
+            .collect();
+        let full: Vec<u64> = wakes
+            .iter()
+            .filter(|(_, w)| w.full)
+            .map(|(t, _)| *t)
+            .collect();
+        assert_eq!(full, [86400, 2 * 86400]);
+        // 23 checks between each pair of passes; the pass itself is the 24th.
+        assert_eq!(rotation.len(), 46);
+        assert_eq!(rotation[0], 3600);
+        assert_eq!(rotation[22], 23 * 3600);
+        assert_eq!(rotation[23], 86400 + 3600);
+        assert!(wakes.iter().all(|(_, w)| !w.urgent));
+    }
+
+    #[test]
+    fn no_key_rotation_block_leaves_the_cadence_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        // A responder certificate alone adds no timer; neither does a
+        // key_rotation block with no certificate to check.
+        let blocks = ca_block("a", 7200, false, "responder_cert = \"r.pem\"")
+            + &ca_block(
+                "b",
+                9000,
+                false,
+                "[ca.key_rotation]\ncheck_interval_hours = 1",
+            );
+        let mut schedule = SignerSchedule::from_config(&config(dir.path(), &blocks));
+        assert_eq!(schedule.rotation_interval(), None);
+        let wakes = run(&mut schedule, 3 * 7200);
+        assert_eq!(wakes.len(), 3);
+        assert!(
+            wakes
+                .iter()
+                .all(|(_, w)| w.full && w.rotation_due.is_empty())
+        );
+
+        // With urgent revocation on, the poll is the existing five minutes.
+        let mut schedule =
+            SignerSchedule::from_config(&config(dir.path(), &ca_block("a", 7200, true, "")));
+        assert_eq!(schedule.next_sleep(), URGENT_POLL_SECS);
+        let wakes = run(&mut schedule, 7200);
+        assert_eq!(wakes.iter().filter(|(_, w)| w.urgent).count(), 23);
+        assert_eq!(
+            wakes.last().unwrap(),
+            &(
+                7200,
+                SignerWake {
+                    full: true,
+                    rotation_due: vec![],
+                    urgent: false
+                }
+            )
+        );
+    }
+
+    /// The cadences do not round each other up: a pass that is due between
+    /// two certificate checks runs when it is due.
+    #[test]
+    fn a_signing_pass_is_not_delayed_by_the_check_interval() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocks = ca_block(
+            "a",
+            5000,
+            false,
+            "responder_cert = \"r.pem\"\n[ca.key_rotation]\ncheck_interval_hours = 1",
+        ) + &ca_block(
+            "b",
+            20000,
+            false,
+            "responder_cert = \"r.pem\"\n[ca.key_rotation]\ncheck_interval_hours = 2",
+        );
+        let mut schedule = SignerSchedule::from_config(&config(dir.path(), &blocks));
+        let wakes = run(&mut schedule, 10000);
+        let summary: Vec<(u64, bool, Vec<String>)> = wakes
+            .into_iter()
+            .map(|(t, w)| (t, w.full, w.rotation_due))
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                (3600, false, vec!["a".to_string()]),
+                (5000, true, vec![]),
+                (8600, false, vec!["a".to_string()]),
+                (10000, true, vec![]),
+            ]
+        );
+    }
+
+    #[test]
+    fn check_reports_the_effective_cadence() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocks = ca_block(
+            "hourly",
+            86400,
+            false,
+            "responder_cert = \"r.pem\"\n[ca.key_rotation]\ncheck_interval_hours = 1",
+        ) + &ca_block(
+            "slow",
+            86400,
+            false,
+            "responder_cert = \"r.pem\"\n[ca.key_rotation]\ncheck_interval_hours = 48",
+        ) + &ca_block("none", 86400, false, "responder_cert = \"r.pem\"");
+        let config = config(dir.path(), &blocks);
+        let line = |i: usize| expiry_check_cadence(&config, &config.ca[i]);
+        assert!(line(0).starts_with("every 3600 s (key_rotation.check_interval_hours = 1)"));
+        assert!(
+            line(1).starts_with("at each signing pass, every 86400 s (check_interval_hours = 48")
+        );
+        assert!(line(2).contains("no key_rotation block"));
+    }
+
+    /// One loadable bundle, so the responder state under the loop starts.
+    fn write_placeholder_bundle(path: &std::path::Path) {
+        use ahu::{
+            BundleBuilder, BundleType, CaScope, Completeness, Continuity, Integrity, Manifest,
+            ResponderId, ResponderIdType, Window,
+        };
+        use sha2::{Digest, Sha256};
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let manifest = Manifest {
+            format_version: 1,
+            bundle_id: uuid::Uuid::nil(),
+            producer_id: "signer-schedule-test".into(),
+            created_at: now - 1,
+            bundle_type: BundleType::Full,
+            ca_scopes: vec![CaScope {
+                hash_algorithm: vec![0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01],
+                issuer_name_hash: Sha256::digest(b"test").to_vec(),
+                issuer_key_hash: Sha256::digest(b"test-key").to_vec(),
+                epoch: 1,
+                responder_id: ResponderId {
+                    id_type: ResponderIdType::ByKey,
+                    value: vec![0xCC; 20],
+                },
+                responder_chain: None,
+                signature_algorithm: vec![0x02],
+                completeness: Completeness::Partial,
+            }],
+            window: Window {
+                produced_at: now - 1,
+                this_update_min: now - 1,
+                next_update_min: now + 86400,
+                next_update_max: now + 93600,
+            },
+            integrity: Integrity {
+                index_digest: [0; 32],
+                data_digest: [0; 32],
+            },
+            entry_count: 0,
+            continuity: Continuity {
+                prev_manifest_digest: None,
+                base_manifest_digest: None,
+                chain_length: 0,
+            },
+            shard: None,
+            compression: None,
+            extensions: None,
+        };
+        let bytes = BundleBuilder::new(manifest)
+            .build(|m| Ok(Sha256::digest(m).to_vec()))
+            .unwrap();
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    /// The exit criterion, on the real loop with the clock paused: with
+    /// `check_interval_hours = 1` and a daily `batch_interval`, a certificate
+    /// inside its renewal window is renewed within the hour, and no
+    /// generation is produced to do it.
+    #[tokio::test(start_paused = true)]
+    async fn a_certificate_in_its_renewal_window_is_rotated_within_the_hour() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let key = hoike_sign::demo_ecdsa_p256_key();
+        std::fs::write(d.join("key.der"), key.to_pkcs8_der().unwrap().as_bytes()).unwrap();
+
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let reissue = |not_after: u64| {
+            let mut cert =
+                x509_cert::Certificate::from_der(&hoike_sign::generate_seal_cert(&key).unwrap())
+                    .unwrap();
+            cert.tbs_certificate.validity.not_after = x509_cert::time::Time::GeneralTime(
+                der::asn1::GeneralizedTime::from_unix_duration(std::time::Duration::from_secs(
+                    not_after,
+                ))
+                .unwrap(),
+            );
+            cert.to_der().unwrap()
+        };
+        // Three days left: inside the 7-day renewal window, still valid.
+        let expiring = reissue(now + 3 * 86400);
+        let renewed = reissue(now + 300 * 86400);
+        std::fs::write(d.join("active.der"), &expiring).unwrap();
+        std::fs::write(d.join("renewed.der"), &renewed).unwrap();
+
+        std::fs::create_dir_all(d.join("bundles")).unwrap();
+        write_placeholder_bundle(&d.join("bundles/test.ahu"));
+        let config_path = d.join("hoike.toml");
+        std::fs::write(
+            &config_path,
+            format!(
+                r#"
+[server]
+mode = "combined"
+[storage]
+bundle_dir = '{0}/bundles'
+state_db = '{0}/state'
+allow_unauthenticated_bundles = true
+[[ca]]
+label = "test"
+batch_interval = 86400
+urgent_revocation = false
+responder_cert = '{0}/active.der'
+[ca.signing_key]
+type = "file"
+path = '{0}/key.der'
+[ca.source]
+type = "crl"
+path = '{0}/unused.crl'
+issuer_cert = '{0}/unused.pem'
+[ca.key_rotation]
+renew_before_days = 7
+check_interval_hours = 1
+rotation_command = "echo run >> '{0}/runs' && cp '{0}/renewed.der' '{0}/active.der'"
+"#,
+                d.display()
+            ),
+        )
+        .unwrap();
+        let config = hoike_core::Config::from_file(&config_path).unwrap();
+        hoike_core::StateStore::initialize(&config.storage.state_db.join("state.json")).unwrap();
+        let guard =
+            Arc::new(hoike_core::StateDirectoryLock::acquire(&config.storage.state_db).unwrap());
+        let responder = hoike_core::ResponderState::load(config.clone(), guard).unwrap();
+        let state = hoike_server::AppState::new(responder, config.clone())
+            .unwrap()
+            .with_signer_context(hoike_server::SignerContext {
+                sources: tokio::sync::Mutex::new(hoike_sign::PersistentSources::new()),
+            });
+        let ctx = state.signer.clone().unwrap();
+        let bundle_before = std::fs::read(d.join("bundles/test.ahu")).unwrap();
+
+        let handle = tokio::spawn(run_signer_loop(state, config, ctx, None));
+
+        // The command runs on a blocking thread in real time while the test
+        // clock is paused, so wait for its effect rather than for a duration.
+        let runs = || {
+            std::fs::read_to_string(d.join("runs"))
+                .map(|s| s.lines().count())
+                .unwrap_or(0)
+        };
+        let wait_for = |what: &'static str, done: &dyn Fn() -> bool| {
+            for _ in 0..500 {
+                if done() {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            panic!("timed out waiting for {what}");
+        };
+
+        // Nothing happens before the first hour is up.
+        tokio::time::sleep(std::time::Duration::from_secs(3599)).await;
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert_eq!(runs(), 0, "the check must not run before its interval");
+        assert_eq!(std::fs::read(d.join("active.der")).unwrap(), expiring);
+
+        // At one hour the certificate is noticed and rotated.
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        wait_for("the rotation command", &|| {
+            runs() == 1 && std::fs::read(d.join("active.der")).unwrap() == renewed
+        });
+
+        // The renewed certificate is outside the window: later checks run
+        // (hourly) but do not rotate again.
+        tokio::time::sleep(std::time::Duration::from_secs(5 * 3600)).await;
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert_eq!(runs(), 1, "a certificate outside its window is left alone");
+
+        // No signing pass was due in those six hours, and none ran.
+        assert_eq!(
+            std::fs::read(d.join("bundles/test.ahu")).unwrap(),
+            bundle_before,
+            "the rotation check must not produce a generation"
+        );
+        handle.abort();
     }
 }
 
