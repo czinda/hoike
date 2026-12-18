@@ -173,7 +173,9 @@ impl RevocationSource for CrlSource {
                         }
                     }
                 }
-                let serial = rc.serial_number.as_bytes().to_vec();
+                // Canonical form at ingress (C12): the DER content octets
+                // keep a `0x00` sign octet when the high bit is set.
+                let serial = crate::source::canonical_serial(rc.serial_number.as_bytes());
 
                 let reason = rc.crl_entry_extensions.as_ref().and_then(|exts| {
                     exts.iter()

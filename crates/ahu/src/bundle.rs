@@ -262,6 +262,20 @@ impl BundleBuilder {
         self.entries
             .sort_by_key(|a| (a.0.entry_key, a.0.discriminator));
 
+        // A producer must not write what every reader refuses: a repeated
+        // `(entry_key, discriminator)` pair fails `validate_sort_order` at
+        // load (§2.4.1), which for an offline transfer is after the bundle
+        // has left the signer. Refuse it here, before sealing.
+        if let Some(index) = self.entries.windows(2).position(|pair| {
+            pair[0].0.entry_key == pair[1].0.entry_key
+                && pair[0].0.discriminator == pair[1].0.discriminator
+        }) {
+            return Err(AhuError::DuplicateEntryKey {
+                index,
+                key: hex::encode(self.entries[index].0.entry_key),
+            });
+        }
+
         // Build data section and fix up offsets.
         // For ALIAS entries, deduplicate identical payloads so the data
         // is stored once even though two index records point at it.
@@ -447,6 +461,59 @@ mod tests {
 
         let missing = [0xFF; 32];
         assert!(bundle.lookup(&missing).is_none());
+    }
+
+    /// A producer must not write what the reader refuses: a repeated
+    /// `(entry_key, discriminator)` pair is an error at build, before the
+    /// seal function is called.
+    #[test]
+    fn a_duplicate_entry_key_is_refused_at_build() {
+        let key_a = crate::index::compute_entry_key(b"certid-a");
+        let key_b = crate::index::compute_entry_key(b"certid-b");
+
+        let mut builder = BundleBuilder::new(test_manifest());
+        builder.add_entry(key_b, b"first".to_vec());
+        builder.add_entry(key_a, b"other".to_vec());
+        builder.add_entry(key_b, b"second".to_vec());
+        let mut sealed = false;
+        let err = builder
+            .build(|m| {
+                sealed = true;
+                Ok(Sha256::digest(m).to_vec())
+            })
+            .unwrap_err();
+        match err {
+            AhuError::DuplicateEntryKey { key, .. } => assert_eq!(key, hex::encode(key_b)),
+            other => panic!("expected DuplicateEntryKey, got {other}"),
+        }
+        assert!(!sealed, "a refused bundle must not be sealed");
+
+        // A tombstone repeating a data record's pair is the same error.
+        let mut builder = BundleBuilder::new(test_manifest());
+        builder.add_entry(key_a, b"data".to_vec());
+        builder.add_tombstone(key_a, 0);
+        assert!(matches!(
+            builder.build(|m| Ok(Sha256::digest(m).to_vec())),
+            Err(AhuError::DuplicateEntryKey { .. })
+        ));
+    }
+
+    /// The check compares the pair, not the key alone: one key under two
+    /// discriminators (a dual-algorithm bundle) and two keys sharing one
+    /// payload (SHA-256 and SHA-1 CertIDs of one serial) both still build.
+    #[test]
+    fn one_key_under_two_discriminators_and_aliases_still_build() {
+        let key_a = crate::index::compute_entry_key(b"certid-a");
+        let key_a_sha1 = crate::index::compute_entry_key(b"certid-a-sha1");
+
+        let mut builder = BundleBuilder::new(test_manifest());
+        builder.add_dual_entry_with_discriminator(key_a, key_a_sha1, b"classical".to_vec(), 0);
+        builder.add_dual_entry_with_discriminator(key_a, key_a_sha1, b"pq".to_vec(), 1);
+        let bytes = builder.build(|m| Ok(Sha256::digest(m).to_vec())).unwrap();
+
+        let bundle = Bundle::from_bytes(&bytes).unwrap();
+        assert_eq!(bundle.index.len(), 4);
+        crate::index::validate_sort_order(&bundle.index).unwrap();
     }
 
     #[test]

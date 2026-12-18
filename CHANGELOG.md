@@ -11,8 +11,65 @@ for what is built versus what is qualified.
 
 ## [Unreleased]
 
+Four defects carried forward from 0.3.2 are fixed, and a combined node no
+longer stops answering OCSP because its first signing pass failed. **Three of
+these can stop a node or a script that ran on 0.3.2** — a mistyped
+`server.mode`, an unreadable line in `--good-serials`, and
+`check_interval_hours = 0` — each with an error that names the fix. Run
+`hoike check` on every node before upgrading it.
+
+### Fixed
+
+- **`hoike check` loads signing material the way the first pass does**
+  ([#14](https://github.com/czinda/hoike/issues/14)). On a signer or combined
+  node it now loads each CA's signing key (file, PKCS#11 or demo), applies
+  `[crypto]` policy to `sig_alg` and `certid_compat`, checks that
+  `responder_cert` certifies the key, loads the seal pair and the live-nonce
+  signer, and prints a `Signing Material` section. A failure exits 1 with the
+  message `hoike serve` would stop with. Until now a file signing key was not
+  loaded at all, so a policy violation or a key that did not match `sig_alg`
+  passed the check and failed at the restart. `hoike serve` runs the same
+  preflight before its first pass. The check does not read the revocation
+  source.
+- **An unrecognised `server.mode` is refused**
+  ([#13](https://github.com/czinda/hoike/issues/13)). The value is `edge`,
+  `signer` or `combined`, exact lowercase; anything else fails `hoike check`
+  and `hoike serve` with
+  `invalid server.mode "signr" — expected one of: edge, signer, combined (exact lowercase)`.
+  A typo used to validate and run as a node that never signed. `hoike check`
+  now prints what the mode implies (`produces bundles: yes` / `no, holds no
+  signing key`).
+- **One serial is one entry, however it is written**
+  ([#12](https://github.com/czinda/hoike/issues/12)). `0A`, `000A`, `0x0a` and
+  `00:0a` are the same serial in a CRL and in `--good-serials`. A serial in
+  both is signed once, as revoked, and `hoike sign` prints how many there
+  were. It used to write a bundle with a duplicate entry key, which readers
+  refuse at load. The generator and the `ahu` bundle builder now refuse a
+  repeated entry key themselves, so no caller can write such a bundle.
+- **`key_rotation.check_interval_hours` takes effect**
+  ([#11](https://github.com/czinda/hoike/issues/11)). A CA with a
+  `[ca.X.key_rotation]` block and a `responder_cert` has its certificate
+  checked on that interval between signing passes, and `rotation_command`
+  runs when it is due. The setting used to be parsed and ignored, so the
+  cadence was `batch_interval`. `hoike check` prints the resulting cadence.
+
+### Security
+
+- The container image's base, `gcr.io/distroless/cc-debian13`, carries
+  `libc6 2.41-12+deb13u6`, which the image scan reports for CVE-2026-146838
+  (glibc, CP1255 character set; HIGH) as of 2026-12-18. Debian 13 has no
+  fixed package yet. The scan accepts this one finding until 2027-01-17
+  (`.trivyignore.yaml`) and fails on it again after that date; every other
+  HIGH or CRITICAL finding still fails it. hoike does not convert text in
+  CP1255.
+
 ### Added
 
+- **`hoike_signer_generation_failures_total{trigger}`** counts failed signing
+  passes (`startup`, `scheduled`, `urgent`, `on_demand`, `on_demand_all`),
+  exported at zero from startup. The `HoikeSignerPassFailing` alert rule in
+  `deploy/prometheus/` fires on it. The `signer_generation_failed` audit event
+  gains `trigger = "startup"`.
 - **TLS for the PostgreSQL and MariaDB issuance mirrors.** `sslmode=verify-full`
   (PostgreSQL) and `ssl-mode=VERIFY_IDENTITY` (MariaDB) in the DSN connect over
   TLS 1.2 or 1.3 and verify the server certificate and host name against the
@@ -28,6 +85,26 @@ for what is built versus what is qualified.
 
 ### Changed
 
+- **A combined node keeps serving when its first signing pass fails.**
+  `hoike serve` in `combined` mode used to exit there, so a revocation source
+  that was unreachable or stale at restart took the responder down with a
+  valid generation on disk. It now prints `Initial signer pass failed: …` and
+  `Continuing in combined mode`, serves the generation it has, and retries at
+  the next `batch_interval`. A `signer` still exits, a combined node with no
+  loadable generation still exits, and unusable signing material stops both
+  at the preflight. **A supervisor that relied on the exit to notice a
+  failed first pass must watch the metric or the audit event instead.**
+- **A line in `--good-serials` that is not a serial stops `hoike sign`** with
+  the file and line number, and nothing is written. It used to be skipped
+  with a warning, which left that certificate answering `unauthorized`. Blank
+  lines and `#` comments are still skipped; a serial longer than 20 octets is
+  refused.
+- `key_rotation.check_interval_hours = 0` is a configuration error.
+- A signing pass now runs `batch_interval` seconds after the previous one. It
+  used to be rounded up to a multiple of the 300-second urgent poll when
+  `urgent_revocation` was on.
+- The Prometheus recorder is installed before the first signing pass, so a
+  failure there is counted.
 - `sslmode=require` and `ssl-mode=REQUIRED` are refused with an error that
   names the verifying mode: they encrypt without authenticating the server.
   Before this release every TLS-requesting value was refused, so no working

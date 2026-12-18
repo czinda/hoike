@@ -1027,3 +1027,68 @@ fn crypto_policy_section_is_validated() {
         "unknown [crypto] keys are rejected"
     );
 }
+
+/// C17: `server.mode` is a closed set. A typo used to parse, skip every
+/// signer check and run as an undefined serving-only node.
+fn parse_with_server_section(server: &str) -> Result<Config, String> {
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("hoike.toml");
+    std::fs::write(
+        &config_path,
+        format!(
+            "[server]\n{server}\n[storage]\nbundle_dir = \"{}\"\n",
+            dir.path().display()
+        ),
+    )
+    .unwrap();
+    Config::from_file(&config_path).map_err(|e| e.to_string())
+}
+
+#[test]
+fn unrecognised_server_mode_is_a_parse_error() {
+    for bad in ["signr", "Signer", " signer", "EDGE", "", "edge,signer"] {
+        let err = match parse_with_server_section(&format!("mode = \"{bad}\"")) {
+            Ok(config) => panic!("mode {bad:?} was accepted as {}", config.server.mode),
+            Err(e) => e,
+        };
+        assert!(
+            err.contains(&format!("invalid server.mode \"{bad}\"")),
+            "mode {bad:?}: the error must name the key and the value, got: {err}"
+        );
+        assert!(
+            err.contains("expected one of: edge, signer, combined"),
+            "mode {bad:?}: the error must list the accepted values, got: {err}"
+        );
+    }
+}
+
+#[test]
+fn recognised_server_modes_parse_and_an_omitted_mode_is_edge() {
+    use hoike_core::config::ServerMode;
+
+    let omitted = parse_with_server_section("").unwrap();
+    assert_eq!(omitted.server.mode, ServerMode::Edge);
+    assert!(!omitted.needs_signing());
+
+    for (text, mode, signs) in [
+        ("edge", ServerMode::Edge, false),
+        ("signer", ServerMode::Signer, true),
+        ("combined", ServerMode::Combined, true),
+    ] {
+        let config = parse_with_server_section(&format!("mode = \"{text}\"")).unwrap();
+        assert_eq!(config.server.mode, mode);
+        assert_eq!(config.needs_signing(), signs, "{text}");
+        // The admin API and the logs emit the configured spelling; the web UI
+        // compares against it.
+        assert_eq!(config.server.mode.to_string(), text);
+        assert_eq!(
+            serde_json::to_value(config.server.mode).unwrap(),
+            serde_json::Value::String(text.into())
+        );
+    }
+}
+
+#[test]
+fn a_non_string_server_mode_is_a_parse_error() {
+    assert!(parse_with_server_section("mode = 1").is_err());
+}

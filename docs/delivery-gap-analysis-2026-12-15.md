@@ -39,9 +39,9 @@
 >
 > Still open and unchanged: **C1–C6**, **C10**,
 > **D5**, **E**, **G2**, **G3**. Three findings are newly raised: **C11**
-> (`check_interval_hours` dead knob, open), **C12** (duplicate entry key from
+> (`check_interval_hours` dead knob, fixed 2026-12-18), **C12** (duplicate entry key from
 > a revoked serial repeated in the good-serial list under a different
-> encoding, open) and **C13** (the published
+> encoding, fixed 2026-12-18) and **C13** (the published
 > container image cannot start — fixed 2026-12-16, with a smoke-test gate).
 >
 > **On A1:** a `v0.2.0` tag already exists, on a commit from 2026-08-27 that is
@@ -320,7 +320,8 @@ signal to the client. Defensible under RFC 9919's single-Request profile, and
 documented.
 
 **C11 — `key_rotation.check_interval_hours` is parsed and never used.** 🟢
-*(found 2026-12-16 while writing the runbook)* `KeyRotationConfigToml` accepts
+*(found 2026-12-16 while writing the runbook; fixed 2026-12-18, after 0.3.2 —
+the signer loop now checks on that interval between passes)* `KeyRotationConfigToml` accepts
 the key with a 1-hour default, and nothing in the workspace reads it — `grep -r
 check_interval_hours crates/ --include=*.rs` returns only the declaration and
 its default. The responder certificate is in fact checked once before startup
@@ -332,7 +333,8 @@ either to consume it or to reject it.
 
 **C12 — A revoked serial repeated in `--good-serials` under a different
 encoding fails only at load.** 🟡 *(found 2026-12-16, cause refined
-2026-12-17)* The two inputs are merged in a map keyed by the serial's **raw
+2026-12-17; fixed 2026-12-18, after 0.3.2 — serials are canonicalised and a
+repeated entry key is refused at signing)* The two inputs are merged in a map keyed by the serial's **raw
 bytes** (`main.rs`, `entry(serial).or_insert(Good)`). A byte-identical serial
 in both inputs is therefore handled correctly — the revocation wins and one
 entry is produced. The defect is narrower: the same integer written with
@@ -406,8 +408,9 @@ way) and the 24 npm packages behind the embedded web UI, whose minified bundle
 keeps only React's banner. It ships in every archive and the image, and the
 Security Audit job fails a lockfile change that does not regenerate it.
 
-**C17 — An unrecognised `server.mode` is accepted.** 🟡 *(found 2026-12-17,
-open)* `server.mode` is a free string: only the exact values `signer` and
+**C17 — An unrecognised `server.mode` is accepted.** 🟡 *(found 2026-12-17;
+fixed 2026-12-18, after 0.3.2 — the mode is a closed set and anything else is
+a configuration error)* `server.mode` is a free string: only the exact values `signer` and
 `combined` enable signing, and nothing rejects any other value. Measured on the
 0.3.0 binary with a complete signer configuration and `mode = "signr"`:
 `hoike check` prints `Config: OK` and `Mode: signr`, and `hoike serve` runs as
@@ -418,7 +421,9 @@ then the `Mode:` line of `hoike check` and the bundle-age alerts are the
 detection.
 
 **C18 — `hoike check` does not load file signing keys or evaluate `[crypto]` policy for them.** 🟡
-*(found 2026-12-17 on 0.3.1, open)* The PKCS#11 probe applies the policy, so a
+*(found 2026-12-17 on 0.3.1; fixed 2026-12-18, after 0.3.2 — `hoike check`
+and startup run the first pass's material loading, and a combined node keeps
+serving when its first pass fails)* The PKCS#11 probe applies the policy, so a
 violating HSM key fails `hoike check`. A file key is not checked: with an
 ECDSA P-384 file key and `policy = "cnsa-2.0"`, `hoike check` exits 0 and
 prints nothing about the policy, and `hoike serve` then exits 1 with `Initial

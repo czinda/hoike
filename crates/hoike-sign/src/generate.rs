@@ -502,6 +502,14 @@ fn prepare_entries(
     next_update_base: u64,
 ) -> Result<Vec<PreparedEntry>> {
     let mut prepared = Vec::with_capacity(snapshot.entries.len());
+    // C12: one CertID per snapshot serial. Sources hand over canonical
+    // serials, so a collision means a source did not — refuse here, naming
+    // both spellings, instead of writing a bundle the reader will reject.
+    // Keys are compared within this snapshot only: the SHA-256 and SHA-1
+    // CertIDs of one serial are distinct keys, and a second algorithm's
+    // records reuse these keys under another discriminator.
+    let mut seen_keys: std::collections::HashMap<[u8; 32], &Vec<u8>> =
+        std::collections::HashMap::with_capacity(snapshot.entries.len());
     for (serial, status) in &snapshot.entries {
         // archive_cutoff: drop long-expired certificates so the bundle does not
         // grow without bound. Only entries with a KNOWN notAfter are eligible —
@@ -607,6 +615,16 @@ fn prepare_entries(
                     entry_keys: vec![ek256, ek1],
                     single_responses: vec![single_sha256, single_sha1],
                 });
+            }
+        }
+        if let Some(entry) = prepared.last() {
+            for key in &entry.entry_keys {
+                if let Some(first) = seen_keys.insert(*key, serial) {
+                    return Err(SignError::DuplicateCertId {
+                        serial_a: hex::encode_upper(first),
+                        serial_b: hex::encode_upper(serial),
+                    });
+                }
             }
         }
     }
@@ -802,6 +820,49 @@ mod tests {
         // v7's leading 48 bits are a millisecond timestamp, so the later run's
         // id must not sort before the earlier one.
         assert!(first.as_bytes()[..6] <= second.as_bytes()[..6]);
+    }
+
+    /// C12: a source that hands over one serial number in two spellings is
+    /// refused with both named, in every CertID mode, before anything is
+    /// signed or sealed.
+    #[test]
+    fn two_spellings_of_one_serial_are_refused() {
+        let ca = test_ca();
+        for compat in [
+            CertIdCompat::Sha256Only,
+            CertIdCompat::Sha1Only,
+            CertIdCompat::Dual,
+        ] {
+            let mut snapshot = test_snapshot();
+            snapshot
+                .entries
+                .insert(vec![0x00, 42u8], CertificateStatus::Good);
+            let config = GenerationConfig {
+                certid_compat: compat,
+                ..Default::default()
+            };
+            let mut key = crate::EcdsaP256Signer::new(test_signing_key());
+            let mut sealed = false;
+            let err = produce_bundle::<_, crate::EcdsaSignatureBytes>(
+                &ca,
+                &snapshot,
+                &config,
+                &mut key,
+                |m| {
+                    sealed = true;
+                    Ok(Sha256::digest(m).to_vec())
+                },
+                None,
+            )
+            .unwrap_err();
+            match err {
+                SignError::DuplicateCertId { serial_a, serial_b } => {
+                    assert_eq!((serial_a.as_str(), serial_b.as_str()), ("002A", "2A"));
+                }
+                other => panic!("expected DuplicateCertId, got {other}"),
+            }
+            assert!(!sealed, "nothing may be sealed");
+        }
     }
 
     #[test]

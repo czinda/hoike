@@ -505,4 +505,27 @@ fn softhsm_token_signs_every_supported_algorithm() {
     let err = hoike_sign::orchestrate::probe_pkcs11_signing_key(&config.ca[0], &config.crypto)
         .unwrap_err();
     assert!(err.contains("policy"), "{err}");
+    // The signer preflight (`hoike check`, startup, and the first step of
+    // every pass) refuses the same key for the same reason.
+    let err = hoike_sign::orchestrate::preflight_signer_material(&config.ca[0], &config.crypto)
+        .unwrap_err();
+    assert!(err.contains("policy"), "{err}");
+
+    // C18: the preflight passes a valid token scope, and covers what the
+    // token probe does not look at — the CertID digests. SHA-1 CertIDs under
+    // a policy that refuses them used to pass `hoike check` for a PKCS#11 key
+    // and fail the first signing pass.
+    let (mut config, _, _) = hsm_scope(&token, "rsa-pss-sha256", "rsa", None);
+    let report =
+        hoike_sign::orchestrate::preflight_signer_material(&config.ca[0], &config.crypto).unwrap();
+    assert_eq!(report.key_source, "PKCS#11 token");
+    assert_eq!(report.provider, "pkcs11");
+    assert_eq!(report.algorithm, "rsa-pss-sha256");
+    config.ca[0].certid_compat = "dual".into();
+    config.crypto.allow_sha1_certid = Some(false);
+    hoike_sign::orchestrate::probe_pkcs11_signing_key(&config.ca[0], &config.crypto)
+        .expect("the token probe does not evaluate CertID policy");
+    let err = hoike_sign::orchestrate::preflight_signer_material(&config.ca[0], &config.crypto)
+        .unwrap_err();
+    assert!(err.contains("forbids SHA-1 CertIDs"), "{err}");
 }

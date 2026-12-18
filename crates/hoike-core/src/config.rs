@@ -135,11 +135,83 @@ fn default_gossip_auth_mode() -> String {
     "required".into()
 }
 
+/// What a node does: `server.mode`.
+///
+/// A closed set. An unrecognised value is a parse error, so a typo such as
+/// `"signr"` can never run as an undefined serving-only node (C17). The
+/// lowercase spellings are the configuration, log and admin-API contract —
+/// the web UI compares against them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ServerMode {
+    /// Serves pre-signed bundles; holds no signing key.
+    #[default]
+    Edge,
+    /// Produces bundles; serves live-nonce answers only where configured.
+    Signer,
+    /// Produces bundles and serves them from the same process.
+    Combined,
+}
+
+impl ServerMode {
+    /// Every accepted spelling, in documentation order.
+    pub const NAMES: [&'static str; 3] = ["edge", "signer", "combined"];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ServerMode::Edge => "edge",
+            ServerMode::Signer => "signer",
+            ServerMode::Combined => "combined",
+        }
+    }
+
+    /// Exact lowercase match only: `Signer` and ` signer` are errors.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "edge" => Some(ServerMode::Edge),
+            "signer" => Some(ServerMode::Signer),
+            "combined" => Some(ServerMode::Combined),
+            _ => None,
+        }
+    }
+
+    /// Whether this mode runs the signer loop and needs signing material.
+    pub fn signs(self) -> bool {
+        match self {
+            ServerMode::Edge => false,
+            ServerMode::Signer | ServerMode::Combined => true,
+        }
+    }
+}
+
+impl std::fmt::Display for ServerMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl serde::Serialize for ServerMode {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for ServerMode {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = String::deserialize(deserializer)?;
+        ServerMode::parse(&value).ok_or_else(|| {
+            serde::de::Error::custom(format!(
+                "invalid server.mode \"{value}\" — expected one of: {} (exact lowercase)",
+                ServerMode::NAMES.join(", ")
+            ))
+        })
+    }
+}
+
 #[derive(Debug, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct ServerConfig {
-    #[serde(default = "default_mode")]
-    pub mode: String,
+    #[serde(default)]
+    pub mode: ServerMode,
     #[serde(default = "default_listen")]
     pub listen: String,
     #[serde(default = "default_max_request")]
@@ -452,12 +524,23 @@ pub struct KeyRotationConfigToml {
     /// Days before cert expiry to trigger rotation warning/action (default: 7).
     #[serde(default = "default_renew_before_days")]
     pub renew_before_days: u64,
-    /// Hours between rotation checks (default: 1).
+    /// Hours between checks of the responder certificate's expiry
+    /// (default: 1). The signer loop wakes at this cadence between signing
+    /// passes; a signing pass also checks, so the certificate is never checked
+    /// less often than once per `batch_interval`. Must be at least 1.
     #[serde(default = "default_check_interval_hours")]
     pub check_interval_hours: u64,
-    /// Shell command to execute when rotation is needed.
-    /// The command receives CA label and cert path as arguments.
+    /// Shell command to execute when rotation is needed. It runs as
+    /// `sh -c <command>` with no arguments: name the certificate and key
+    /// paths in the command itself.
     pub rotation_command: Option<String>,
+}
+
+impl KeyRotationConfigToml {
+    /// `check_interval_hours` in seconds.
+    pub fn check_interval_secs(&self) -> u64 {
+        self.check_interval_hours.saturating_mul(3600)
+    }
 }
 
 fn default_renew_before_days() -> u64 {
@@ -600,9 +683,6 @@ fn default_sync_filter() -> Option<String> {
     Some("(objectClass=certificateRecord)".into())
 }
 
-fn default_mode() -> String {
-    "edge".into()
-}
 fn default_listen() -> String {
     "0.0.0.0:2560".into()
 }
@@ -647,7 +727,7 @@ impl Config {
     }
 
     pub fn is_combined(&self) -> bool {
-        self.server.mode == "combined"
+        matches!(self.server.mode, ServerMode::Combined)
     }
 
     /// Resolve the configured bundle destination for a CA label (design
@@ -711,11 +791,11 @@ impl Config {
     }
 
     pub fn is_signer(&self) -> bool {
-        self.server.mode == "signer"
+        matches!(self.server.mode, ServerMode::Signer)
     }
 
     pub fn needs_signing(&self) -> bool {
-        self.is_combined() || self.is_signer()
+        self.server.mode.signs()
     }
 
     /// Validate the actual build before binding listeners or producing bundles.
@@ -863,6 +943,15 @@ impl Config {
                 )));
             }
             ca.validate_source()?;
+            if let Some(rotation) = &ca.key_rotation {
+                if rotation.check_interval_hours == 0 {
+                    return Err(crate::error::CoreError::Config(format!(
+                        "CA '{}': key_rotation.check_interval_hours must be at least 1 — \
+                         0 would check the responder certificate continuously",
+                        ca.label
+                    )));
+                }
+            }
         }
         if self.needs_signing() {
             for ca in &self.ca {

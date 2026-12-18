@@ -125,6 +125,21 @@ mod imp {
             "hoike_signer_generation_duration_seconds",
             "Signer bundle-generation latency in seconds, by CA"
         );
+        describe_counter!(
+            "hoike_signer_generation_failures_total",
+            "Signing passes that failed, by trigger \
+             (startup|scheduled|urgent|on_demand|on_demand_all)"
+        );
+        // Export every trigger at zero from the start. A counter that first
+        // appears at 1 is not an increase to Prometheus, so without this the
+        // first failure of each kind would raise no alert.
+        for trigger in SIGNER_FAILURE_TRIGGERS {
+            metrics::counter!(
+                "hoike_signer_generation_failures_total",
+                "trigger" => trigger,
+            )
+            .increment(0);
+        }
         describe_gauge!(
             "hoike_gossip_members",
             "Known gossip fleet members by SWIM state (alive/suspect/down)"
@@ -211,6 +226,27 @@ mod imp {
             .record(seconds);
     }
 
+    /// Every value `record_signer_generation_failure` is called with.
+    const SIGNER_FAILURE_TRIGGERS: [&str; 5] = [
+        "startup",
+        "scheduled",
+        "urgent",
+        "on_demand",
+        "on_demand_all",
+    ];
+
+    /// A signing pass failed. `trigger` is the same fixed value the
+    /// `signer_generation_failed` audit event carries. A combined node keeps
+    /// serving its last generation through such a failure, so this counter —
+    /// not a dead process — is how the failure is seen.
+    pub fn record_signer_generation_failure(trigger: &'static str) {
+        metrics::counter!(
+            "hoike_signer_generation_failures_total",
+            "trigger" => trigger,
+        )
+        .increment(1);
+    }
+
     /// Set the fleet-membership gauge from a scrape-time census of SWIM states.
     /// Values are absolute counts per state; a state with zero members is still
     /// emitted so the series never silently disappears from a scrape.
@@ -270,6 +306,8 @@ mod imp {
     pub fn record_bundle_load_failure(_ca: &str, _reason: &'static str) {}
     #[inline]
     pub fn record_signer_generation(_ca: &str, _seconds: f64) {}
+
+    pub fn record_signer_generation_failure(_trigger: &'static str) {}
     #[inline]
     pub fn record_gossip_members(_alive: u64, _suspect: u64, _down: u64) {}
     #[inline]
@@ -349,6 +387,7 @@ mod tests {
         record_serials_query("ca-a", "enumerate");
         record_bundle_load_failure("ca-a", "rollback");
         record_signer_generation("ca-a", 0.05);
+        record_signer_generation_failure("startup");
         record_completeness_downgrade("ca-a");
 
         let scopes = [ScopeDetail {
@@ -377,6 +416,7 @@ mod tests {
             "hoike_completeness_downgrades_total",
             "hoike_bundle_load_failures_total",
             "hoike_signer_generation_duration_seconds",
+            "hoike_signer_generation_failures_total",
             "hoike_bundle_epoch",
             "hoike_bundle_entries",
             "hoike_bundle_age_seconds",
@@ -386,6 +426,17 @@ mod tests {
                 body.contains(series),
                 "exposition must contain {series}; got:\n{body}"
             );
+        }
+        // Each failure trigger is exported from the start, at zero until it
+        // happens, so the first failure is an increase a rule can see.
+        assert!(
+            body.contains(r#"hoike_signer_generation_failures_total{trigger="startup"} 1"#),
+            "{body}"
+        );
+        for trigger in ["scheduled", "urgent", "on_demand", "on_demand_all"] {
+            let line =
+                format!(r#"hoike_signer_generation_failures_total{{trigger="{trigger}"}} 0"#);
+            assert!(body.contains(&line), "missing {line}:\n{body}");
         }
         // Spot-check a computed gauge value: age = now(2000) - produced_at(1000).
         assert!(
