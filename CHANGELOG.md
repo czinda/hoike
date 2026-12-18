@@ -25,9 +25,45 @@ for what is built versus what is qualified.
   web CA**, not only `mirror_tls_ca`; PostgreSQL trusts only `mirror_tls_ca`.
 - `scripts/sql-mirror-tls-lab.sh` starts the database servers the TLS tests
   use.
+- **The 389 DS change feeds run against a live directory.**
+  `crates/hoike-sign/tests/dogtag_live.rs` runs all four feeds against
+  389 DS 2.5 and 3.1 in CI (job `dogtag-live`); `scripts/389ds-lab.sh` starts
+  the servers. The records are written by the tests in Dogtag's form — no
+  Dogtag CA has been used. `docs/qualification/389ds.md` lists the scenarios,
+  the findings and what is not tested.
+
+### Fixed
+
+Found by the live 389 DS runs. All affect signers using a `dogtag-sync`
+source.
+
+- **Revocation times read from Dogtag were wrong.** `revokedOn` is a date
+  (`yyyyMMddHHmmssZ`); it was read as a count of milliseconds, which put every
+  revocation in January 1970. OCSP responses carried that time.
+- **Revocation reasons were never read.** The reason is inside `revInfo`;
+  the code asked for a `revReason` attribute Dogtag does not have, so every
+  revocation was served as `unspecified`.
+- **The syncrepl feed dropped every unchanged certificate on its second
+  sync** against 389 DS Content Synchronization, leaving the signer to answer
+  *unknown* for them.
+- **The changelog feed missed deletions** when the retro changelog records
+  `targetUniqueId`.
+- **The changelog feed did not notice a change missing from the middle** of
+  the changelog; only the start of each read was checked.
+- **A repository above the directory's size limit (2,000 entries by default)
+  failed to load.** The changelog, timestamp and full-poll feeds now page
+  their searches. The syncrepl feed cannot; it stops with an error naming
+  `nsSizeLimit`.
 
 ### Changed
 
+- **A signer with a `dogtag-sync` source re-reads the whole directory on its
+  first sync after this upgrade.** The set of attributes read changed, and it
+  is part of each mirror's binding. The re-read replaces the wrong revocation
+  times and reasons stored by earlier versions. Plan for one full read per CA.
+- The syncrepl feed on 389 DS needs the retro changelog to record
+  `nsuniqueid:targetUniqueId`. Without it the server reports no changes and
+  no error.
 - `sslmode=require` and `ssl-mode=REQUIRED` are refused with an error that
   names the verifying mode: they encrypt without authenticating the server.
   Before this release every TLS-requesting value was refused, so no working

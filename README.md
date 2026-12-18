@@ -735,12 +735,33 @@ Feed semantics and delete visibility:
   `hoike_completeness_downgrades_total` metric, and a
   `completeness_downgrade` field on the admin sign response. No manifest
   format change: downgraded generations carry the existing `partial` value.
-- **`syncrepl`** — the RFC 4533 Content Synchronization path (the pre-mirror
-  behavior for RFC 4533-capable directories); delete visibility follows
-  present/delete semantics.
+- **`syncrepl`** — the RFC 4533 Content Synchronization path; sees deletions.
+  On 389 DS it needs the Content Synchronization plugin **and** a retro
+  changelog that records each entry's unique id
+  (`dsconf <instance> plugin retro-changelog set --attribute nsuniqueid:targetUniqueId`).
+  Without that attribute the server answers every incremental sync with no
+  changes and no error, and hoike cannot tell. Content synchronisation cannot
+  be paged, so above the server's size limit (2,000 entries by default) the
+  sync user needs `nsSizeLimit: -1`; hoike stops with an error naming the
+  limit otherwise. A directory without the plugin falls back to a full poll.
 - **`fullpoll`** — full enumeration each sync, reconciled against the mirror
   (value-diffing upserts plus deletes of rows absent from the result). Also
   the automatic fallback whenever the configured feed fails.
+
+What the directory must provide:
+
+- **Record form.** hoike reads Dogtag certificate records: `cn` (the decimal
+  serial), `certStatus`, `revokedOn` (`yyyyMMddHHmmssZ`), `revInfo` (the
+  revocation reason, `CRLReasonExtension=<n>`) and `notAfter`.
+- **A read-only sync user.** `read`, `search` and `compare` on the certificate
+  repository, and on `cn=changelog` for the changelog feed. The lab's ACIs
+  are in `scripts/389ds-lab.sh`.
+- **Size limits.** The changelog, timestamp and full-poll feeds page their
+  searches (500 entries a page), so the default 2,000-entry size limit does
+  not stop them. A paged-search or look-through limit set lower than the
+  repository still does.
+
+`docs/qualification/389ds.md` records what has been run against 389 DS.
 
 `authoritative-complete` keeps its meaning on `changelog`, `syncrepl`, and
 `fullpoll` (deletes visible); the `timestamp` feed bounds it by
@@ -785,11 +806,11 @@ Operational warnings:
   Selecting `postgres`/`mariadb` in a build without the matching
   `mirror-postgres`/`mirror-mariadb` feature fails at signer startup with a
   feature-gate error.
-- **Qualification** — the feeds' wire-level behavior against real directories
-  (retro changelog changenumber contiguity, `modifyTimestamp` formats) is not
-  established by the test suite: feature-enabled tests do not constitute live
-  389 DS or live-database qualification. Lab-qualify the chosen feed against
-  the target directory before relying on it.
+- **Qualification** — the four feeds run against 389 DS 2.5 and 3.1 in CI
+  (`docs/qualification/389ds.md`), on records the tests write in Dogtag's
+  form. They have not run against a directory populated by a Dogtag CA, or
+  at more than 2,500 records. Check the chosen feed against the target
+  directory before relying on it.
 
 ## Serials query API
 
@@ -882,10 +903,10 @@ are in [`docs/delivery-plans/`](docs/delivery-plans/README.md).
 | Signing | `[crypto]` policy profiles | 0.3.1 | **No** | `hoike check` does not apply the policy to file signing keys. Evidence: `crates/hoike-sign/tests/crypto_agility.rs`. | [#14](https://github.com/czinda/hoike/issues/14) |
 | Signing | Response batching (`bucket_size`) | 0.2.0 | **No** | Library support only: no configuration key, and no published size curve. Evidence: `crates/hoike-sign/examples/bench_batching.rs`. | [#22](https://github.com/czinda/hoike/issues/22) |
 | Sources | CRL file source | 0.2.0 | **Partly** | Authenticates CRLs issued by OpenSSL. Reads a local file; does not fetch a URL. Evidence: `crates/hoike-sign/tests/crypto_agility.rs`; CI: test; CI: pqc. | [#19](https://github.com/czinda/hoike/issues/19) |
-| Sources | 389 DS retro changelog feed | 0.3.0 | **No** | Never run against a directory server. Evidence: crates/hoike-sign/src/dogtag_sync.rs (unit tests, synthetic entries). | [#24](https://github.com/czinda/hoike/issues/24) |
-| Sources | 389 DS `modifyTimestamp` feed | 0.3.0 | **No** | Never run against a directory server. Evidence: crates/hoike-sign/src/dogtag_sync.rs (unit tests, synthetic entries). | [#24](https://github.com/czinda/hoike/issues/24) |
-| Sources | 389 DS syncrepl (RFC 4533) feed | 0.2.0 | **No** | Never run against a directory server. Evidence: crates/hoike-sign/src/dogtag_sync.rs (unit tests, synthetic entries). | [#24](https://github.com/czinda/hoike/issues/24) |
-| Sources | 389 DS full-poll feed | 0.3.0 | **No** | Never run against a directory server. Evidence: crates/hoike-sign/src/dogtag_sync.rs (unit tests, synthetic entries). | [#24](https://github.com/czinda/hoike/issues/24) |
+| Sources | 389 DS retro changelog feed | 0.3.0 | **Partly** | Runs against 389 DS 2.5 and 3.1 in CI: incremental changes, deletions, a trimmed or broken changelog, a directory without the plugin, restart, TLS. The records are written by the tests in Dogtag's form; no Dogtag CA has been used. Scale beyond 2,500 records untested. Evidence: CI: dogtag-live (389 DS 2.5, 3.1); `crates/hoike-sign/tests/dogtag_live.rs`; `docs/qualification/389ds.md`. | [#24](https://github.com/czinda/hoike/issues/24) |
+| Sources | 389 DS `modifyTimestamp` feed | 0.3.0 | **Partly** | Runs against 389 DS 2.5 and 3.1 in CI: incremental changes, the same-second boundary, reconciliation of deletions, restart, TLS. Test-written Dogtag-form records; no Dogtag CA. Scale beyond 2,500 records untested. Evidence: CI: dogtag-live (389 DS 2.5, 3.1); `crates/hoike-sign/tests/dogtag_live.rs`; `docs/qualification/389ds.md`. | [#24](https://github.com/czinda/hoike/issues/24) |
+| Sources | 389 DS syncrepl (RFC 4533) feed | 0.2.0 | **Partly** | Runs against 389 DS 2.5 and 3.1 content synchronisation in CI. Needs the retro changelog to record `nsuniqueid:targetUniqueId`, and a bind without a size limit above 2,000 records. Test-written Dogtag-form records; no Dogtag CA. Evidence: CI: dogtag-live (389 DS 2.5, 3.1); `crates/hoike-sign/tests/dogtag_live.rs`; `docs/qualification/389ds.md`. | [#24](https://github.com/czinda/hoike/issues/24) |
+| Sources | 389 DS full-poll feed | 0.3.0 | **Partly** | Runs against 389 DS 2.5 and 3.1 in CI, paged past the server size limit. Test-written Dogtag-form records; no Dogtag CA. Scale beyond 2,500 records untested. Evidence: CI: dogtag-live (389 DS 2.5, 3.1); `crates/hoike-sign/tests/dogtag_live.rs`; `docs/qualification/389ds.md`. | [#24](https://github.com/czinda/hoike/issues/24) |
 | Sources | SQL issuance mirror: SQLite | 0.3.0 | **Partly** | A real, bundled SQLite. Power-loss behaviour is untested. Evidence: crates/hoike-sign/src/mirror/sqlite.rs (tests); CI: test. | [#27](https://github.com/czinda/hoike/issues/27) |
 | Sources | SQL issuance mirror: PostgreSQL | 0.3.0 | **Partly** | Live servers in CI, cleartext and TLS with a pinned CA. Managed and clustered databases untested. Evidence: CI: sql-mirrors (PostgreSQL 14, 17); `docs/qualification/sql-mirrors.md`. | [#25](https://github.com/czinda/hoike/issues/25) |
 | Sources | SQL issuance mirror: MariaDB | 0.3.0 | **Partly** | Live servers in CI, cleartext and TLS. The client also trusts public web roots, not only the pinned CA. Evidence: CI: sql-mirrors (MariaDB 10.11, 11.4); `docs/qualification/sql-mirrors.md`. | [#25](https://github.com/czinda/hoike/issues/25) |
@@ -900,7 +921,7 @@ are in [`docs/delivery-plans/`](docs/delivery-plans/README.md).
 | Delivery | RPM spec | 0.3.0 | **No** | Targets RHEL 10 and later; RHEL 9 is not supported. Never built or installed. | [#15](https://github.com/czinda/hoike/issues/15) |
 | Delivery | NIAP, FIPS 140-3, STIG | — | **No** | Engineering self-assessments. hoike holds no certification or validation. Evidence: docs/security-target/ (self-assessment); `docs/niap-ppca-gap-matrix.md`. | [#33](https://github.com/czinda/hoike/issues/33) |
 
-35 capabilities: 2 qualified, 18 partly, 15 not.
+35 capabilities: 2 qualified, 22 partly, 11 not.
 
 <!-- status:end -->
 
@@ -959,11 +980,11 @@ changes, regression evidence, migration requirements, and remaining release gate
   public web roots (see the mirror section); there is no certificate revocation
   checking on either connection, and no certificate-only pinning (the trust
   anchor is a CA, not a leaf).
-- **Change feeds and SQL backends: lab qualification outstanding** — the feeds'
-  wire-level behavior against real 389 DS directories (retro changelog changenumber
-  contiguity, `modifyTimestamp` formats) and the SQL backends' behavior against live
-  databases are not established by the feature-enabled test suite. Lab-qualify the
-  chosen feed and backend before relying on them.
+- **Change feeds: no Dogtag CA, no scale run** — the feeds run against live
+  389 DS 2.5 and 3.1 in CI on test-written Dogtag-form records
+  (`docs/qualification/389ds.md`). A directory populated by a real Dogtag CA,
+  repositories of 10⁵–10⁶ records, a connection cut mid-refresh and a
+  directory restored from backup are untested.
 - **Delta bundles are read-only — nothing here produces one** — the `ahu`
   format defines deltas and `ahu apply` materializes them, but no hoike code
   path emits a delta bundle: `hoike sign` has no `--delta`, and

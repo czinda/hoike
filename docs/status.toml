@@ -205,40 +205,40 @@ id = "source.feed-changelog"
 area = "Sources"
 title = "389 DS retro changelog feed"
 implemented = "0.3.0"
-qualified = "no"
-evidence = ["crates/hoike-sign/src/dogtag_sync.rs (unit tests, synthetic entries)"]
+qualified = "partial"
+evidence = ["CI: dogtag-live (389 DS 2.5, 3.1)", "crates/hoike-sign/tests/dogtag_live.rs", "docs/qualification/389ds.md"]
 tracking = 24
-notes = "Never run against a directory server."
+notes = "Runs against 389 DS 2.5 and 3.1 in CI: incremental changes, deletions, a trimmed or broken changelog, a directory without the plugin, restart, TLS. The records are written by the tests in Dogtag's form; no Dogtag CA has been used. Scale beyond 2,500 records untested."
 
 [[capability]]
 id = "source.feed-timestamp"
 area = "Sources"
 title = "389 DS `modifyTimestamp` feed"
 implemented = "0.3.0"
-qualified = "no"
-evidence = ["crates/hoike-sign/src/dogtag_sync.rs (unit tests, synthetic entries)"]
+qualified = "partial"
+evidence = ["CI: dogtag-live (389 DS 2.5, 3.1)", "crates/hoike-sign/tests/dogtag_live.rs", "docs/qualification/389ds.md"]
 tracking = 24
-notes = "Never run against a directory server."
+notes = "Runs against 389 DS 2.5 and 3.1 in CI: incremental changes, the same-second boundary, reconciliation of deletions, restart, TLS. Test-written Dogtag-form records; no Dogtag CA. Scale beyond 2,500 records untested."
 
 [[capability]]
 id = "source.feed-syncrepl"
 area = "Sources"
 title = "389 DS syncrepl (RFC 4533) feed"
 implemented = "0.2.0"
-qualified = "no"
-evidence = ["crates/hoike-sign/src/dogtag_sync.rs (unit tests, synthetic entries)"]
+qualified = "partial"
+evidence = ["CI: dogtag-live (389 DS 2.5, 3.1)", "crates/hoike-sign/tests/dogtag_live.rs", "docs/qualification/389ds.md"]
 tracking = 24
-notes = "Never run against a directory server."
+notes = "Runs against 389 DS 2.5 and 3.1 content synchronisation in CI. Needs the retro changelog to record `nsuniqueid:targetUniqueId`, and a bind without a size limit above 2,000 records. Test-written Dogtag-form records; no Dogtag CA."
 
 [[capability]]
 id = "source.feed-fullpoll"
 area = "Sources"
 title = "389 DS full-poll feed"
 implemented = "0.3.0"
-qualified = "no"
-evidence = ["crates/hoike-sign/src/dogtag_sync.rs (unit tests, synthetic entries)"]
+qualified = "partial"
+evidence = ["CI: dogtag-live (389 DS 2.5, 3.1)", "crates/hoike-sign/tests/dogtag_live.rs", "docs/qualification/389ds.md"]
 tracking = 24
-notes = "Never run against a directory server."
+notes = "Runs against 389 DS 2.5 and 3.1 in CI, paged past the server size limit. Test-written Dogtag-form records; no Dogtag CA. Scale beyond 2,500 records untested."
 
 [[capability]]
 id = "mirror.sqlite"

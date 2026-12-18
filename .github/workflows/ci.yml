@@ -454,6 +454,58 @@ jobs:
         run: scripts/sql-mirror-tls-lab.sh down "$RUNNER_TEMP/mirror-tls"
 
   # ──────────────────────────────────────────────
+  # 3b-2b. Change feeds against a live 389 Directory Server
+  # ──────────────────────────────────────────────
+  # scripts/389ds-lab.sh starts two servers from the image named here: one
+  # with the retro changelog and content synchronisation plugins, one with
+  # neither. The tests write Dogtag-form certificate records and run every
+  # feed against them. The images are pinned by digest; the tag in the job
+  # name is the one the digest was taken from. There is no Dogtag CA here
+  # (docs/qualification/389ds.md says what that leaves untested).
+  dogtag-live:
+    name: 389 DS change feeds (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    needs: check
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: "389 DS 2.5"
+            image: docker.io/389ds/dirsrv@sha256:296833e345812bd09c89d4e86c992d74c07c798ea646b8f22db78f3aa1c0e5b6
+          - name: "389 DS 3.1"
+            image: docker.io/389ds/dirsrv@sha256:af99ccf42c1cd02799d674ffdee3612a1bbd426c1a8a636da67ea349659ee5e0
+    env:
+      RUSTUP_TOOLCHAIN: "1.97"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.97"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: dogtag-live
+      - name: Start the directory lab
+        env:
+          DS_IMAGE: ${{ matrix.image }}
+        run: |
+          scripts/389ds-lab.sh up "$RUNNER_TEMP/389ds"
+          sed 's/^export //; s/"//g' "$RUNNER_TEMP/389ds/env" >> "$GITHUB_ENV"
+      - name: Feed suite against the live directory
+        env:
+          HOIKE_REQUIRE_389DS: "1"
+          # Plain output: the checks below match test result lines.
+          CARGO_TERM_COLOR: never
+        run: |
+          cargo test -p hoike-sign --locked --features dogtag-sync --test dogtag_live -- --color never 2>&1 | tee dogtag-live.txt
+          test "${PIPESTATUS[0]}" -eq 0
+          # Thirteen tests; fail if any was skipped or filtered.
+          test "$(grep -cE '^test [a-z0-9_]+ \.\.\. ok$' dogtag-live.txt)" -eq 13
+          if grep -q 'SKIPPED' dogtag-live.txt; then exit 1; fi
+      - name: Stop the directory lab
+        if: always()
+        run: scripts/389ds-lab.sh down "$RUNNER_TEMP/389ds"
+
+  # ──────────────────────────────────────────────
   # 3b-3. ML-DSA against independent implementations
   # ──────────────────────────────────────────────
   # The runner image's OpenSSL (3.0) has no ML-DSA and SoftHSM2 has no

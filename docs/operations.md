@@ -942,9 +942,13 @@ Collected from the sections above, for the person reading this at 3 a.m.:
 
 ## 15. Not covered here
 
-- **Live 389 DS, HSM and power-loss qualification.** Feature-enabled tests
-  exercise the code paths; they do not establish qualification against real
-  directory servers, real HSMs, or sudden power loss.
+- **HSM and power-loss qualification.** Feature-enabled tests exercise the
+  code paths; they do not establish qualification against real HSMs or sudden
+  power loss.
+- **A Dogtag CA's own directory.** The change feeds run against 389 DS 2.5
+  and 3.1 on records the tests write in Dogtag's form
+  (`docs/qualification/389ds.md`). No run has used a directory populated by a
+  Dogtag CA, or more than 2,500 records.
 - **SQL mirror TLS beyond the tested servers.** The PostgreSQL and MariaDB
   mirror connections verify the server against `mirror_tls_ca` (README, "SQL
   backend TLS posture"; `docs/qualification/sql-mirrors.md` for what was run).
