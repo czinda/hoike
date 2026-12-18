@@ -2145,22 +2145,42 @@ fn run_sign(
             );
             std::process::exit(1);
         });
-        for line in content.lines() {
+        // C12: every good serial is parsed into the canonical form the CRL
+        // adapter also uses, so one number written two ways (`0A`, `000A`)
+        // is one entry, and the revocation wins. An unreadable line is an
+        // error: a skipped serial is a certificate that answers
+        // `unauthorized`.
+        let mut already_revoked = 0usize;
+        for (index, line) in content.lines().enumerate() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
-            match hex::decode(line) {
-                Ok(serial) => {
-                    snapshot
-                        .entries
-                        .entry(serial)
-                        .or_insert(CertificateStatus::Good);
+            let serial = hoike_sign::source::parse_hex_serial(line).unwrap_or_else(|e| {
+                eprintln!(
+                    "Invalid serial in {} line {}: '{line}' — {e}",
+                    good_path.display(),
+                    index + 1
+                );
+                std::process::exit(1);
+            });
+            match snapshot.entries.entry(serial) {
+                std::collections::btree_map::Entry::Vacant(slot) => {
+                    slot.insert(CertificateStatus::Good);
                 }
-                Err(e) => {
-                    eprintln!("Warning: invalid hex serial '{line}': {e}");
+                std::collections::btree_map::Entry::Occupied(slot) => {
+                    if matches!(slot.get(), CertificateStatus::Revoked { .. }) {
+                        already_revoked += 1;
+                    }
                 }
             }
+        }
+        if already_revoked > 0 {
+            eprintln!(
+                "Note: {already_revoked} serial(s) in {} are revoked in the CRL; they are \
+                 signed as revoked.",
+                good_path.display()
+            );
         }
     }
 

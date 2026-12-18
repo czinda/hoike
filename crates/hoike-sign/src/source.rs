@@ -6,6 +6,61 @@ use crate::error::Result;
 pub type Epoch = u64;
 pub type SerialBytes = Vec<u8>;
 
+/// RFC 5280 §4.1.2.2: a conforming serial number is at most 20 octets.
+pub const MAX_SERIAL_OCTETS: usize = 20;
+
+/// The one byte form of a certificate serial number: big-endian magnitude
+/// with no leading zero octets, and a single `0x00` for zero.
+///
+/// Every ingress into a [`StatusSnapshot`] goes through this. Two spellings
+/// of one number — `0A` and `000A`, or `80` and the DER content `00 80` with
+/// its sign octet — are otherwise two map keys that encode to the same DER
+/// `INTEGER`, the same CertID and the same entry key (C12). It is the form
+/// the issuance mirror stores.
+pub fn canonical_serial(bytes: &[u8]) -> SerialBytes {
+    let first_nonzero = bytes.iter().position(|b| *b != 0);
+    match first_nonzero {
+        Some(start) => bytes[start..].to_vec(),
+        None => vec![0],
+    }
+}
+
+/// Parse one operator-written serial number in hexadecimal, as
+/// `openssl x509 -noout -serial` prints it, into its canonical bytes.
+///
+/// Accepts an optional `0x`/`0X` prefix, either letter case, `:` separators
+/// between octets and an odd number of digits (`A` is `0A`). Refuses an
+/// empty value, anything that is not hexadecimal and a number longer than
+/// 20 octets. A refusal is an error for the caller, never a skipped line:
+/// a silently dropped good serial is a certificate that answers
+/// `unauthorized`.
+pub fn parse_hex_serial(text: &str) -> std::result::Result<SerialBytes, String> {
+    let trimmed = text.trim();
+    let digits = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    let mut digits: String = digits.chars().filter(|c| *c != ':').collect();
+    if digits.is_empty() {
+        return Err("no hexadecimal digits".into());
+    }
+    if let Some(bad) = digits.chars().find(|c| !c.is_ascii_hexdigit()) {
+        return Err(format!("'{bad}' is not a hexadecimal digit"));
+    }
+    if digits.len() % 2 == 1 {
+        digits.insert(0, '0');
+    }
+    let bytes = hex::decode(&digits).map_err(|e| e.to_string())?;
+    let serial = canonical_serial(&bytes);
+    if serial.len() > MAX_SERIAL_OCTETS {
+        return Err(format!(
+            "{} octets, longer than the {MAX_SERIAL_OCTETS} RFC 5280 allows",
+            serial.len()
+        ));
+    }
+    Ok(serial)
+}
+
 #[derive(Debug, Clone)]
 pub enum CertificateStatus {
     Good,
@@ -115,5 +170,54 @@ mod tests {
         assert!(s.validate_at(20).is_err());
         s.next_update = None;
         assert!(s.validate_at(11).is_err());
+    }
+}
+
+#[cfg(test)]
+mod serial_tests {
+    use super::*;
+
+    #[test]
+    fn canonical_serial_strips_leading_zeros_and_keeps_zero() {
+        assert_eq!(canonical_serial(&[0x0A]), vec![0x0A]);
+        assert_eq!(canonical_serial(&[0x00, 0x0A]), vec![0x0A]);
+        assert_eq!(canonical_serial(&[0x00, 0x00, 0x80]), vec![0x80]);
+        assert_eq!(canonical_serial(&[0x00, 0x80, 0x00]), vec![0x80, 0x00]);
+        assert_eq!(canonical_serial(&[0x00]), vec![0x00]);
+        assert_eq!(canonical_serial(&[0x00, 0x00]), vec![0x00]);
+        assert_eq!(canonical_serial(&[]), vec![0x00]);
+    }
+
+    #[test]
+    fn hex_serials_parse_to_the_canonical_form() {
+        for (text, expected) in [
+            ("0A", vec![0x0A]),
+            ("0a", vec![0x0A]),
+            ("000A", vec![0x0A]),
+            ("A", vec![0x0A]),
+            ("0x0A", vec![0x0A]),
+            ("0XA", vec![0x0A]),
+            (" 80 ", vec![0x80]),
+            ("0080", vec![0x80]),
+            ("01:02:0A", vec![0x01, 0x02, 0x0A]),
+            ("100", vec![0x01, 0x00]),
+            ("0", vec![0x00]),
+            ("0000", vec![0x00]),
+        ] {
+            assert_eq!(parse_hex_serial(text).unwrap(), expected, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn hex_serials_refuse_what_is_not_a_serial() {
+        for bad in ["", "  ", "0x", "zz", "0A 0B", "-1", "0A,", "0x0x0A"] {
+            assert!(parse_hex_serial(bad).is_err(), "{bad:?} was accepted");
+        }
+        // 20 octets is the RFC 5280 limit; leading zeros do not count.
+        let twenty = "FF".repeat(20);
+        assert_eq!(parse_hex_serial(&twenty).unwrap().len(), 20);
+        assert_eq!(parse_hex_serial(&format!("00{twenty}")).unwrap().len(), 20);
+        let err = parse_hex_serial(&format!("01{twenty}")).unwrap_err();
+        assert!(err.contains("21 octets"), "{err}");
     }
 }
