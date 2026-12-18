@@ -38,6 +38,14 @@ pub enum SignError {
     #[error("configuration error: {0}")]
     Config(String),
 
+    /// Two snapshot serials encode to one CertID. Writing both would produce
+    /// a bundle every reader refuses (`duplicate entry key`).
+    #[error(
+        "serials {serial_a} and {serial_b} are the same certificate serial number written \
+         two ways — they produce one CertID, and a bundle with both is refused at load"
+    )]
+    DuplicateCertId { serial_a: String, serial_b: String },
+
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 }

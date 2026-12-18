@@ -1,0 +1,14 @@
+# Findings the container vulnerability scan (ci.yml, job `container`) accepts
+# for a limited time. Every entry needs a reason and an expiry date; when the
+# date passes, the scan fails on the finding again. Remove an entry as soon as
+# the base image carries the fix. Do not add an entry without an expiry.
+vulnerabilities:
+  - id: CVE-2026-146838
+    # glibc: MB_CUR_MAX is wrong for the CP1255 character set. Reported in
+    # libc6 2.41-12+deb13u6 of gcr.io/distroless/cc-debian13 on 2026-12-18
+    # with no fixed version in Debian 13. hoike does not convert text in
+    # CP1255 and the image has no shell or locale tools. Accepted by the
+    # project owner on 2026-12-18 for 30 days, to be removed when Debian
+    # publishes the fix.
+    statement: "No fixed libc6 in Debian 13 yet; hoike does no CP1255 conversion. Time-boxed."
+    expired_at: 2027-01-17

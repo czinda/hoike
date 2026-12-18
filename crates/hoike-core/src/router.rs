@@ -396,7 +396,7 @@ fn validate_nonce_config(config: &Config) -> Result<()> {
         match ca.nonce_policy.as_str() {
             "ignore" => {}
             "live" => {
-                if config.server.mode == "edge" {
+                if !config.server.mode.signs() {
                     return Err(CoreError::Config(format!(
                         "CA '{}': nonce_policy \"live\" requires signer or combined mode \
                          (edge nodes have no signing key)",

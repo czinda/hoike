@@ -255,6 +255,83 @@ tests:
 
   # ────────────────────────────────────────────────────────────────
   - interval: 1m
+    name: a failed scheduled signing pass warns
+    input_series:
+      # Every trigger is exported at zero from startup, so the first failure
+      # is an increase Prometheus can see.
+      - series: 'hoike_signer_generation_failures_total{trigger="scheduled"}'
+        values: '0x9 1x60'
+      - series: 'hoike_signer_generation_failures_total{trigger="startup"}'
+        values: '0x70'
+      - series: 'hoike_signer_generation_duration_seconds_count{ca="test"}'
+        values: '1x70'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: HoikeSignerPassFailing
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: HoikeSignerPassFailing
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              trigger: scheduled
+            exp_annotations:
+              summary: "hoike signing passes are failing (scheduled)"
+              description: >-
+                A signing pass did not produce a generation. The responder
+                keeps serving the last one until its window closes; the
+                freshness alerts say how long that is. Read the
+                `signer_generation_failed` audit event for the cause, usually
+                the revocation source, and run `hoike check` on the signer.
+
+  # ────────────────────────────────────────────────────────────────
+  - interval: 1m
+    name: a node that started on a failed pass warns until a pass succeeds
+    input_series:
+      # Counted before the first scrape: the series is 1 from its first
+      # sample, which increase() reads as no change.
+      - series: 'hoike_signer_generation_failures_total{trigger="startup"}'
+        values: '1x200'
+      - series: 'hoike_signer_generation_failures_total{trigger="scheduled"}'
+        values: '0x200'
+      # No pass succeeds until minute 90.
+      - series: 'hoike_signer_generation_duration_seconds_count{ca="test"}'
+        values: '_x89 1x110'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: HoikeSignerPassFailing
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              trigger: startup
+            exp_annotations:
+              summary: "hoike signing passes are failing (startup)"
+              description: >-
+                A signing pass did not produce a generation. The responder
+                keeps serving the last one until its window closes; the
+                freshness alerts say how long that is. Read the
+                `signer_generation_failed` audit event for the cause, usually
+                the revocation source, and run `hoike check` on the signer.
+      - eval_time: 80m
+        alertname: HoikeSignerPassFailing
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              trigger: startup
+            exp_annotations:
+              summary: "hoike signing passes are failing (startup)"
+              description: >-
+                A signing pass did not produce a generation. The responder
+                keeps serving the last one until its window closes; the
+                freshness alerts say how long that is. Read the
+                `signer_generation_failed` audit event for the cause, usually
+                the revocation source, and run `hoike check` on the signer.
+      - eval_time: 100m
+        alertname: HoikeSignerPassFailing
+        exp_alerts: []
+
+  # ────────────────────────────────────────────────────────────────
+  - interval: 1m
     name: a down fleet member warns
     input_series:
       - series: 'hoike_gossip_members{state="down"}'

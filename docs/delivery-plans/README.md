@@ -16,12 +16,15 @@ open, unbuilt or unqualified. Source register:
 
 ## Open defects
 
+C11, C12, C17 and C18 are fixed on `main` after 0.3.2 (see the changelog's
+Unreleased section); their plans stay here as the record of what was built.
+
 | ID | Item | Plan | Issue | Size | Decision needed |
 |---|---|---|---|---|---|
-| C11 | `check_interval_hours` is a dead setting | [C11-key-rotation-check-interval.md](C11-key-rotation-check-interval.md) | [czinda/hoike#11](https://github.com/czinda/hoike/issues/11) | S | — |
-| C12 | Duplicate entry key from a padded serial repeat | [C12-serial-padding-duplicate-entry.md](C12-serial-padding-duplicate-entry.md) | [czinda/hoike#12](https://github.com/czinda/hoike/issues/12) | S | — |
-| C17 | Unrecognised `server.mode` accepted | [C17-server-mode-validation.md](C17-server-mode-validation.md) | [czinda/hoike#13](https://github.com/czinda/hoike/issues/13) | S | — |
-| C18 | `hoike check` ignores file signing keys and `[crypto]` policy | [C18-check-validates-file-signing-keys.md](C18-check-validates-file-signing-keys.md) | [czinda/hoike#14](https://github.com/czinda/hoike/issues/14) | M | — |
+| C11 | `check_interval_hours` is a dead setting — **fixed** | [C11-key-rotation-check-interval.md](C11-key-rotation-check-interval.md) | [czinda/hoike#11](https://github.com/czinda/hoike/issues/11) | S | — |
+| C12 | Duplicate entry key from a padded serial repeat — **fixed** | [C12-serial-padding-duplicate-entry.md](C12-serial-padding-duplicate-entry.md) | [czinda/hoike#12](https://github.com/czinda/hoike/issues/12) | S | — |
+| C17 | Unrecognised `server.mode` accepted — **fixed** | [C17-server-mode-validation.md](C17-server-mode-validation.md) | [czinda/hoike#13](https://github.com/czinda/hoike/issues/13) | S | — |
+| C18 | `hoike check` ignores file signing keys and `[crypto]` policy — **fixed**, with the combined-mode start (plan step 3) | [C18-check-validates-file-signing-keys.md](C18-check-validates-file-signing-keys.md) | [czinda/hoike#14](https://github.com/czinda/hoike/issues/14) | M | — |
 | D2 | RPM spec never built or installed | [D2-rpm-build-and-install.md](D2-rpm-build-and-install.md) | [czinda/hoike#15](https://github.com/czinda/hoike/issues/15) | M | Vendored offline build (recommended) or network-only |
 | B4 | Pre-release `cms`; PatternFly range | [B4-prerelease-dependencies.md](B4-prerelease-dependencies.md) | [czinda/hoike#16](https://github.com/czinda/hoike/issues/16) | S | **Decision 5** |
 
@@ -78,8 +81,7 @@ the options; the recommendations are:
 
 **Now — small, no decisions, and they belong in the next patch release**
 
-1. C18, C17, C12, C11 (about a week together), then cut 0.3.2 (R1), which
-   also ships the ML-DSA key-loading fix that is on `main` only.
+1. C18, C17, C12, C11 — done, after 0.3.2 rather than in it.
 2. B4 work items 1–2 and 5–6 (PatternFly range, exact pin, stale references).
 3. G1 — the status file — so everything after it updates one place.
 

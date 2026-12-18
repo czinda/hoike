@@ -268,7 +268,7 @@ backup and restore, and what to do when an alert fires — is
 - `--sig-alg`: `ecdsa-p256` (default), `ecdsa-p384`, `ecdsa-p521`, `rsa-pkcs1-sha256|384|512`, `rsa-pss-sha256|384|512`, `ml-dsa-44`, `ml-dsa-65`, `ml-dsa-87`. The key file's type must match; RSA and the larger curves require `--signing-key` (not `--demo-key`)
 - `--certid-compat`: `dual` (default, SHA-1 + SHA-256), `sha256`, `sha1`
 - `--epoch N`: epoch number for this generation
-- `--good-serials FILE`: hex serial numbers to mark as good (one per line)
+- `--good-serials FILE`: hex serial numbers to mark as good, one per line. `0A`, `000A`, `0x0a` and `00:0a` are one serial; a line that is not a serial of at most 20 octets is an error; a serial the CRL revokes is signed as revoked
 - `--issuer-name-b64`: base64-encoded DER issuer name (for correct CertID hashes)
 - `--issuer-key-b64`: base64-encoded issuer public key bytes
 - `--issuer PATH`: issuer certificate (DER) for CertID computation
@@ -900,7 +900,7 @@ are in [`docs/delivery-plans/`](docs/delivery-plans/README.md).
 | Signing | PKCS#11 keys: ECDSA and RSA | 0.3.1 | **Partly** | SoftHSM2 and Kryoptic — software tokens. No hardware HSM. Evidence: `crates/hoike-sign/tests/pkcs11_softhsm.rs`; `crates/hoike-sign/tests/pkcs11_kryoptic.rs`; CI: test; CI: pqc. | [#26](https://github.com/czinda/hoike/issues/26) |
 | Signing | PKCS#11 keys: ML-DSA | 0.3.1 | **Partly** | Kryoptic only, in CI since 0.3.2. No vendor HSM with ML-DSA. Evidence: `crates/hoike-sign/tests/pkcs11_kryoptic.rs`; CI: pqc. | [#26](https://github.com/czinda/hoike/issues/26) |
 | Signing | Delegated responder certificate, key-rotation monitoring | 0.2.0 | **Partly** | Five Linux client families validate EC and RSA delegated chains in CI. Windows CryptoAPI, the client most sensitive to this, is untested. Rotation is not exercised against a real CA. Evidence: `crates/hoike-server/tests/e2e.rs`; `docs/interop-matrix.md`; CI: interop. | [#28](https://github.com/czinda/hoike/issues/28) |
-| Signing | `[crypto]` policy profiles | 0.3.1 | **No** | `hoike check` does not apply the policy to file signing keys. Evidence: `crates/hoike-sign/tests/crypto_agility.rs`. | [#14](https://github.com/czinda/hoike/issues/14) |
+| Signing | `[crypto]` policy profiles | 0.3.1 | **No** | Enforced for signing and seal keys at `hoike check`, at startup and at each pass. Exercised by this project's tests only. Evidence: `crates/hoike-sign/tests/crypto_agility.rs`; `crates/hoike-sign/tests/signer_preflight.rs`; `crates/hoike-cli/tests/sign_materials.rs`. |  |
 | Signing | Response batching (`bucket_size`) | 0.2.0 | **No** | Library support only: no configuration key, and no published size curve. Evidence: `crates/hoike-sign/examples/bench_batching.rs`. | [#22](https://github.com/czinda/hoike/issues/22) |
 | Sources | CRL file source | 0.2.0 | **Partly** | Authenticates CRLs issued by OpenSSL. Reads a local file; does not fetch a URL. Evidence: `crates/hoike-sign/tests/crypto_agility.rs`; CI: test; CI: pqc. | [#19](https://github.com/czinda/hoike/issues/19) |
 | Sources | 389 DS retro changelog feed | 0.3.0 | **Partly** | Runs against 389 DS 2.5 and 3.1 in CI: incremental changes, deletions, a trimmed or broken changelog, a directory without the plugin, restart, TLS. The records are written by the tests in Dogtag's form; no Dogtag CA has been used. Scale beyond 2,500 records untested. Evidence: CI: dogtag-live (389 DS 2.5, 3.1); `crates/hoike-sign/tests/dogtag_live.rs`; `docs/qualification/389ds.md`. | [#24](https://github.com/czinda/hoike/issues/24) |
