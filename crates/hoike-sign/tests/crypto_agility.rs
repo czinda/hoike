@@ -1174,6 +1174,560 @@ fn ml_dsa_seals_interoperate_with_openssl_cms() {
     }
 }
 
+// ── ML-DSA against verifiers other than OpenSSL ─────────────────────────
+//
+// Bouncy Castle issues an ML-DSA CA, a delegated OCSP responder certificate
+// and a CRL (tests/pqc/bc/PqcPeer.java). Hoike authenticates the CRL, signs
+// batch and live nonce responses with the responder key, and each verifier —
+// Bouncy Castle, the Go standard library, Python `cryptography` — checks them
+// the way a relying party would: responder certificate under the CA, response
+// signature under the responder certificate, CertID against the CA.
+//
+// Each needs outside software and follows the repository's rule: skipped with
+// a note when it is missing, a failure when the matching `HOIKE_REQUIRE_*`
+// variable is set (CI job `pqc`).
+
+/// (sig_alg, Bouncy Castle name, signature algorithm OID).
+const ML_DSA_LEVELS: &[(&str, &str, &str)] = &[
+    ("ml-dsa-44", "ML-DSA-44", "2.16.840.1.101.3.4.3.17"),
+    ("ml-dsa-65", "ML-DSA-65", "2.16.840.1.101.3.4.3.18"),
+    ("ml-dsa-87", "ML-DSA-87", "2.16.840.1.101.3.4.3.19"),
+];
+
+fn repository_file(relative: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join(relative)
+}
+
+/// Report missing outside software: a note, or a failure when `require` is set.
+fn skipped(require: &str, why: &str) {
+    assert!(
+        std::env::var_os(require).is_none(),
+        "{require} is set but {why}"
+    );
+    eprintln!("SKIPPED: {why}");
+}
+
+fn runs(program: &str, args: &[&str]) -> bool {
+    Command::new(program)
+        .args(args)
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+/// An outside program that verifies an OCSP response: the arguments
+/// `ISSUER_CERT RESPONSE` are appended to `command`. It prints one line,
+/// `verified ...` (exit 0) or `rejected: ...` (exit 1).
+#[derive(Clone)]
+struct Verifier {
+    name: &'static str,
+    command: Vec<String>,
+}
+
+impl Verifier {
+    fn run(&self, issuer_cert: &Path, response: &Path) -> (bool, String) {
+        let out = Command::new(&self.command[0])
+            .args(&self.command[1..])
+            .arg(issuer_cert)
+            .arg(response)
+            .output()
+            .unwrap_or_else(|e| panic!("{}: {e}", self.name));
+        let line = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        assert!(
+            out.status.success() || out.status.code() == Some(1),
+            "{}: verifier failed to run: {line}\n{}",
+            self.name,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        (out.status.success(), line)
+    }
+}
+
+/// Bouncy Castle, compiled once: the classpath to run `PqcPeer` with.
+/// `HOIKE_BC_CLASSPATH` names the jars (`tests/pqc/bc/fetch.sh` prints it).
+fn bouncy_castle() -> Option<&'static str> {
+    static CLASSPATH: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    CLASSPATH
+        .get_or_init(|| {
+            let jars = std::env::var("HOIKE_BC_CLASSPATH").ok()?;
+            if !runs("javac", &["-version"]) {
+                return None;
+            }
+            let classes = tempfile::tempdir().unwrap().keep();
+            let out = Command::new("javac")
+                .args(["-cp", &jars, "-d"])
+                .arg(&classes)
+                .arg(repository_file("tests/pqc/bc/PqcPeer.java"))
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "javac PqcPeer.java: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            Some(format!("{jars}:{}", classes.display()))
+        })
+        .as_deref()
+}
+
+/// What one ML-DSA level produced: the CA certificate, the responses a
+/// verifier must accept with the line it must print, and the ones it must
+/// refuse.
+struct MlDsaCase {
+    sig_alg: &'static str,
+    ca_cert: PathBuf,
+    accepted: Vec<(PathBuf, String)>,
+    refused: Vec<(PathBuf, &'static str)>,
+}
+
+/// The CRL's revocations plus one certificate known to be good.
+struct CrlAndOneGood(CrlSource);
+
+impl RevocationSource for CrlAndOneGood {
+    fn snapshot(&self, ca: &CaIdentity) -> hoike_sign::Result<StatusSnapshot> {
+        let mut snapshot = self.0.snapshot(ca)?;
+        snapshot.entries.insert(vec![0x01], CertificateStatus::Good);
+        Ok(snapshot)
+    }
+    fn changes_since(
+        &self,
+        ca: &CaIdentity,
+        since: Epoch,
+    ) -> hoike_sign::Result<Vec<StatusChange>> {
+        self.0.changes_since(ca, since)
+    }
+    fn supports_streaming(&self) -> bool {
+        false
+    }
+}
+
+/// Material issued by Bouncy Castle and responses Hoike signed with it, made
+/// once for the three verifier tests. `None` when Bouncy Castle is missing.
+fn bouncy_castle_issued_cases() -> Option<&'static [MlDsaCase]> {
+    static CASES: std::sync::OnceLock<Option<Vec<MlDsaCase>>> = std::sync::OnceLock::new();
+    CASES
+        .get_or_init(|| {
+            let classpath = bouncy_castle()?;
+            let root = tempfile::tempdir().unwrap().keep();
+            Some(
+                ML_DSA_LEVELS
+                    .iter()
+                    .map(|&(sig_alg, bc_name, oid)| {
+                        bouncy_castle_issued_case(
+                            classpath,
+                            &root.join(sig_alg),
+                            sig_alg,
+                            bc_name,
+                            oid,
+                        )
+                    })
+                    .collect(),
+            )
+        })
+        .as_deref()
+}
+
+fn bouncy_castle_issued_case(
+    classpath: &str,
+    dir: &Path,
+    sig_alg: &'static str,
+    bc_name: &str,
+    oid: &str,
+) -> MlDsaCase {
+    use base64::Engine;
+    use hoike_sign::live::{
+        LiveCertStatus, LiveEcdsaSignature, load_live_material_with_policy, sign_live_response,
+    };
+    use sha2::Digest;
+
+    std::fs::create_dir_all(dir).unwrap();
+    let out = Command::new("java")
+        .args(["-cp", classpath, "PqcPeer", "issue"])
+        .arg(dir)
+        .arg(bc_name)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{sig_alg}: Bouncy Castle issue: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let ca_cert = dir.join("ca.cert.der");
+    let ca_der = std::fs::read(&ca_cert).unwrap();
+    let ca = x509_cert::Certificate::from_der(&ca_der).unwrap();
+    let policy = CryptoPolicy::compatibility();
+    let algorithm = signing_algorithm(sig_alg).unwrap().signature;
+
+    // Hoike verifies the certificates Bouncy Castle signed.
+    for name in ["ca.cert.der", "responder.cert.der", "ee.cert.der"] {
+        let cert =
+            x509_cert::Certificate::from_der(&std::fs::read(dir.join(name)).unwrap()).unwrap();
+        assert_eq!(
+            verify_with_spki(
+                &SoftwareProvider::new(),
+                &policy,
+                &ca.tbs_certificate.subject_public_key_info,
+                &cert.signature_algorithm,
+                &cert.tbs_certificate.to_der().unwrap(),
+                cert.signature.as_bytes().unwrap(),
+            )
+            .unwrap_or_else(|e| panic!("{sig_alg}: {name}: {e}")),
+            algorithm
+        );
+    }
+
+    // Hoike authenticates the CRL Bouncy Castle issued, and refuses it altered.
+    let identity = CaIdentity {
+        label: "test".to_string(),
+        issuer_name_der: ca.tbs_certificate.subject.to_der().unwrap(),
+        issuer_key_bytes: ca
+            .tbs_certificate
+            .subject_public_key_info
+            .subject_public_key
+            .raw_bytes()
+            .to_vec(),
+    };
+    let crl_der = std::fs::read(dir.join("ca.crl.der")).unwrap();
+    let crl_source = || {
+        CrlSource::from_der(crl_der.clone())
+            .unwrap()
+            .with_issuer_certificate(&ca_der)
+            .unwrap()
+    };
+    let snapshot = crl_source()
+        .snapshot(&identity)
+        .unwrap_or_else(|e| panic!("{sig_alg}: Bouncy Castle CRL did not authenticate: {e}"));
+    assert!(
+        matches!(
+            snapshot.entries.get(&vec![0x0a]),
+            Some(CertificateStatus::Revoked { .. })
+        ),
+        "{sig_alg}: {:?}",
+        snapshot.entries
+    );
+    let mut altered = x509_cert::crl::CertificateList::from_der(&crl_der).unwrap();
+    let mut signature = altered.signature.raw_bytes().to_vec();
+    signature[0] ^= 0x01;
+    altered.signature = der::asn1::BitString::from_bytes(&signature).unwrap();
+    assert!(
+        CrlSource::from_der(altered.to_der().unwrap())
+            .unwrap()
+            .with_issuer_certificate(&ca_der)
+            .unwrap()
+            .snapshot(&identity)
+            .is_err(),
+        "{sig_alg}: altered CRL accepted"
+    );
+
+    // Hoike signs for that CA with the delegated responder key, which is the
+    // file Bouncy Castle wrote (RFC 9881 `both`).
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let mut scope = scope(
+        dir,
+        sig_alg,
+        &dir.join("responder.key.p8"),
+        Some(&dir.join("responder.cert.der")),
+        "",
+    );
+    scope.config.ca[0].issuer_name_der_b64 = Some(b64.encode(&identity.issuer_name_der));
+    scope.config.ca[0].issuer_key_bytes_b64 = Some(b64.encode(&identity.issuer_key_bytes));
+    scope
+        .sources
+        .insert("test".to_string(), Box::new(CrlAndOneGood(crl_source())));
+    let signed = sign_and_write_scope(&scope.config, &scope.sources, &scope.config.ca[0])
+        .unwrap_or_else(|e| panic!("{sig_alg}: {e}"));
+    assert_eq!(signed.entry_count, 2, "{sig_alg}");
+
+    let mut accepted = Vec::new();
+    let mut batch = Vec::new();
+    for (i, response) in responses(&scope.bundle_path).iter().enumerate() {
+        assert_eq!(
+            verify_ocsp_response_signature_with_policy(response, &policy).unwrap(),
+            Some(algorithm)
+        );
+        let parsed = x509_ocsp::OcspResponse::from_der(response).unwrap();
+        let basic = x509_ocsp::BasicOcspResponse::from_der(
+            parsed.response_bytes.unwrap().response.as_bytes(),
+        )
+        .unwrap();
+        let single = &basic.tbs_response_data.responses[0];
+        let status = match (single.cert_id.serial_number.as_bytes(), &single.cert_status) {
+            ([0x01], x509_ocsp::CertStatus::Good(_)) => "1=good",
+            ([0x0a], x509_ocsp::CertStatus::Revoked(_)) => "a=revoked",
+            other => panic!("{sig_alg}: unexpected response {other:?}"),
+        };
+        let file = dir.join(format!("batch-{i}.ocsp.der"));
+        std::fs::write(&file, response).unwrap();
+        accepted.push((
+            file,
+            format!("verified alg={oid} signer=delegated nonce=none {status}"),
+        ));
+        batch.push(response.clone());
+    }
+
+    // A live nonce response for the good certificate, with its real CertID.
+    let mut material = load_live_material_with_policy(&scope.config.ca[0], &policy)
+        .unwrap_or_else(|e| panic!("{sig_alg}: live material: {e}"));
+    let cert_id = x509_ocsp::CertId {
+        hash_algorithm: spki::AlgorithmIdentifierOwned {
+            oid: der::asn1::ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.2.1"),
+            parameters: None,
+        },
+        issuer_name_hash: der::asn1::OctetString::new(
+            sha2::Sha256::digest(&identity.issuer_name_der).to_vec(),
+        )
+        .unwrap(),
+        issuer_key_hash: der::asn1::OctetString::new(
+            sha2::Sha256::digest(&identity.issuer_key_bytes).to_vec(),
+        )
+        .unwrap(),
+        serial_number: x509_cert::serial_number::SerialNumber::new(&[1u8]).unwrap(),
+    };
+    let nonce = [0x5a_u8; 32];
+    let live = sign_live_response::<_, LiveEcdsaSignature>(
+        &cert_id.to_der().unwrap(),
+        LiveCertStatus::Good,
+        &nonce,
+        &material.responder_key_bytes,
+        &mut material.key,
+        unix_now().unwrap(),
+        3600,
+        material.responder_cert_der.as_deref(),
+    )
+    .unwrap_or_else(|e| panic!("{sig_alg}: live signing: {e}"));
+    let file = dir.join("live.ocsp.der");
+    std::fs::write(&file, &live).unwrap();
+    accepted.push((
+        file,
+        format!(
+            "verified alg={oid} signer=delegated nonce={} 1=good",
+            "5a".repeat(32)
+        ),
+    ));
+
+    // What a verifier must refuse: one bit changed in the signed data, and
+    // one bit changed in the response signature.
+    let mut refused = Vec::new();
+    let mut in_data = batch[0].clone();
+    in_data[60] ^= 0x01;
+    let parsed = x509_ocsp::OcspResponse::from_der(&batch[0]).unwrap();
+    let response_bytes = parsed.response_bytes.unwrap();
+    let mut basic =
+        x509_ocsp::BasicOcspResponse::from_der(response_bytes.response.as_bytes()).unwrap();
+    let mut signature = basic.signature.raw_bytes().to_vec();
+    signature[0] ^= 0x01;
+    basic.signature = der::asn1::BitString::from_bytes(&signature).unwrap();
+    let in_signature = x509_ocsp::OcspResponse {
+        response_status: parsed.response_status,
+        response_bytes: Some(x509_ocsp::ResponseBytes {
+            response_type: response_bytes.response_type,
+            response: der::asn1::OctetString::new(basic.to_der().unwrap()).unwrap(),
+        }),
+    }
+    .to_der()
+    .unwrap();
+    for (name, bytes, what) in [
+        ("altered-data.ocsp.der", in_data, "signed data altered"),
+        (
+            "altered-signature.ocsp.der",
+            in_signature,
+            "signature altered",
+        ),
+    ] {
+        assert!(
+            verify_ocsp_response_signature_with_policy(&bytes, &policy).is_err(),
+            "{sig_alg}: {what}: accepted by Hoike"
+        );
+        let file = dir.join(name);
+        std::fs::write(&file, bytes).unwrap();
+        refused.push((file, what));
+    }
+
+    MlDsaCase {
+        sig_alg,
+        ca_cert,
+        accepted,
+        refused,
+    }
+}
+
+/// Every case through one verifier, including a response presented under
+/// another level's CA.
+fn assert_verifier_agrees(verifier: &Verifier, cases: &[MlDsaCase]) {
+    for (i, case) in cases.iter().enumerate() {
+        for (response, expected) in &case.accepted {
+            let (ok, line) = verifier.run(&case.ca_cert, response);
+            assert!(
+                ok && line == *expected,
+                "{} {}: {}: got `{line}`, expected `{expected}`",
+                verifier.name,
+                case.sig_alg,
+                response.display()
+            );
+        }
+        for (response, what) in &case.refused {
+            let (ok, line) = verifier.run(&case.ca_cert, response);
+            assert!(
+                !ok && line.starts_with("rejected:"),
+                "{} {}: {what}: got `{line}`",
+                verifier.name,
+                case.sig_alg
+            );
+        }
+        let other = &cases[(i + 1) % cases.len()];
+        let (ok, line) = verifier.run(&other.ca_cert, &case.accepted[0].0);
+        assert!(
+            !ok && line.starts_with("rejected:"),
+            "{} {}: accepted under the {} CA: `{line}`",
+            verifier.name,
+            case.sig_alg,
+            other.sig_alg
+        );
+    }
+}
+
+/// Bouncy Castle issues, Hoike consumes and signs, Bouncy Castle verifies.
+/// When the `openssl` binary has ML-DSA it verifies the same responses, so
+/// the Bouncy Castle certificates are checked by a second implementation.
+#[test]
+fn ml_dsa_interoperates_with_bouncy_castle() {
+    let Some(cases) = bouncy_castle_issued_cases() else {
+        skipped(
+            "HOIKE_REQUIRE_BC_MLDSA",
+            "Bouncy Castle is not available (HOIKE_BC_CLASSPATH and a JDK)",
+        );
+        return;
+    };
+    let verifier = Verifier {
+        name: "bouncy-castle",
+        command: ["java", "-cp", bouncy_castle().unwrap(), "PqcPeer", "verify"]
+            .map(String::from)
+            .to_vec(),
+    };
+    assert_verifier_agrees(&verifier, cases);
+
+    if !openssl_available() || !openssl_ml_dsa_available() {
+        return;
+    }
+    for case in cases {
+        let dir = case.ca_cert.parent().unwrap();
+        openssl(
+            dir,
+            &[
+                "x509",
+                "-inform",
+                "DER",
+                "-in",
+                "ca.cert.der",
+                "-out",
+                "ca.cert.pem",
+            ],
+        );
+        for (response, _) in &case.accepted {
+            let text = openssl(
+                dir,
+                &[
+                    "ocsp",
+                    "-respin",
+                    response.to_str().unwrap(),
+                    "-CAfile",
+                    "ca.cert.pem",
+                ],
+            );
+            assert!(
+                text.contains("Response verify OK"),
+                "{}: OpenSSL: {text}",
+                case.sig_alg
+            );
+        }
+        for (response, what) in &case.refused {
+            let text = openssl_refuses(
+                dir,
+                &[
+                    "ocsp",
+                    "-respin",
+                    response.to_str().unwrap(),
+                    "-CAfile",
+                    "ca.cert.pem",
+                ],
+            );
+            assert!(
+                !text.contains("Response verify OK"),
+                "{}: OpenSSL: {what}: {text}",
+                case.sig_alg
+            );
+        }
+    }
+}
+
+/// The Go standard library (`crypto/mldsa`, Go 1.27 or later) verifies the
+/// same responses.
+#[test]
+fn ml_dsa_responses_verify_in_go() {
+    const REQUIRE: &str = "HOIKE_REQUIRE_GO_MLDSA";
+    let binary = tempfile::tempdir().unwrap().keep().join("mldsaverify");
+    let built = Command::new("go")
+        // No VCS stamp: `go` cannot read the checkout's git state in a CI
+        // container, and a test helper has no use for it.
+        .args(["build", "-buildvcs=false", "-o"])
+        .arg(&binary)
+        .arg(".")
+        .current_dir(repository_file("tests/pqc/go"))
+        .output();
+    match built {
+        Ok(out) if out.status.success() => {}
+        Ok(out) => {
+            return skipped(
+                REQUIRE,
+                &format!(
+                    "the Go verifier does not build (needs Go 1.27): {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ),
+            );
+        }
+        Err(_) => return skipped(REQUIRE, "`go` is not installed"),
+    }
+    let Some(cases) = bouncy_castle_issued_cases() else {
+        return skipped(
+            REQUIRE,
+            "Bouncy Castle is not available to issue the ML-DSA CA",
+        );
+    };
+    let verifier = Verifier {
+        name: "go",
+        command: vec![binary.to_str().unwrap().to_string()],
+    };
+    assert_verifier_agrees(&verifier, cases);
+}
+
+/// Python `cryptography` verifies the same responses. `HOIKE_PQC_PYTHON`
+/// names the interpreter (default `python3`).
+#[test]
+fn ml_dsa_responses_verify_in_python_cryptography() {
+    const REQUIRE: &str = "HOIKE_REQUIRE_PYCA_MLDSA";
+    let python = std::env::var("HOIKE_PQC_PYTHON").unwrap_or_else(|_| "python3".to_string());
+    let script = repository_file("tests/pqc/pyca_verify.py");
+    if !runs(&python, &[script.to_str().unwrap(), "--probe"]) {
+        return skipped(
+            REQUIRE,
+            "Python `cryptography` with ML-DSA is not installed (HOIKE_PQC_PYTHON)",
+        );
+    }
+    let Some(cases) = bouncy_castle_issued_cases() else {
+        return skipped(
+            REQUIRE,
+            "Bouncy Castle is not available to issue the ML-DSA CA",
+        );
+    };
+    let verifier = Verifier {
+        name: "python-cryptography",
+        command: vec![python, script.to_str().unwrap().to_string()],
+    };
+    assert_verifier_agrees(&verifier, cases);
+}
+
 fn pem_body(pem: &str) -> Vec<u8> {
     use base64::Engine;
     let b64: String = pem.lines().filter(|l| !l.starts_with("-----")).collect();

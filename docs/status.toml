@@ -113,9 +113,9 @@ area = "Bundles"
 title = "Fail-closed admission, anti-rollback state, enclave import"
 implemented = "0.2.0"
 qualified = "partial"
-evidence = ["crates/hoike-core/tests/anti_rollback.rs", "crates/hoike-core/tests/installation.rs", "CI: enclave", "CI: platform"]
+evidence = ["crates/hoike-core/tests/anti_rollback.rs", "crates/hoike-core/tests/installation.rs", "crates/hoike-cli/tests/crash_points.rs", "crates/hoike-cli/tests/power_loss.rs", "docs/qualification/durability.md", "CI: enclave", "CI: platform", "CI: durability"]
 tracking = 27
-notes = "Injected write failures are tested. Process death and power loss are not."
+notes = "The process is killed at every step of an installation, and every state a power cut could leave under a strict POSIX model is checked. No run on a real block layer; the signer's write path and the SQL mirror are not covered."
 
 # ── Signing ──────────────────────────────────────────────────────────────────
 
@@ -134,9 +134,9 @@ area = "Signing"
 title = "File keys: ML-DSA-44/65/87"
 implemented = "0.2.0"
 qualified = "partial"
-evidence = ["crates/hoike-sign/tests/crypto_agility.rs", "CI: pqc"]
+evidence = ["crates/hoike-sign/tests/crypto_agility.rs", "docs/qualification/pqc-verifiers.md", "CI: pqc"]
 tracking = 29
-notes = "Verified by OpenSSL 3.5 only. Key files in OpenSSL's default encoding load from 0.3.2, not in 0.3.1 or earlier."
+notes = "Responses verified by OpenSSL 3.5, Bouncy Castle 1.87, Go 1.27 and Python cryptography 51, from response files. Not NSS, GnuTLS, a Dogtag ML-DSA CA or any client over HTTP. Key files in OpenSSL's default encoding load from 0.3.2, not in 0.3.1 or earlier."
 
 [[capability]]
 id = "sign.pkcs11-classical"
@@ -204,40 +204,40 @@ id = "source.feed-changelog"
 area = "Sources"
 title = "389 DS retro changelog feed"
 implemented = "0.3.0"
-qualified = "no"
-evidence = ["crates/hoike-sign/src/dogtag_sync.rs (unit tests, synthetic entries)"]
+qualified = "partial"
+evidence = ["CI: dogtag-live (389 DS 2.5, 3.1)", "crates/hoike-sign/tests/dogtag_live.rs", "docs/qualification/389ds.md"]
 tracking = 24
-notes = "Never run against a directory server."
+notes = "Runs against 389 DS 2.5 and 3.1 in CI: incremental changes, deletions, a trimmed or broken changelog, a directory without the plugin, restart, TLS. The records are written by the tests in Dogtag's form; no Dogtag CA has been used. Scale beyond 2,500 records untested."
 
 [[capability]]
 id = "source.feed-timestamp"
 area = "Sources"
 title = "389 DS `modifyTimestamp` feed"
 implemented = "0.3.0"
-qualified = "no"
-evidence = ["crates/hoike-sign/src/dogtag_sync.rs (unit tests, synthetic entries)"]
+qualified = "partial"
+evidence = ["CI: dogtag-live (389 DS 2.5, 3.1)", "crates/hoike-sign/tests/dogtag_live.rs", "docs/qualification/389ds.md"]
 tracking = 24
-notes = "Never run against a directory server."
+notes = "Runs against 389 DS 2.5 and 3.1 in CI: incremental changes, the same-second boundary, reconciliation of deletions, restart, TLS. Test-written Dogtag-form records; no Dogtag CA. Scale beyond 2,500 records untested."
 
 [[capability]]
 id = "source.feed-syncrepl"
 area = "Sources"
 title = "389 DS syncrepl (RFC 4533) feed"
 implemented = "0.2.0"
-qualified = "no"
-evidence = ["crates/hoike-sign/src/dogtag_sync.rs (unit tests, synthetic entries)"]
+qualified = "partial"
+evidence = ["CI: dogtag-live (389 DS 2.5, 3.1)", "crates/hoike-sign/tests/dogtag_live.rs", "docs/qualification/389ds.md"]
 tracking = 24
-notes = "Never run against a directory server."
+notes = "Runs against 389 DS 2.5 and 3.1 content synchronisation in CI. Needs the retro changelog to record `nsuniqueid:targetUniqueId`, and a bind without a size limit above 2,000 records. Test-written Dogtag-form records; no Dogtag CA."
 
 [[capability]]
 id = "source.feed-fullpoll"
 area = "Sources"
 title = "389 DS full-poll feed"
 implemented = "0.3.0"
-qualified = "no"
-evidence = ["crates/hoike-sign/src/dogtag_sync.rs (unit tests, synthetic entries)"]
+qualified = "partial"
+evidence = ["CI: dogtag-live (389 DS 2.5, 3.1)", "crates/hoike-sign/tests/dogtag_live.rs", "docs/qualification/389ds.md"]
 tracking = 24
-notes = "Never run against a directory server."
+notes = "Runs against 389 DS 2.5 and 3.1 in CI, paged past the server size limit. Test-written Dogtag-form records; no Dogtag CA. Scale beyond 2,500 records untested."
 
 [[capability]]
 id = "mirror.sqlite"

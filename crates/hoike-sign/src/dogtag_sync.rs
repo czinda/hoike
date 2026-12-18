@@ -37,10 +37,16 @@
 //! | Attribute         | Example                     | Meaning                   |
 //! |-------------------|-----------------------------|---------------------------|
 //! | `cn`              | `42`                        | Serial (decimal string)   |
-//! | `serialno`        | `0x2a`                      | Serial (hex with prefix)  |
+//! | `serialno`        | `0242`                      | Length, then the decimal  |
 //! | `certStatus`      | `VALID` / `REVOKED`         | Current status            |
-//! | `revokedOn`       | `1719878400000`             | Revocation epoch (ms)     |
-//! | `revReason`       | `1`                         | CRL reason code           |
+//! | `revokedOn`       | `20261030173328Z`           | Revocation date           |
+//! | `revInfo`         | `20261030173328Z;CRLReasonExtension=1` | Date and reason |
+//! | `notAfter`        | `20271030173328Z`           | Expiry                    |
+//!
+//! These are the forms Dogtag's record mappers write (`DateMapper`,
+//! `RevocationInfoMapper`, `BigIntegerMapper`). The serial is read from
+//! `cn`; `serialno` is a fallback and is read as a plain decimal or `0x`
+//! hex value, not in Dogtag's length-prefixed form.
 //!
 //! # Sync protocol controls (RFC 4533)
 //!
@@ -158,6 +164,7 @@ impl DogtagSyncConfig {
             "serialno",
             "certStatus",
             "revokedOn",
+            "revInfo",
             "revReason",
             "notAfter",
         ]
@@ -329,6 +336,14 @@ struct SyncBatch {
     /// SyncDone's refreshDeletes flag: when true, deletions were explicit
     /// and no present-pruning runs.
     refresh_deletes: bool,
+    /// The server named entries that are still present: a Present state, a
+    /// present syncIdSet or a refreshPresent message. RFC 4533's present
+    /// phase is the only thing that justifies pruning by absence.
+    present_phase: bool,
+    /// An incremental exchange from a 389 DS that carried changes and
+    /// explicit deletions only (see [`DogtagSyncSource::do_sync`]): entries
+    /// the server did not mention are unchanged, not deleted.
+    changes_only: bool,
     /// Tests only: abort the apply immediately after the rebuild's
     /// population clear — the crash window between the clear and the final
     /// meta write — so the degraded-position ordering can be pinned.
@@ -350,6 +365,8 @@ impl SyncBatch {
             ops: Vec::new(),
             present: BTreeSet::new(),
             refresh_deletes: false,
+            present_phase: false,
+            changes_only: false,
             #[cfg(test)]
             interrupt_after_clear: false,
         }
@@ -378,6 +395,7 @@ impl SyncBatch {
                 // unknown UUID is a no-op (there is no row to retain), so
                 // that defensive error is dropped.
                 self.present.insert(id);
+                self.present_phase = true;
             }
             EntryState::Add | EntryState::Modify => {
                 let record = record
@@ -496,13 +514,14 @@ impl SyncBatch {
         flush_upserts(&mut upserts)?;
         flush_deletes(&mut deletes)?;
 
-        if !self.refresh_deletes {
+        let explicit_deletes = self.refresh_deletes || self.changes_only;
+        if !explicit_deletes {
             store.retain_uuids(binding, &self.present)?;
         }
 
         // With present-pruning the present set *is* the population; with
         // explicit deletes the delivered-row count is the cross-check.
-        let record_count = if self.refresh_deletes {
+        let record_count = if explicit_deletes {
             self.ops
                 .iter()
                 .filter(|op| matches!(op, SyncOp::Upsert(_)))
@@ -701,8 +720,13 @@ impl DogtagSyncSource {
             if raw.is_intermediate() {
                 match parse_syncinfo(raw) {
                     SyncInfo::NewCookie(cookie) => batch.cookie = Some(cookie),
-                    SyncInfo::RefreshDelete { cookie, .. }
-                    | SyncInfo::RefreshPresent { cookie, .. } => {
+                    SyncInfo::RefreshDelete { cookie, .. } => {
+                        if cookie.is_some() {
+                            batch.cookie = cookie;
+                        }
+                    }
+                    SyncInfo::RefreshPresent { cookie, .. } => {
+                        batch.present_phase = true;
                         if cookie.is_some() {
                             batch.cookie = cookie;
                         }
@@ -724,6 +748,7 @@ impl DogtagSyncSource {
                                 batch.ops.push(SyncOp::Delete(id));
                             } else {
                                 batch.present.insert(id);
+                                batch.present_phase = true;
                             }
                         }
                     }
@@ -760,6 +785,16 @@ impl DogtagSyncSource {
             let _ = conn.unbind();
             return Self::do_full_poll(config, binding, store);
         }
+        if result.rc == 4 {
+            // Content synchronisation cannot be combined with paged
+            // results, so the whole refresh must fit under the bind's
+            // size limit. Nothing staged is applied.
+            return Err(SignError::Config(format!(
+                "LDAP search completion: the directory's size limit stopped the refresh ({result}); \
+                 the syncrepl feed needs a bind without a search size limit \
+                 (389 DS: nsSizeLimit: -1 on the sync user's entry), or use another feed"
+            )));
+        }
         let result = result
             .success()
             .map_err(|e| SignError::Config(format!("LDAP search completion: {e}")))?;
@@ -774,8 +809,23 @@ impl DogtagSyncSource {
             ));
         }
         let done = done[0].1.parse::<SyncDone>();
-        let _ = conn.unbind();
         batch.finish(done.cookie, done.refresh_deletes);
+        // RFC 4533 reads "refreshDeletes FALSE" as: a present phase ran, so
+        // delete whatever was not named present. 389 DS does not work that
+        // way. On an incremental refresh it sends the changed entries and a
+        // syncIdSet of deleted ones, names nothing as present, and still
+        // ends with refreshDeletes FALSE. Taking that literally deletes
+        // every unchanged certificate. So when an incremental exchange
+        // named nothing present and the server says it is a 389 DS, entries
+        // it did not mention stay. Any other server keeps the RFC reading.
+        if !batch.rebuild
+            && !batch.refresh_deletes
+            && !batch.present_phase
+            && server_is_389ds(&mut conn)
+        {
+            batch.changes_only = true;
+        }
+        let _ = conn.unbind();
         batch.apply(store, binding, resume)
     }
 
@@ -852,11 +902,7 @@ impl DogtagSyncSource {
             .map_err(|e| SignError::Config(format!("LDAP bind: {e}")))?
             .success()
             .map_err(|e| SignError::Config(format!("LDAP bind: {e}")))?;
-        let (entries, _refs) = conn
-            .search(&config.base_dn, Scope::Subtree, &filter, attrs)
-            .map_err(|e| SignError::Config(format!("LDAP search: {e}")))?
-            .success()
-            .map_err(|e| SignError::Config(format!("LDAP search: {e}")))?;
+        let entries = search_certificates(&mut conn, &config.base_dn, &filter, attrs)?;
         let _ = conn.unbind();
         let mut batch = Vec::with_capacity(entries.len());
         for entry in entries {
@@ -1274,7 +1320,8 @@ fn parse_changenumber(cursor: &str) -> Option<u64> {
     cursor.parse::<u64>().ok()
 }
 
-/// Gap rule one: a delivered batch must start exactly at `cursor + 1`.
+/// Gap rule one: a delivered batch must start exactly at `cursor + 1` and
+/// run without holes.
 ///
 /// The changenumber stream is contiguous, so a successful read that starts
 /// after our cursor means the entries in between were trimmed (or lost) —
@@ -1293,6 +1340,17 @@ fn changelog_batch_gap(entries: &[ChangelogEntry], cursor: u64) -> Result<()> {
             "{CHANGELOG_GAP}: first changenumber {} after cursor {cursor} (expected {expected})",
             first.changenumber
         )));
+    }
+    // The retro changelog numbers changes without holes, so a hole inside
+    // the batch is a change this reader was not shown (removed, or hidden
+    // by access control). Entries arrive sorted by changenumber.
+    for pair in entries.windows(2) {
+        if pair[1].changenumber != pair[0].changenumber.saturating_add(1) {
+            return Err(SignError::Config(format!(
+                "{CHANGELOG_GAP}: changenumber {} follows {}",
+                pair[1].changenumber, pair[0].changenumber
+            )));
+        }
     }
     Ok(())
 }
@@ -1440,12 +1498,20 @@ fn resolve_changelog_entries(
         if last_position.get(entry.target_dn.as_str()) != Some(&position) {
             continue; // superseded by a later entry for the same target
         }
+        // The serial in the target DN identifies the row whichever feed
+        // stored it. The unique id does not: rows loaded by a full read
+        // (the first sync, every reconciliation) carry none, so a delete
+        // keyed on it alone removes nothing and the certificate stays
+        // served. The unique id is the fallback for a DN with no serial.
         let delete = |entry: &ChangelogEntry| -> Result<ChangelogOp> {
-            if let Some(uuid) = &entry.targetuniqueid {
-                return Ok(ChangelogOp::DeleteUuid(uuid.clone()));
+            match (
+                serial_from_target_dn(&entry.target_dn),
+                &entry.targetuniqueid,
+            ) {
+                (Ok(serial), _) => Ok(ChangelogOp::DeleteSerial(serial)),
+                (Err(_), Some(uuid)) => Ok(ChangelogOp::DeleteUuid(uuid.clone())),
+                (Err(e), None) => Err(e),
             }
-            let serial = serial_from_target_dn(&entry.target_dn)?;
-            Ok(ChangelogOp::DeleteSerial(serial))
         };
         let op = match entry.changetype {
             ChangeType::Add | ChangeType::Modify => match fetch_target(&entry.target_dn)? {
@@ -1642,6 +1708,45 @@ fn fetch_target_entry(conn: &mut LdapConn, target_dn: &str) -> Result<Option<Sto
     }
 }
 
+/// Entries per page of a certificate search.
+const SEARCH_PAGE_SIZE: i32 = 500;
+
+/// Search the certificate repository with simple paged results (RFC 2696).
+///
+/// A single unpaged search fails with `sizeLimitExceeded` once the
+/// repository outgrows the server's size limit — 2,000 entries by default
+/// on 389 DS for any bind other than Directory Manager. Paging keeps each
+/// response under that limit; the control is not critical, so a server
+/// without it answers the plain search. A failed search returns an error,
+/// never a partial population.
+fn search_certificates(
+    conn: &mut LdapConn,
+    base: &str,
+    filter: &str,
+    attrs: Vec<&'static str>,
+) -> Result<Vec<ldap3::ResultEntry>> {
+    use ldap3::adapters::{Adapter, EntriesOnly, PagedResults};
+    let adapters: Vec<Box<dyn Adapter<_, _>>> = vec![
+        Box::new(EntriesOnly::new()),
+        Box::new(PagedResults::new(SEARCH_PAGE_SIZE)),
+    ];
+    let mut search = conn
+        .streaming_search_with(adapters, base, Scope::Subtree, filter, attrs)
+        .map_err(|e| SignError::Config(format!("LDAP search: {e}")))?;
+    let mut entries = Vec::new();
+    while let Some(entry) = search
+        .next()
+        .map_err(|e| SignError::Config(format!("LDAP search: {e}")))?
+    {
+        entries.push(entry);
+    }
+    search
+        .result()
+        .success()
+        .map_err(|e| SignError::Config(format!("LDAP search: {e}")))?;
+    Ok(entries)
+}
+
 /// Read the full certificate repository (the fullpoll LDAP exchange),
 /// split from the apply so the changelog feed's reconciliation can reuse
 /// the same read.
@@ -1649,16 +1754,12 @@ fn read_full_population(
     conn: &mut LdapConn,
     config: &DogtagSyncConfig,
 ) -> Result<Vec<StoredRecord>> {
-    let (entries, _refs) = conn
-        .search(
-            &config.base_dn,
-            Scope::Subtree,
-            &config.filter,
-            DogtagSyncConfig::attrs(),
-        )
-        .map_err(|e| SignError::Config(format!("LDAP search: {e}")))?
-        .success()
-        .map_err(|e| SignError::Config(format!("LDAP search: {e}")))?;
+    let entries = search_certificates(
+        conn,
+        &config.base_dn,
+        &config.filter,
+        DogtagSyncConfig::attrs(),
+    )?;
     let mut records = Vec::with_capacity(entries.len());
     for entry in entries {
         if let Some(record) = parse_cert_entry(&SearchEntry::construct(entry))? {
@@ -1906,6 +2007,25 @@ impl RevocationSource for DogtagSyncSource {
     }
 }
 
+/// True when the root DSE names the server as a 389 Directory Server. A
+/// server that will not say is not treated as one.
+fn server_is_389ds(conn: &mut LdapConn) -> bool {
+    let Ok(result) = conn.search("", Scope::Base, "(objectClass=*)", vec!["vendorName"]) else {
+        return false;
+    };
+    let Ok((entries, _)) = result.success() else {
+        return false;
+    };
+    entries.into_iter().any(|entry| {
+        SearchEntry::construct(entry)
+            .attrs
+            .iter()
+            .any(|(name, values)| {
+                name.eq_ignore_ascii_case("vendorName") && values.iter().any(|v| v.contains("389"))
+            })
+    })
+}
+
 // ── Entry parsing ────────────────────────────────────────────────────────
 
 /// Parse a `certificateRecord` LDAP entry into a serial and status.
@@ -1924,16 +2044,14 @@ fn parse_cert_entry(entry: &SearchEntry) -> Result<Option<StoredRecord>> {
             })
     };
     let serial = attr("cn")
-        .and_then(parse_decimal_serial)
-        .or_else(|| {
-            attr("serialno").and_then(|s| {
-                if s.starts_with("0x") || s.starts_with("0X") {
-                    parse_hex_serial(s)
-                } else {
-                    parse_decimal_serial(s)
-                }
-            })
+        .and_then(|s| {
+            if s.starts_with("0x") || s.starts_with("0X") {
+                parse_hex_serial(s)
+            } else {
+                parse_decimal_serial(s)
+            }
         })
+        .or_else(|| attr("serialno").and_then(parse_serialno))
         .ok_or_else(|| SignError::Config("missing or invalid certificate serial".into()))?;
     let status =
         attr("certStatus").ok_or_else(|| SignError::Config("missing certificate status".into()))?;
@@ -1951,21 +2069,32 @@ fn parse_cert_entry(entry: &SearchEntry) -> Result<Option<StoredRecord>> {
             }));
         }
         "REVOKED" | "REVOKED_EXPIRED" => {
-            // Dogtag's certificateRepository stores revokedOn in
-            // GeneralizedTime ("20261030173328Z"); tolerate a bare epoch
-            // integer as well.
+            // Dogtag writes `revokedOn` as GeneralizedTime
+            // ("20261030173328Z") and the same date again as the first
+            // field of `revInfo`. Epoch milliseconds are accepted too.
+            let rev_info = attr("revInfo");
             let time = attr("revokedOn")
-                .and_then(|s| s.parse::<u64>().ok().or_else(|| parse_generalized_time(s)))
-                .ok_or_else(|| SignError::Config("missing or invalid revocation time".into()))?
-                / 1000;
-            let reason = attr("revReason")
-                .map(|s| {
-                    s.parse::<u32>()
-                        .ok()
-                        .filter(|v| crl_reason_from_u32(*v).is_some())
-                        .ok_or_else(|| SignError::Config("invalid revocation reason".into()))
+                .and_then(parse_revocation_time)
+                .or_else(|| {
+                    rev_info
+                        .and_then(|info| info.split(';').next())
+                        .and_then(parse_revocation_time)
                 })
-                .transpose()?;
+                .ok_or_else(|| SignError::Config("missing or invalid revocation time".into()))?;
+            // The reason is the `CRLReasonExtension=<code>` field of
+            // `revInfo`; Dogtag has no separate reason attribute. A
+            // `revReason` attribute is read when a directory has one.
+            let reason = match rev_info.and_then(rev_info_reason) {
+                Some(code) => Some(code),
+                None => attr("revReason"),
+            }
+            .map(|s| {
+                s.parse::<u32>()
+                    .ok()
+                    .filter(|v| crl_reason_from_u32(*v).is_some())
+                    .ok_or_else(|| SignError::Config("invalid revocation reason".into()))
+            })
+            .transpose()?;
             Some((time, reason))
         }
         _ => return Err(SignError::Config("unknown certificate status".into())),
@@ -1976,6 +2105,27 @@ fn parse_cert_entry(entry: &SearchEntry) -> Result<Option<StoredRecord>> {
         excluded: false,
         not_after,
     }))
+}
+
+/// A revocation date in Unix seconds: GeneralizedTime as Dogtag writes it,
+/// or a bare integer taken as epoch milliseconds.
+fn parse_revocation_time(s: &str) -> Option<u64> {
+    let s = s.trim();
+    unix_from_generalized_time(s).or_else(|| {
+        if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) {
+            s.parse::<u64>().ok().map(|ms| ms / 1000)
+        } else {
+            None
+        }
+    })
+}
+
+/// The reason code in a Dogtag `revInfo` value
+/// (`<date>;CRLReasonExtension=<code>[;InvalidityDateExtension=<date>]`).
+fn rev_info_reason(info: &str) -> Option<&str> {
+    info.split(';')
+        .skip(1)
+        .find_map(|field| field.trim().strip_prefix("CRLReasonExtension="))
 }
 
 /// Parse a Dogtag `notAfter` LDAP value into a Unix timestamp.
@@ -2048,6 +2198,23 @@ fn generalized_time_from_unix(secs: u64) -> String {
     let month = if mp < 10 { mp + 3 } else { mp - 9 }; // [1, 12]
     let year = if month <= 2 { y + 1 } else { y };
     format!("{year:04}{month:02}{day:02}{hour:02}{minute:02}{second:02}Z")
+}
+
+/// Parse a `serialno` value: `0x` hex, or a decimal. Dogtag writes the
+/// decimal with a two-digit length in front (`0242` is 42, `1012345678901`
+/// is 2345678901); a value whose first two digits give the length of the
+/// rest is read that way, so the prefix never becomes part of the serial.
+fn parse_serialno(s: &str) -> Option<SerialBytes> {
+    if s.starts_with("0x") || s.starts_with("0X") {
+        return parse_hex_serial(s);
+    }
+    if s.len() > 2 && s.is_char_boundary(2) {
+        let (prefix, rest) = s.split_at(2);
+        if prefix.parse::<usize>().ok() == Some(rest.len()) {
+            return parse_decimal_serial(rest);
+        }
+    }
+    parse_decimal_serial(s)
 }
 
 /// Parse a hex serial like `0x2a` or `2a` into bytes.
@@ -3305,6 +3472,22 @@ mod tests {
     }
 
     #[test]
+    fn a_hole_inside_a_batch_is_a_gap() {
+        let entry = |n| {
+            parsed_changelog_entry(
+                n,
+                "modify",
+                "cn=1,ou=certificateRepository,ou=ca,o=test",
+                None,
+                "20010909014650Z",
+            )
+        };
+        changelog_batch_gap(&[entry(501), entry(502), entry(503)], 500).unwrap();
+        let err = changelog_batch_gap(&[entry(501), entry(503)], 500).unwrap_err();
+        assert!(err.to_string().contains(CHANGELOG_GAP), "{err}");
+    }
+
+    #[test]
     fn gap_detection_forces_reconciliation() {
         let dir = tempfile::tempdir().unwrap();
         let store = open_store(dir.path());
@@ -3542,7 +3725,7 @@ mod tests {
         );
 
         // An add/modify whose target is ABSENT is treated as a delete: the
-        // row is removed, here by its targetuniqueid.
+        // row is removed, by the serial in its target DN.
         let gone = parsed_changelog_entry(
             11,
             "modify",
@@ -3551,7 +3734,7 @@ mod tests {
             "20010909014650Z",
         );
         let ops = resolve_changelog_entries(&[gone], TEST_BASE_DN, |_| Ok(None)).unwrap();
-        assert!(matches!(&ops[0], ChangelogOp::DeleteUuid(uuid) if uuid == "uuid-42"));
+        assert!(matches!(&ops[0], ChangelogOp::DeleteSerial(s) if s == &vec![0x2a]));
         apply_changelog_batch(&store, "ca", &ops, 11, None).unwrap();
         assert_eq!(store.point_lookup("ca", &[0x2a]).unwrap(), None);
 
@@ -3603,8 +3786,9 @@ mod tests {
             )
             .unwrap();
 
-        // A delete with targetuniqueid removes the row with that
-        // entry_uuid — without fetching the (gone) target.
+        // A delete removes the row by the serial in its target DN —
+        // without fetching the (gone) target — whether or not the
+        // changelog recorded a unique id.
         let delete = parsed_changelog_entry(
             20,
             "delete",
@@ -3613,10 +3797,41 @@ mod tests {
             "20010909014640Z",
         );
         let ops = resolve_changelog_entries(&[delete], TEST_BASE_DN, no_fetch).unwrap();
-        assert!(matches!(&ops[0], ChangelogOp::DeleteUuid(uuid) if uuid == "uuid-a"));
+        assert!(matches!(&ops[0], ChangelogOp::DeleteSerial(s) if s == &vec![0x2a]));
         apply_changelog_batch(&store, "ca", &ops, 20, None).unwrap();
         assert_eq!(store.point_lookup("ca", &[0x2a]).unwrap(), None);
         assert!(store.point_lookup("ca", &[0x0a]).unwrap().is_some());
+
+        // A row a full read stored has no unique id. A delete that names
+        // one must still remove it (seen against a live 389 DS: the
+        // certificate stayed served).
+        store
+            .upsert_rows(
+                "ca",
+                &[stored_record(&[0x63], None, false, None).to_row(None, 100)],
+            )
+            .unwrap();
+        let delete = parsed_changelog_entry(
+            24,
+            "delete",
+            "cn=99,ou=certificateRepository,ou=ca,o=test",
+            Some("a-unique-id-the-mirror-never-saw"),
+            "20010909014640Z",
+        );
+        let ops = resolve_changelog_entries(&[delete], TEST_BASE_DN, no_fetch).unwrap();
+        apply_changelog_batch(&store, "ca", &ops, 24, None).unwrap();
+        assert_eq!(store.point_lookup("ca", &[0x63]).unwrap(), None);
+
+        // A target DN with no serial falls back to the unique id.
+        let delete = parsed_changelog_entry(
+            25,
+            "delete",
+            "cn=not-a-serial,ou=certificateRepository,ou=ca,o=test",
+            Some("uuid-b"),
+            "20010909014640Z",
+        );
+        let ops = resolve_changelog_entries(&[delete], TEST_BASE_DN, no_fetch).unwrap();
+        assert!(matches!(&ops[0], ChangelogOp::DeleteUuid(uuid) if uuid == "uuid-b"));
 
         // Without targetuniqueid, the serial comes from the target DN's
         // RDN (`cn=<decimal-or-hex-serial>`) — parse_cert_entry's serial

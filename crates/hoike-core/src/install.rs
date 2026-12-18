@@ -83,6 +83,10 @@ pub fn install_bundle(
     // Target resolution (S5): the selected CA destination, nothing else.
     let destination = config.bundle_destination(label)?;
 
+    if let Some(parent) = destination.parent() {
+        crate::storage::remove_stale_temporaries(parent, crate::storage::Ownership::Shared);
+    }
+
     // Authentication always runs — the demo serving flag never relaxes it.
     let bundle = Bundle::from_bytes(bytes)?;
     let now = std::time::SystemTime::now()
@@ -121,6 +125,7 @@ pub fn install_bundle(
     // DurabilityUncertain error here is indeterminate by contract: the
     // operator must stop and reopen state.
     store.commit(candidate)?;
+    crate::storage::crash_point("install: committed");
 
     // Post-commit publication of the configured convenience path. Failure
     // here must not be reported as an uncommitted rejection.
@@ -143,6 +148,7 @@ pub fn install_bundle(
         }
     };
 
+    crate::storage::crash_point("install: published");
     info!(
         target: "audit",
         event = "bundle_install_committed",

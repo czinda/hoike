@@ -65,6 +65,16 @@ these can stop a node or a script that ran on 0.3.2** — a mistyped
 
 ### Added
 
+- **ML-DSA is checked against three more implementations.** Bouncy Castle
+  1.87 issues an ML-DSA CA, a delegated responder certificate and a CRL;
+  hoike authenticates the CRL and signs with the Bouncy Castle key file; and
+  Bouncy Castle, the Go standard library (`crypto/mldsa`, Go 1.27) and Python
+  `cryptography` 51 verify the batch and live nonce responses and refuse
+  altered ones, at all three levels. No defect found. Tests in
+  `crates/hoike-sign/tests/crypto_agility.rs`, peer programs in `tests/pqc/`,
+  CI job `pqc`. Versions, method and what is still untested (NSS, GnuTLS, a
+  Dogtag ML-DSA CA, clients over HTTP): `docs/qualification/pqc-verifiers.md`.
+
 - **`hoike_signer_generation_failures_total{trigger}`** counts failed signing
   passes (`startup`, `scheduled`, `urgent`, `on_demand`, `on_demand_all`),
   exported at zero from startup. The `HoikeSignerPassFailing` alert rule in
@@ -82,6 +92,61 @@ these can stop a node or a script that ran on 0.3.2** — a mistyped
   web CA**, not only `mirror_tls_ca`; PostgreSQL trusts only `mirror_tls_ca`.
 - `scripts/sql-mirror-tls-lab.sh` starts the database servers the TLS tests
   use.
+- **The 389 DS change feeds run against a live directory.**
+  `crates/hoike-sign/tests/dogtag_live.rs` runs all four feeds against
+  389 DS 2.5 and 3.1 in CI (job `dogtag-live`); `scripts/389ds-lab.sh` starts
+  the servers. The records are written by the tests in Dogtag's form — no
+  Dogtag CA has been used. `docs/qualification/389ds.md` lists the scenarios,
+  the findings and what is not tested.
+
+- **Crash and power-loss tests for the state directory.**
+  `crates/hoike-cli/tests/crash_points.rs` kills `hoike import` at every step
+  of an installation; `crates/hoike-cli/tests/power_loss.rs` records an
+  installation with `strace` and checks every directory a power cut could
+  leave under a strict POSIX durability model. CI job `durability`.
+  `docs/qualification/durability.md` has the method, the findings and what is
+  not shown — no run on a real block layer, and nothing about storage that
+  acknowledges a flush it did not perform.
+
+### Fixed
+
+Found by the crash and power-loss tests.
+
+- **A retried import could leave a node that does not start.** An import that
+  died between renaming a snapshot into place and syncing its directory left
+  a file the retry trusted. A power cut could then leave the state file
+  pointing at a snapshot that no longer existed, and the node needed a
+  restore from backup. An existing snapshot is now synced before it is
+  referenced.
+- **A newly created state directory was not made durable.** The directory
+  containing it was never synced, so a power cut after `init-state` and a
+  first import could, on a filesystem that does not do this implicitly, lose
+  the state directory. Directories hoike creates are now synced into their
+  parents.
+- **Temporary files from an interrupted write were never removed.** The
+  writer removes `.hoike-<pid>-<n>.tmp` files when it takes the
+  state-directory lock.
+
+Found by the live 389 DS runs. All affect signers using a `dogtag-sync`
+source.
+
+- **Revocation times read from Dogtag were wrong.** `revokedOn` is a date
+  (`yyyyMMddHHmmssZ`); it was read as a count of milliseconds, which put every
+  revocation in January 1970. OCSP responses carried that time.
+- **Revocation reasons were never read.** The reason is inside `revInfo`;
+  the code asked for a `revReason` attribute Dogtag does not have, so every
+  revocation was served as `unspecified`.
+- **The syncrepl feed dropped every unchanged certificate on its second
+  sync** against 389 DS Content Synchronization, leaving the signer to answer
+  *unknown* for them.
+- **The changelog feed missed deletions** when the retro changelog records
+  `targetUniqueId`.
+- **The changelog feed did not notice a change missing from the middle** of
+  the changelog; only the start of each read was checked.
+- **A repository above the directory's size limit (2,000 entries by default)
+  failed to load.** The changelog, timestamp and full-poll feeds now page
+  their searches. The syncrepl feed cannot; it stops with an error naming
+  `nsSizeLimit`.
 
 ### Changed
 
@@ -105,6 +170,13 @@ these can stop a node or a script that ran on 0.3.2** — a mistyped
   `urgent_revocation` was on.
 - The Prometheus recorder is installed before the first signing pass, so a
   failure there is counted.
+- **A signer with a `dogtag-sync` source re-reads the whole directory on its
+  first sync after this upgrade.** The set of attributes read changed, and it
+  is part of each mirror's binding. The re-read replaces the wrong revocation
+  times and reasons stored by earlier versions. Plan for one full read per CA.
+- The syncrepl feed on 389 DS needs the retro changelog to record
+  `nsuniqueid:targetUniqueId`. Without it the server reports no changes and
+  no error.
 - `sslmode=require` and `ssl-mode=REQUIRED` are refused with an error that
   names the verifying mode: they encrypt without authenticating the server.
   Before this release every TLS-requesting value was refused, so no working

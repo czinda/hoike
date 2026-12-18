@@ -5,6 +5,29 @@
 - **Decision needed:** none
 - **Verified at:** `d7dd932`
 
+## Progress (2026-12-18)
+
+Done: a lab (`scripts/389ds-lab.sh`), the live suite
+(`crates/hoike-sign/tests/dogtag_live.rs`, thirteen tests), the CI job
+`dogtag-live` on 389 DS 2.5 and 3.1, the evidence in
+[`docs/qualification/389ds.md`](../qualification/389ds.md), and fixes for the
+seven defects the runs found. Matrix rows 1–9, 12, 13 and 14 are covered; row
+7 covers a server restart only.
+
+Open:
+
+- **A Dogtag CA in the lab** (Task 1). The records are written by the tests.
+  The CA image could not be pulled where this was done.
+- Rows 10 (connection cut mid-refresh), 11 (directory restored from backup),
+  15 (legacy checkpoint migration, live), and the cookie-invalidated and
+  re-initialised halves of row 7.
+- Task 3, scale and timing at 10⁵ and 10⁶ records.
+- Task 7: the `reconcile_secs` backstop for changelog and syncrepl, and the
+  `tls = "none"` default.
+- The syncrepl feed cannot tell that a 389 DS retro changelog is not recording
+  `nsuniqueid:targetUniqueId`; it then sees no changes. Documented, not
+  detected.
+
 ## What exists
 
 All four feeds (`changelog`, `timestamp`, `syncrepl`, `fullpoll`) live in

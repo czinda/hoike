@@ -237,6 +237,15 @@ cargo run --bin hoike -- query --url http://localhost:2560 --serial 0A --issuer-
   RFC 4533 path; fullpoll is the fallback and the reconciliation vehicle.
   `reconcile_secs` is consumed by the timestamp feed only — changelog/syncrepl accept
   it but do not act on it (tracked follow-up).
+  Records are read in Dogtag's form: `cn` is the decimal serial, `revokedOn` is
+  `yyyyMMddHHmmssZ`, the reason is `CRLReasonExtension=<n>` inside `revInfo` (there is
+  no `revReason`). Searches are paged; syncrepl cannot page and needs a bind without a
+  size limit. On 389 DS an incremental syncrepl exchange carries changes and deletes
+  only and is applied without present-phase pruning (`SyncBatch::changes_only`).
+  `tests/dogtag_live.rs` runs every feed against 389 DS from `scripts/389ds-lab.sh`
+  (`HOIKE_REQUIRE_389DS`, CI job `dogtag-live`); the lab has no Dogtag CA
+  (`docs/qualification/389ds.md`). `DogtagSyncConfig::attrs()` is part of the mirror
+  binding — changing it makes every signer re-read its directory.
 - **Serials query API**: read-only `GET /api/admin/serials*` routes (enumerate, point
   lookup, changes) over the mirror — minimum role Viewer, every request audit-logged
   (`serials_query`) and counted in `hoike_serials_query_total{ca,kind}` (fixed
@@ -268,7 +277,7 @@ cargo run --bin hoike -- query --url http://localhost:2560 --serial 0A --issuer-
   refuses other algorithms there. The legacy `Pkcs11Signer` bridges in
   `pkcs11.rs` are no longer used by the signer or live paths. Vendor HSMs are not
   exercised by tests; token ML-DSA is exercised on Kryoptic only
-  (`tests/pkcs11_kryoptic.rs`, CI job `pqc`). Seal keys are files: no PKCS#11 seal keys, and no
+  (`tests/pkcs11_kryoptic.rs`, CI job `pqc`). ML-DSA responses are also verified by Bouncy Castle, Go and Python `cryptography` (`tests/pqc/`, `crypto_agility.rs`, `HOIKE_REQUIRE_BC_MLDSA` / `_GO_MLDSA` / `_PYCA_MLDSA`; `docs/qualification/pqc-verifiers.md`) — from files, not over HTTP, and not by NSS or a Dogtag ML-DSA CA. Seal keys are files: no PKCS#11 seal keys, and no
   P-384/P-521/EdDSA seals (the `ahu` verifier knows P-256, RSA and ML-DSA). No OpenSSL provider, no FIPS mode (`FipsStatus` is always
   `NotValidated`), no Ed25519/Ed448/SLH-DSA. See `docs/crypto-inventory-2026-12-16.md`.
 - **General PKIX path building**: Seal admission supports exact certificate pins or
@@ -293,4 +302,13 @@ issuance mirror design.
 Keep one writer per state directory; immutable committed bundle snapshots and rollback
 marks must be backed up/restored together. Default delta apply is an unsigned
 intermediate: authenticate inputs and use a real authorized seal before installation.
-Feature-enabled tests do not establish live 389 DS, HSM or power-loss qualification.
+Feature-enabled tests do not establish HSM qualification, and the live 389 DS runs use
+test-written records, not a Dogtag CA.
+Durable writes go through `storage::write_atomic`; a file found in place is made durable
+with `storage::sync_existing` before anything refers to it, and directories are created
+with `storage::create_dir_all_synced`. `hoike-cli/tests/crash_points.rs` (feature
+`crash-points`, `storage::crash_point`) kills an import at every step, and
+`tests/power_loss.rs` replays an `strace` recording into a strict POSIX durability model
+(`HOIKE_REQUIRE_STRACE`, CI job `durability`). A new write or a new directory in the
+state path needs a crash point and must pass both (`docs/qualification/durability.md`).
+No test uses a real block layer.

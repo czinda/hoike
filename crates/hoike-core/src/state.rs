@@ -115,7 +115,7 @@ impl StateStore {
                 }
             }
         } else {
-            std::fs::create_dir_all(dir).map_err(|e| {
+            crate::storage::create_dir_all_synced(dir).map_err(|e| {
                 CoreError::StateStore(format!(
                     "failed to create state directory {}: {e}",
                     dir.display()
@@ -193,6 +193,7 @@ impl StateStore {
 
     pub(crate) fn commit(&mut self, candidate: Self) -> Result<()> {
         candidate.persist()?;
+        crate::storage::crash_point("commit: descriptor durable");
         self.state = candidate.state;
         // Only collect after the new descriptor is durable. In-flight requests
         // hold heap bundles; an unlinked prior snapshot cannot change their data.
@@ -219,6 +220,7 @@ impl StateStore {
                     if let Err(error) = std::fs::remove_file(&path) {
                         tracing::warn!(%error, "could not remove obsolete generation snapshot");
                     }
+                    crate::storage::crash_point("commit: obsolete snapshot removed");
                 }
             }
         }
@@ -238,11 +240,18 @@ impl StateStore {
             .parent()
             .unwrap_or(Path::new("."))
             .join("generations");
-        std::fs::create_dir_all(&dir)?;
+        crate::storage::create_dir_all_synced(&dir)?;
+        crate::storage::crash_point("snapshot: directory present");
         let path = dir.join(format!("{digest}.ahu"));
         // Existing blobs are verified, never trusted solely by their filename.
         if !path.exists() || std::fs::read(&path)? != bytes {
             crate::storage::write_atomic(&path, &bytes)?;
+        } else {
+            // The right bytes under the right name say nothing about whether
+            // either is on disk: a writer that died between the rename and
+            // the directory sync leaves exactly this. The descriptor about
+            // to reference the snapshot must not become durable before it.
+            crate::storage::sync_existing(&path)?;
         }
         self.state.active_bundles.insert(label.to_owned(), path);
         Ok(())
