@@ -65,6 +65,16 @@ these can stop a node or a script that ran on 0.3.2** — a mistyped
 
 ### Added
 
+- **ML-DSA is checked against three more implementations.** Bouncy Castle
+  1.87 issues an ML-DSA CA, a delegated responder certificate and a CRL;
+  hoike authenticates the CRL and signs with the Bouncy Castle key file; and
+  Bouncy Castle, the Go standard library (`crypto/mldsa`, Go 1.27) and Python
+  `cryptography` 51 verify the batch and live nonce responses and refuse
+  altered ones, at all three levels. No defect found. Tests in
+  `crates/hoike-sign/tests/crypto_agility.rs`, peer programs in `tests/pqc/`,
+  CI job `pqc`. Versions, method and what is still untested (NSS, GnuTLS, a
+  Dogtag ML-DSA CA, clients over HTTP): `docs/qualification/pqc-verifiers.md`.
+
 - **`hoike_signer_generation_failures_total{trigger}`** counts failed signing
   passes (`startup`, `scheduled`, `urgent`, `on_demand`, `on_demand_all`),
   exported at zero from startup. The `HoikeSignerPassFailing` alert rule in

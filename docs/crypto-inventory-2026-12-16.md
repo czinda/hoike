@@ -137,7 +137,7 @@ OpenSSL-signed certificates and CRLs), `crates/hoike-core/tests/config_validatio
 | CRYPTO-014 FIPS-aware operation | Only the reporting hook exists (`FipsStatus`, always `NotValidated`). No approved-mode detection, no fail-closed switch. | provider + config |
 | CRYPTO-015 negotiation | Unchanged. One classical discriminator; `CaScope.signature_algorithm` unpopulated. | `request.rs`, `ahu/src/index.rs`, `generate.rs` |
 | CRYPTO-011 remainder | Policy governs signing, including the seal key. Verification call sites (`verify.rs`, `crl.rs`) apply the `compatibility` profile, not the configured one; `hoike sign` has no policy flag. | thread `CryptoPolicy` into `CrlSource` and the CLI |
-| CRYPTO-017 remainder | OpenSSL covered, including ML-DSA against OpenSSL 3.5 (keys, certificates, CRLs, responses). RHCS/Dogtag, NSS, Java and Windows interoperability not exercised. | test matrix |
+| CRYPTO-017 remainder | OpenSSL covered, including ML-DSA against OpenSSL 3.5 (keys, certificates, CRLs, responses). ML-DSA also against Bouncy Castle 1.87 (issues and verifies), Go 1.27 and Python `cryptography` 51 (verify) — `docs/qualification/pqc-verifiers.md`. RHCS/Dogtag with ML-DSA, NSS, GnuTLS and Windows not exercised. | test matrix |
 | CRYPTO-018 benchmarks | Not started; `examples/bench_batching.rs` is P-256 only. | Criterion benches |
 | SHA-224, Ed25519/Ed448, SLH-DSA | Not implemented (optional / P1 / P2 in the plan). | registry rows + provider |
 

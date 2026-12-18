@@ -134,9 +134,9 @@ area = "Signing"
 title = "File keys: ML-DSA-44/65/87"
 implemented = "0.2.0"
 qualified = "partial"
-evidence = ["crates/hoike-sign/tests/crypto_agility.rs", "CI: pqc"]
+evidence = ["crates/hoike-sign/tests/crypto_agility.rs", "docs/qualification/pqc-verifiers.md", "CI: pqc"]
 tracking = 29
-notes = "Verified by OpenSSL 3.5 only. Key files in OpenSSL's default encoding load from 0.3.2, not in 0.3.1 or earlier."
+notes = "Responses verified by OpenSSL 3.5, Bouncy Castle 1.87, Go 1.27 and Python cryptography 51, from response files. Not NSS, GnuTLS, a Dogtag ML-DSA CA or any client over HTTP. Key files in OpenSSL's default encoding load from 0.3.2, not in 0.3.1 or earlier."
 
 [[capability]]
 id = "sign.pkcs11-classical"

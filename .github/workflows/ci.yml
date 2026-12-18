@@ -561,7 +561,7 @@ jobs:
   # variables turn a skip into a failure. Kryoptic links the system libcrypto
   # and libsqlite3, hence their -dev packages below.
   pqc:
-    name: ML-DSA interop (OpenSSL 3.5, Kryoptic)
+    name: ML-DSA interop (OpenSSL 3.5, Bouncy Castle, Go, Python, Kryoptic)
     runs-on: ubuntu-latest
     needs: check
     container: debian:trixie
@@ -575,7 +575,7 @@ jobs:
           apt-get update
           apt-get install -y --no-install-recommends \
             ca-certificates curl git build-essential cmake pkg-config \
-            openssl libssl-dev libsqlite3-dev clang libclang-dev
+            openssl libssl-dev libsqlite3-dev clang libclang-dev python3-venv
           openssl version
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@master
@@ -597,20 +597,47 @@ jobs:
           cargo build --release --locked --features pqc
           test -f target/release/libkryoptic_pkcs11.so
           echo "HOIKE_KRYOPTIC_MODULE=$PWD/target/release/libkryoptic_pkcs11.so" >> "$GITHUB_ENV"
-      - name: ML-DSA against OpenSSL and on a Kryoptic token
+      # The other ML-DSA implementations (tests/pqc/): Bouncy Castle issues the
+      # CA, responder certificate and CRL and verifies; Go's crypto/mldsa and
+      # Python cryptography verify. Versions are pinned here and recorded in
+      # docs/qualification/pqc-verifiers.md.
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: tests/pqc/go/go.mod
+          cache: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Install Bouncy Castle and Python cryptography
+        shell: bash
+        run: |
+          echo "HOIKE_BC_CLASSPATH=$(tests/pqc/bc/fetch.sh "$RUNNER_TEMP/bc")" >> "$GITHUB_ENV"
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install cryptography==51.0.1
+          echo "HOIKE_PQC_PYTHON=$RUNNER_TEMP/venv/bin/python" >> "$GITHUB_ENV"
+          go version
+          java -version
+      - name: ML-DSA against OpenSSL, Bouncy Castle, Go and Python, and on a Kryoptic token
         shell: bash
         env:
           HOIKE_REQUIRE_OPENSSL_MLDSA: "1"
+          HOIKE_REQUIRE_BC_MLDSA: "1"
+          HOIKE_REQUIRE_GO_MLDSA: "1"
+          HOIKE_REQUIRE_PYCA_MLDSA: "1"
           HOIKE_REQUIRE_KRYOPTIC: "1"
           # Plain output: the checks below match test result lines.
           CARGO_TERM_COLOR: never
         run: |
           cargo test -p hoike-sign --locked --features pkcs11 \
             --test crypto_agility --test pkcs11_kryoptic -- --color never 2>&1 | tee pqc.txt
-          # Fail if any of the four was renamed, filtered out or not run.
+          # Fail if any of the seven was renamed, filtered out or not run.
           for t in ml_dsa_interoperates_with_openssl \
                    authenticates_openssl_issued_ml_dsa_crls \
                    ml_dsa_seals_interoperate_with_openssl_cms \
+                   ml_dsa_interoperates_with_bouncy_castle \
+                   ml_dsa_responses_verify_in_go \
+                   ml_dsa_responses_verify_in_python_cryptography \
                    kryoptic_token_signs_ml_dsa_and_classical_algorithms; do
             grep -qE "^test ${t} \.\.\. ok$" pqc.txt
           done

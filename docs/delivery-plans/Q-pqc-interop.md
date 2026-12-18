@@ -5,6 +5,15 @@
 - **Decision needed:** none to start; access to an RHCS 11 instance is the constraint
 - **Verified at:** `d7dd932`
 
+## Progress (2026-12-18)
+
+Done: the Bouncy Castle, Go and Python part of Task 1, the pure-ML-DSA /
+empty-context / absent-parameters checks of Task 7, and Task 8's table
+([`docs/qualification/pqc-verifiers.md`](../qualification/pqc-verifiers.md)).
+No defect found. Open: GnuTLS (Task 1), NSS (Task 2), a Dogtag ML-DSA CA
+(Task 3), RHCS 11 (Task 4), the cert-revocation-lab evidence (Task 5), a
+vendor HSM (Task 6), an ML-DSA client over HTTP, and GET size limits.
+
 ## What exists
 
 The `pqc` CI job (Debian 13, OpenSSL 3.5, Kryoptic 1.5.5 built from a
