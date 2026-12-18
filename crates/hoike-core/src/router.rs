@@ -108,6 +108,20 @@ impl ResponderState {
                 state_dir.display()
             )));
         }
+        // Temporary files left in the bundle directories by a writer that
+        // died. The state directory's own were removed when `guard` was taken.
+        let mut bundle_dirs = vec![config.storage.bundle_dir.clone()];
+        bundle_dirs.extend(
+            config
+                .ca
+                .iter()
+                .filter_map(|ca| ca.bundle_file.as_deref()?.parent().map(Path::to_path_buf)),
+        );
+        bundle_dirs.sort();
+        bundle_dirs.dedup();
+        for dir in &bundle_dirs {
+            crate::storage::remove_stale_temporaries(dir, crate::storage::Ownership::Shared);
+        }
         let state_db_path = config.storage.state_db.join("state.json");
         let mut state_store = StateStore::open(&state_db_path)?;
         let scope_map = match load_scope_map(&config, &mut state_store) {

@@ -5,6 +5,24 @@
 - **Decision needed:** none
 - **Verified at:** `d7dd932`
 
+## Progress (2026-12-18)
+
+Done: Task 1 (crash points at every step, `crash_points.rs`), the portable
+half of Task 2 (recorded replay under a strict POSIX model, `power_loss.rs`),
+the CI job `durability`, the evidence in
+[`docs/qualification/durability.md`](../qualification/durability.md), and
+fixes for the three defects found. P1–P4 hold for `hoike import`,
+`init-state` and a server admitting a delivered bundle.
+
+Open:
+
+- Task 2, real block layer: `dm-log-writes` / `dm-flakey` on ext4 and XFS.
+- Task 3: NFS, overlay, tmpfs statements.
+- Task 4 and P5: the SQLite mirror's `synchronous = NORMAL`, on evidence.
+- Task 5: `ENOSPC` / `EIO` at each write point.
+- Task 6: a backup taken during an installation.
+- The signer's sign → publish → reload path, traced end to end.
+
 ## What exists
 
 - `storage::write_atomic` (`hoike-core/src/storage.rs:113-176`): temp file →

@@ -32,7 +32,33 @@ for what is built versus what is qualified.
   Dogtag CA has been used. `docs/qualification/389ds.md` lists the scenarios,
   the findings and what is not tested.
 
+- **Crash and power-loss tests for the state directory.**
+  `crates/hoike-cli/tests/crash_points.rs` kills `hoike import` at every step
+  of an installation; `crates/hoike-cli/tests/power_loss.rs` records an
+  installation with `strace` and checks every directory a power cut could
+  leave under a strict POSIX durability model. CI job `durability`.
+  `docs/qualification/durability.md` has the method, the findings and what is
+  not shown — no run on a real block layer, and nothing about storage that
+  acknowledges a flush it did not perform.
+
 ### Fixed
+
+Found by the crash and power-loss tests.
+
+- **A retried import could leave a node that does not start.** An import that
+  died between renaming a snapshot into place and syncing its directory left
+  a file the retry trusted. A power cut could then leave the state file
+  pointing at a snapshot that no longer existed, and the node needed a
+  restore from backup. An existing snapshot is now synced before it is
+  referenced.
+- **A newly created state directory was not made durable.** The directory
+  containing it was never synced, so a power cut after `init-state` and a
+  first import could, on a filesystem that does not do this implicitly, lose
+  the state directory. Directories hoike creates are now synced into their
+  parents.
+- **Temporary files from an interrupted write were never removed.** The
+  writer removes `.hoike-<pid>-<n>.tmp` files when it takes the
+  state-directory lock.
 
 Found by the live 389 DS runs. All affect signers using a `dogtag-sync`
 source.

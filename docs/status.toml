@@ -113,9 +113,9 @@ area = "Bundles"
 title = "Fail-closed admission, anti-rollback state, enclave import"
 implemented = "0.2.0"
 qualified = "partial"
-evidence = ["crates/hoike-core/tests/anti_rollback.rs", "crates/hoike-core/tests/installation.rs", "CI: enclave", "CI: platform"]
+evidence = ["crates/hoike-core/tests/anti_rollback.rs", "crates/hoike-core/tests/installation.rs", "crates/hoike-cli/tests/crash_points.rs", "crates/hoike-cli/tests/power_loss.rs", "docs/qualification/durability.md", "CI: enclave", "CI: platform", "CI: durability"]
 tracking = 27
-notes = "Injected write failures are tested. Process death and power loss are not."
+notes = "The process is killed at every step of an installation, and every state a power cut could leave under a strict POSIX model is checked. No run on a real block layer; the signer's write path and the SQL mirror are not covered."
 
 # ── Signing ──────────────────────────────────────────────────────────────────
 

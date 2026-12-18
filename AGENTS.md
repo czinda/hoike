@@ -288,5 +288,13 @@ issuance mirror design.
 Keep one writer per state directory; immutable committed bundle snapshots and rollback
 marks must be backed up/restored together. Default delta apply is an unsigned
 intermediate: authenticate inputs and use a real authorized seal before installation.
-Feature-enabled tests do not establish HSM or power-loss qualification, and the live
-389 DS runs use test-written records, not a Dogtag CA.
+Feature-enabled tests do not establish HSM qualification, and the live 389 DS runs use
+test-written records, not a Dogtag CA.
+Durable writes go through `storage::write_atomic`; a file found in place is made durable
+with `storage::sync_existing` before anything refers to it, and directories are created
+with `storage::create_dir_all_synced`. `hoike-cli/tests/crash_points.rs` (feature
+`crash-points`, `storage::crash_point`) kills an import at every step, and
+`tests/power_loss.rs` replays an `strace` recording into a strict POSIX durability model
+(`HOIKE_REQUIRE_STRACE`, CI job `durability`). A new write or a new directory in the
+state path needs a crash point and must pass both (`docs/qualification/durability.md`).
+No test uses a real block layer.
