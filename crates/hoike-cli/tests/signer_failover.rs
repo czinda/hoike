@@ -94,9 +94,12 @@ impl Host {
         fs::write(dir.join("test.crl"), crl).unwrap();
         // Both signer hosts hold the same seal pair, and each pins it: a
         // generation from either is admitted by the other and by the edges.
+        // The certificate is the CA certificate's twin in time, so the two
+        // hosts get the same bytes whenever they are created.
         use p256::pkcs8::EncodePrivateKey;
         let seal_key = SigningKey::from_bytes((&[0x07; 32]).into()).unwrap();
-        let now = now();
+        let issuer = x509_cert::Certificate::from_der(issuer_der).unwrap();
+        let validity = issuer.tbs_certificate.validity;
         fs::write(
             dir.join("seal-key.der"),
             seal_key.to_pkcs8_der().unwrap().as_bytes(),
@@ -104,7 +107,11 @@ impl Host {
         .unwrap();
         fs::write(
             dir.join("seal-signer.der"),
-            certificate(&seal_key, now - 60, now + 86400),
+            certificate(
+                &seal_key,
+                validity.not_before.to_unix_duration().as_secs(),
+                validity.not_after.to_unix_duration().as_secs(),
+            ),
         )
         .unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
