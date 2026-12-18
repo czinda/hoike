@@ -53,6 +53,16 @@ these can stop a node or a script that ran on 0.3.2** — a mistyped
   runs when it is due. The setting used to be parsed and ignored, so the
   cadence was `batch_interval`. `hoike check` prints the resulting cadence.
 
+### Security
+
+- The container image's base, `gcr.io/distroless/cc-debian13`, carries
+  `libc6 2.41-12+deb13u6`, which the image scan reports for CVE-2026-146838
+  (glibc, CP1255 character set; HIGH) as of 2026-12-18. Debian 13 has no
+  fixed package yet. The scan accepts this one finding until 2027-01-17
+  (`.trivyignore.yaml`) and fails on it again after that date; every other
+  HIGH or CRITICAL finding still fails it. hoike does not convert text in
+  CP1255.
+
 ### Added
 
 - **`hoike_signer_generation_failures_total{trigger}`** counts failed signing

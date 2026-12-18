@@ -785,7 +785,12 @@ jobs:
             "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
           echo "$TRIVY_SHA256  trivy.tar.gz" | sha256sum --check
           tar -xzf trivy.tar.gz trivy
+          # .trivyignore.yaml holds the findings accepted for a limited time,
+          # each with a reason and an expiry date; an expired entry fails the
+          # scan again, and so does a missing file. --show-suppressed prints
+          # what was accepted, so a green run still shows it.
           ./trivy image --image-src docker --scanners vuln --pkg-types os \
+            --ignorefile "$GITHUB_WORKSPACE/.trivyignore.yaml" --show-suppressed \
             --severity HIGH,CRITICAL --exit-code 1 hoike:ci
       - name: Save the tested image
         if: github.event_name == 'push'
