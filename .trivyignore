@@ -1,0 +1,10 @@
+# Findings the container scan (CI job `container`) does not fail on.
+# One entry per finding, with the reason and an expiry: when the date passes,
+# the scan reports the finding again and the entry is reviewed or removed.
+
+# libc6 2.41-12+deb13u6 in the distroless base image: MB_CUR_MAX is set
+# wrongly for the CP1255 character set. Debian has no fixed package yet
+# (status "affected" on 2026-12-18). hoike sets no locale and converts no
+# CP1255 text. Accepted by the maintainer on 2026-12-18; remove this entry
+# once the base image carries the fix.
+CVE-2026-146838 exp:2027-01-31

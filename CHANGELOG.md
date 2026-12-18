@@ -83,6 +83,9 @@ source.
 
 ### Changed
 
+- The container scan no longer fails on CVE-2026-146838 (`libc6` in the
+  distroless base image, no fixed package yet). The entry in `.trivyignore`
+  expires on 2027-01-31.
 - **A signer with a `dogtag-sync` source re-reads the whole directory on its
   first sync after this upgrade.** The set of attributes read changed, and it
   is part of each mirror's binding. The re-read replaces the wrong revocation
