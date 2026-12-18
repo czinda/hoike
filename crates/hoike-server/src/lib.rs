@@ -78,6 +78,7 @@ async fn metrics_handler(State(state): State<AppState>) -> Response {
         .unwrap_or_default()
         .as_secs();
     obs::update_bundle_gauges(&state.responder.bundle_scopes(), now);
+    obs::update_crl_fetch(&hoike_sign::crl_fetch::statuses(), now);
 
     // Census the gossip fleet on scrape, if a node is attached.
     if let Some(gossip) = state.gossip.as_ref() {

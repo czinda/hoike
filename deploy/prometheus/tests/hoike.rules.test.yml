@@ -355,3 +355,64 @@ tests:
       - eval_time: 20m
         alertname: HoikeGossipNoPeers
         exp_alerts: []
+
+  # ────────────────────────────────────────────────────────────────
+  - interval: 1m
+    name: a CRL host that stops answering warns, then the cached CRL running out is critical
+    input_series:
+      # Revalidated every five minutes for an hour, then nothing succeeds.
+      - series: 'hoike_crl_fetch_total{ca="url-ca",result="not_modified"}'
+        values: '0+1x60 60x240'
+      - series: 'hoike_crl_fetch_total{ca="url-ca",result="fetched"}'
+        values: '1x300'
+      - series: 'hoike_crl_fetch_total{ca="url-ca",result="error"}'
+        values: '0x60 0+1x240'
+      - series: 'hoike_crl_fetch_total{ca="url-ca",result="rejected"}'
+        values: '0x300'
+      - series: 'hoike_crl_fetch_total{ca="url-ca",result="replayed"}'
+        values: '0x300'
+      # Six hours left at the start, a minute less every minute.
+      - series: 'hoike_crl_next_update_seconds{ca="url-ca"}'
+        values: '21600-60x300'
+    alert_rule_test:
+      # Healthy: successes, no failures.
+      - eval_time: 50m
+        alertname: HoikeCrlFetchFailing
+        exp_alerts: []
+      # Failing since minute 60, but successes are still inside the window.
+      - eval_time: 75m
+        alertname: HoikeCrlFetchFailing
+        exp_alerts: []
+      # No success for 30 minutes, held for 10.
+      - eval_time: 105m
+        alertname: HoikeCrlFetchFailing
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              ca: url-ca
+            exp_annotations:
+              summary: "hoike cannot fetch a usable CRL for CA url-ca"
+              description: >-
+                Every attempt to fetch the CRL for CA url-ca in the last
+                30 minutes failed or was refused. Signing continues from the cached
+                CRL until its nextUpdate (`hoike_crl_next_update_seconds`). Check
+                the CRL host, and the `crl_fetch_rejected` and `crl_fetch_replayed`
+                audit events.
+      - eval_time: 105m
+        alertname: HoikeCrlExpiringSoon
+        exp_alerts: []
+      # Under two hours left from minute 240, held for 10.
+      - eval_time: 255m
+        alertname: HoikeCrlExpiringSoon
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              ca: url-ca
+            exp_annotations:
+              summary: "the CRL hoike holds for CA url-ca expires in under 2h"
+              description: >-
+                The cached CRL for CA url-ca has
+                1h 45m 0s left before nextUpdate and no newer
+                one has been fetched. Once it passes, signing passes for this CA
+                fail and the responder serves its last generation until that
+                expires too.

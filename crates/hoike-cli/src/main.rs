@@ -38,6 +38,10 @@ enum Commands {
         /// Config file path
         #[arg(long, default_value = "hoike.toml")]
         config: PathBuf,
+        /// Also contact outside services: fetch each CRL configured by URL
+        /// and verify it (nothing is written)
+        #[arg(long)]
+        online: bool,
     },
     /// Produce a signed ahu bundle from a revocation source
     Sign {
@@ -45,8 +49,12 @@ enum Commands {
         #[arg(long)]
         ca: String,
         /// CRL file to ingest (DER or PEM)
+        #[arg(long, required_unless_present = "crl_url", conflicts_with = "crl_url")]
+        crl: Option<PathBuf>,
+        /// Fetch the CRL from this http:// or https:// URL instead of a file
+        /// (one fetch, 30 second limit, no cache)
         #[arg(long)]
-        crl: PathBuf,
+        crl_url: Option<String>,
         /// Output bundle path
         #[arg(short, long, default_value = "output.ahu")]
         output: PathBuf,
@@ -159,12 +167,13 @@ fn main() {
         Commands::InitState { config } => {
             run_init_state(config);
         }
-        Commands::Check { config } => {
-            run_check(config);
+        Commands::Check { config, online } => {
+            run_check(config, online);
         }
         Commands::Sign {
             ca,
             crl,
+            crl_url,
             output,
             issuer,
             epoch,
@@ -184,6 +193,7 @@ fn main() {
             run_sign(
                 ca,
                 crl,
+                crl_url,
                 output,
                 issuer,
                 epoch,
@@ -1599,7 +1609,7 @@ fn run_init_state(config_path: PathBuf) {
     }
 }
 
-fn run_check(config_path: PathBuf) {
+fn run_check(config_path: PathBuf, online: bool) {
     let config = match hoike_core::Config::from_file(&config_path) {
         Ok(c) => {
             println!("  Config:    OK ({})", config_path.display());
@@ -1676,6 +1686,7 @@ fn run_check(config_path: PathBuf) {
     check_pkcs11_keys(&config);
     check_seal_keys(&config);
     check_signing_material(&config);
+    check_crl_urls(&config, online);
 
     // ── Transport / Trusted Channels (NIAP PPCA v2.1) ──
     // Surface cleartext management and inter-component channels. The OCSP data
@@ -1785,6 +1796,121 @@ fn check_pkcs11_keys(config: &hoike_core::Config) {
 /// the first signing pass would have failed with. Reads keys and, for a
 /// PKCS#11 key, makes one self-test signature; writes nothing and does not
 /// contact the revocation source. Skipped on an edge, which holds no key.
+/// CRL sources configured by URL: the cached CRL and, with `--online`, a fetch.
+///
+/// Offline, a missing or expired cache is reported but is not a failure — a
+/// signer that has not run yet has none. Online, a CRL that cannot be fetched
+/// or does not verify is a failure. Nothing is written either way: the cache
+/// belongs to the running signer.
+fn check_crl_urls(config: &hoike_core::Config, online: bool) {
+    use hoike_sign::RevocationSource;
+    let mut failed = false;
+    let now = hoike_sign::source::unix_now().unwrap_or(0);
+    let age = |then: u64| format_duration_coarse(now.saturating_sub(then));
+    for ca in &config.ca {
+        let settings = match hoike_sign::orchestrate::crl_fetch_settings(config, ca) {
+            Ok(Some(settings)) => settings,
+            Ok(None) => continue,
+            Err(e) => {
+                println!("\n  ── CRL by URL ({}) ──", ca.label);
+                eprintln!("    Status:    FAIL — {e}");
+                failed = true;
+                continue;
+            }
+        };
+        println!("\n  ── CRL by URL ({}) ──", ca.label);
+        println!("    URL:       {}", settings.url);
+        if settings.url.starts_with("https://") {
+            println!(
+                "    TLS trust: {}",
+                if settings.tls_roots.is_some() {
+                    "ca_cert only"
+                } else {
+                    "public web roots (set ca_cert to pin the CRL host's CA)"
+                }
+            );
+        }
+        println!(
+            "    Limits:    {} s per fetch, {} bytes",
+            settings.timeout.as_secs(),
+            settings.max_bytes
+        );
+        match hoike_sign::crl_fetch::CrlUrlSource::new(settings.clone()) {
+            Ok(cached) => {
+                let status = cached.status();
+                match (status.cached_this_update, status.cached_next_update) {
+                    (Some(this_update), Some(next_update)) if next_update > now => println!(
+                        "    Cache:     CRL issued {} ago, valid for another {}",
+                        age(this_update),
+                        format_duration_coarse(next_update - now)
+                    ),
+                    (Some(this_update), Some(next_update)) => println!(
+                        "    Cache:     EXPIRED {} ago (issued {} ago) — a pass fails unless \
+                         the fetch succeeds",
+                        age(next_update),
+                        age(this_update)
+                    ),
+                    _ => println!("    Cache:     none yet — the first pass must fetch"),
+                }
+            }
+            Err(e) => {
+                eprintln!("    Status:    FAIL — {e}");
+                failed = true;
+                continue;
+            }
+        }
+        if !online {
+            println!("    Fetch:     not attempted (run `hoike check --online`)");
+            continue;
+        }
+        let identity = hoike_sign::orchestrate::decode_issuer_name(ca).and_then(|name| {
+            Ok(hoike_sign::CaIdentity {
+                label: ca.label.clone(),
+                issuer_name_der: name,
+                issuer_key_bytes: hoike_sign::orchestrate::decode_issuer_key(ca)?,
+            })
+        });
+        let fetched = identity.and_then(|identity| {
+            let source =
+                hoike_sign::crl_fetch::CrlUrlSource::new(hoike_sign::crl_fetch::CrlFetchSettings {
+                    cache_dir: None,
+                    ..settings
+                })
+                .map_err(|e| e.to_string())?;
+            let snapshot = source.snapshot(&identity).map_err(|e| e.to_string())?;
+            Ok((snapshot, source.status()))
+        });
+        match fetched {
+            Ok((snapshot, status)) => println!(
+                "    Fetch:     OK — verified, {} revoked, valid for another {}{}",
+                snapshot.entries.len(),
+                format_duration_coarse(snapshot.next_update.unwrap_or(now).saturating_sub(now)),
+                status
+                    .cached_crl_number
+                    .map(|n| format!(", cRLNumber 0x{n}"))
+                    .unwrap_or_default()
+            ),
+            Err(e) => {
+                eprintln!("    Fetch:     FAIL — {e}");
+                failed = true;
+            }
+        }
+    }
+    if failed {
+        std::process::exit(1);
+    }
+}
+
+/// "45 s", "12 min", "5 h", "3 d" — enough to read a CRL's age at a glance.
+fn format_duration_coarse(seconds: u64) -> String {
+    match seconds {
+        0..=119 => format!("{seconds} s"),
+        120..=7199 => format!("{} min", seconds / 60),
+        7200..=172_799 => format!("{} h", seconds / 3600),
+        _ => format!("{} d", seconds / 86400),
+    }
+}
+
 fn check_signing_material(config: &hoike_core::Config) {
     if !config.needs_signing() {
         return;
@@ -2279,7 +2405,8 @@ fn check_trusted_channels(config: &hoike_core::Config) {
 #[allow(clippy::too_many_arguments)]
 fn run_sign(
     ca_label: String,
-    crl_path: PathBuf,
+    crl_path: Option<PathBuf>,
+    crl_url: Option<String>,
     output: PathBuf,
     issuer_path: Option<PathBuf>,
     epoch: u64,
@@ -2316,26 +2443,41 @@ fn run_sign(
         std::process::exit(1);
     });
 
-    let crl_data = std::fs::read(&crl_path).unwrap_or_else(|e| {
-        eprintln!("Failed to read CRL from {}: {e}", crl_path.display());
+    let crl_data = match (&crl_path, &crl_url) {
+        (Some(path), _) => std::fs::read(path).unwrap_or_else(|e| {
+            eprintln!("Failed to read CRL from {}: {e}", path.display());
+            std::process::exit(1);
+        }),
+        (None, Some(url)) => {
+            // The same fetcher the signer uses, once and without a cache. The
+            // bytes are authenticated below exactly as a file's are.
+            let settings = hoike_sign::crl_fetch::CrlFetchSettings {
+                label: ca_label.clone(),
+                url: url.clone(),
+                issuer_cert: Vec::new(),
+                cache_dir: None,
+                timeout: std::time::Duration::from_secs(
+                    hoike_sign::crl_fetch::DEFAULT_FETCH_TIMEOUT_SECS,
+                ),
+                min_interval: std::time::Duration::ZERO,
+                max_bytes: hoike_sign::crl_fetch::DEFAULT_MAX_BYTES,
+                tls_roots: None,
+            };
+            hoike_sign::crl_fetch::fetch_once(&settings).unwrap_or_else(|e| {
+                eprintln!("Failed to fetch CRL from {url}: {e}");
+                std::process::exit(1);
+            })
+        }
+        (None, None) => {
+            eprintln!("Error: provide --crl FILE or --crl-url URL");
+            std::process::exit(1);
+        }
+    };
+
+    let source = CrlSource::from_bytes(crl_data).unwrap_or_else(|e| {
+        eprintln!("Failed to parse CRL: {e}");
         std::process::exit(1);
     });
-
-    let source = if crl_data.starts_with(b"-----BEGIN") {
-        let pem = String::from_utf8(crl_data).unwrap_or_else(|e| {
-            eprintln!("CRL file is not valid UTF-8: {e}");
-            std::process::exit(1);
-        });
-        CrlSource::from_pem(&pem).unwrap_or_else(|e| {
-            eprintln!("Failed to parse PEM CRL: {e}");
-            std::process::exit(1);
-        })
-    } else {
-        CrlSource::from_der(crl_data).unwrap_or_else(|e| {
-            eprintln!("Failed to parse DER CRL: {e}");
-            std::process::exit(1);
-        })
-    };
 
     let issuer_bytes = issuer_path
         .as_ref()

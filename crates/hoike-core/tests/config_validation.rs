@@ -1122,3 +1122,62 @@ fn recognised_server_modes_parse_and_an_omitted_mode_is_edge() {
 fn a_non_string_server_mode_is_a_parse_error() {
     assert!(parse_with_server_section("mode = 1").is_err());
 }
+
+/// C3: a CRL source is a file or a URL, never both and never neither, and the
+/// fetch settings belong to the URL form.
+#[test]
+fn crl_source_takes_exactly_one_of_path_and_url() {
+    let parse = |source: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hoike.toml");
+        std::fs::write(
+            &path,
+            format!(
+                "[server]\n[storage]\nbundle_dir = \"{}\"\n[[ca]]\nlabel = \"a\"\n\
+                 [ca.source]\ntype = \"crl\"\nissuer_cert = \"/x/ca.pem\"\n{source}\n",
+                dir.path().display()
+            ),
+        )
+        .unwrap();
+        // Source settings are checked with the mode (`hoike check`, `serve`).
+        Config::from_file(&path)
+            .and_then(|config| config.validate_for_mode())
+            .map_err(|e| e.to_string())
+    };
+
+    for good in [
+        r#"path = "/x/ca.crl""#,
+        r#"url = "http://crl.example/ca.crl""#,
+        "url = \"https://crl.example/ca.crl\"\nca_cert = \"/x/host-ca.pem\"\n\
+         fetch_timeout_secs = 10\nmax_bytes = 1048576",
+    ] {
+        parse(good).unwrap_or_else(|e| panic!("{good}: {e}"));
+    }
+    for (bad, expected) in [
+        ("", "exactly one of path"),
+        (
+            "path = \"/x/ca.crl\"\nurl = \"http://crl.example/ca.crl\"",
+            "exactly one of path",
+        ),
+        (r#"url = "ldap://crl.example/ca""#, "http:// or https://"),
+        (r#"url = "crl.example/ca.crl""#, "http:// or https://"),
+        (
+            "url = \"http://crl.example/ca.crl\"\nca_cert = \"/x/host-ca.pem\"",
+            "ca_cert pins the TLS trust of an https://",
+        ),
+        (
+            "url = \"http://crl.example/ca.crl\"\nfetch_timeout_secs = 0",
+            "at least 1",
+        ),
+        (
+            "path = \"/x/ca.crl\"\nmax_bytes = 10",
+            "apply to a crl source with url",
+        ),
+    ] {
+        let err = parse(bad)
+            .err()
+            .unwrap_or_else(|| panic!("accepted: {bad}"));
+        assert!(err.contains(expected), "{bad}: {err}");
+        assert!(err.contains("CA 'a'"), "{bad}: {err}");
+    }
+}

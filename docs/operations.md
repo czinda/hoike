@@ -57,6 +57,13 @@ would already be expired`); a running node logs `signer_generation_failed`
 and keeps serving what it has until that expires, and a signer or combined
 node *started* in that state exits (§14).
 
+A CRL source configured by `url` adds nothing to this arithmetic and removes
+one failure: the signer fetches the CRL itself and keeps the last one it
+accepted, so the CRL host being down costs nothing until that CRL's
+`nextUpdate`. The budget is still set by the age of the newest CRL the signer
+holds — watch `hoike_crl_next_update_seconds` and the `HoikeCrlExpiringSoon`
+alert.
+
 Three further corrections apply in practice:
 
 | Factor | Effect |
@@ -360,6 +367,8 @@ refused at startup rather than silently ignored.
 | `HoikeUnauthorizedSurge` | warning | A rising share of `unauthorized`. | Usually the good-serials trap in §4, a CertID the bundle does not cover, or a client querying the wrong responder. |
 | `HoikeRequestLatencyHigh` | warning | p99 above threshold. | Check bundle size and reload interval before blaming the network. |
 | `HoikeSignerGenerationSlow` | warning | Signing passes taking too long. | Source size, HSM latency, or contention with on-demand signing. |
+| `HoikeCrlFetchFailing` | warning | Every fetch of a CA's CRL (source configured by `url`) failed or was refused for 30 minutes. Signing continues from the cached CRL. | Check the CRL host. `rejected` and `replayed` results mean it is serving a CRL that does not verify or is older than the one held: read the `crl_fetch_rejected` / `crl_fetch_replayed` audit events. `hoike check --online` reproduces the fetch. |
+| `HoikeCrlExpiringSoon` | critical | The cached CRL has under two hours to `nextUpdate` and no newer one has arrived. | Restore the CRL host or the CA's CRL publication before it expires; after that every pass for the CA fails. Tune the threshold to the CA's CRL overlap. |
 | `HoikeSignerPassFailing` | warning | A signing pass failed in the last hour, or the node started on a failed first pass and no pass has succeeded since. The node is serving its last generation. | Read the `signer_generation_failed` audit event; usually the revocation source. `hoike check` on the signer rules out its own material. |
 | `HoikeGossipMembersDown` / `HoikeGossipNoPeers` | warning / info | Fleet membership shrank or is empty. | Informational only: gossip carries no serving dependency today. |
 | `HoikeSha1CertIdsPersist` | info | Clients still sending SHA-1 CertIDs after 24 hours. | Plan the client migration before narrowing `certid_compat` from `dual`. |

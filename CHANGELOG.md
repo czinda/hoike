@@ -65,6 +65,21 @@ these can stop a node or a script that ran on 0.3.2** — a mistyped
 
 ### Added
 
+- **A CRL source can be a URL.** `[ca.source] type = "crl"` takes `url`
+  instead of `path`, and the signer fetches the CRL itself: conditional
+  requests, the last accepted CRL cached under `state_db/crl-cache/`, and
+  signing from that cache while the CRL host is down, until the CRL's
+  `nextUpdate`. A fetched CRL is cached only if it verifies and is current,
+  and is refused if it is older than the cached one. Size and time limits,
+  at most three redirects, never from https to http, no proxy from the
+  environment. `hoike check` reports the cache; `hoike check --online`
+  fetches and verifies; `hoike sign --crl-url` fetches once. New metrics
+  `hoike_crl_fetch_total{ca,result}`, `hoike_crl_fetch_age_seconds{ca}` and
+  `hoike_crl_next_update_seconds{ca}`, alerts `HoikeCrlFetchFailing` and
+  `HoikeCrlExpiringSoon`, and audit events `crl_fetched`,
+  `crl_fetch_rejected`, `crl_fetch_replayed`. Tested against a test HTTP
+  server only.
+
 - **`server.multi_certid`** decides what happens to an OCSP request with more
   than one `CertID`: `"first"` (default, unchanged behaviour) answers for the
   first, `"reject"` answers `malformedRequest`. Both count the request in the

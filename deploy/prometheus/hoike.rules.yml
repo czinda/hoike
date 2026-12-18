@@ -166,6 +166,43 @@ groups:
             `unauthorized` rather than a signed `unknown`. Check the directory
             feed and `reconcile_secs`.
 
+      - alert: HoikeCrlFetchFailing
+        # The signer keeps using the cached CRL, so nothing is wrong yet; this
+        # is the warning that the margin is being spent. `rejected` (a CRL
+        # that did not verify) and `replayed` (older than the one held) mean
+        # the CRL host is serving something it should not.
+        expr: >-
+          sum by (ca) (increase(hoike_crl_fetch_total{result=~"error|rejected|replayed"}[30m])) > 0
+          and
+          sum by (ca) (increase(hoike_crl_fetch_total{result=~"fetched|not_modified"}[30m])) == 0
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "hoike cannot fetch a usable CRL for CA {{ $labels.ca }}"
+          description: >-
+            Every attempt to fetch the CRL for CA {{ $labels.ca }} in the last
+            30 minutes failed or was refused. Signing continues from the cached
+            CRL until its nextUpdate (`hoike_crl_next_update_seconds`). Check
+            the CRL host, and the `crl_fetch_rejected` and `crl_fetch_replayed`
+            audit events.
+
+      - alert: HoikeCrlExpiringSoon
+        # Tune the threshold to the CA's CRL overlap: this assumes a new CRL
+        # is published at least two hours before the old one's nextUpdate.
+        expr: hoike_crl_next_update_seconds < 7200
+        for: 10m
+        labels:
+          severity: critical
+        annotations:
+          summary: "the CRL hoike holds for CA {{ $labels.ca }} expires in under 2h"
+          description: >-
+            The cached CRL for CA {{ $labels.ca }} has
+            {{ $value | humanizeDuration }} left before nextUpdate and no newer
+            one has been fetched. Once it passes, signing passes for this CA
+            fail and the responder serves its last generation until that
+            expires too.
+
   # ────────────────────────────────────────────────────────────────
   # Serving: the data plane itself
   # ────────────────────────────────────────────────────────────────

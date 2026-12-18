@@ -105,7 +105,11 @@ cargo run --bin hoike -- query --url http://localhost:2560 --serial 0A --issuer-
   RFC 9919 §3.2.2. ResponderID computed from the cert's SPKI key hash.
 - **Revocation sources**: CRL ingest adapter + 389 DS syncrepl adapter (`dogtag-sync`
   feature). CRL sources require independently provisioned `issuer_cert` (PEM/DER),
-  valid signatures and fresh nextUpdate. Partial completeness is the default; only
+  valid signatures and fresh nextUpdate. A CRL source is a file (`path`) or a URL
+  (`url`): `crl_fetch.rs::CrlUrlSource` is a persistent source that does a conditional
+  GET, caches the last accepted CRL in `state_db/crl-cache/`, falls back to the cache
+  when the fetch fails, and refuses an unauthenticated or older CRL — everything after
+  the bytes arrive is still `CrlSource`. Partial completeness is the default; only
   proven full directory snapshots may generate `authoritative-complete` bundles.
   Tests producing responses must use fresh source windows, not historic constants.
 - **Key rotation**: Monitors responder cert expiry, logs warnings, executes

@@ -145,6 +145,19 @@ mod imp {
             )
             .increment(0);
         }
+        describe_counter!(
+            "hoike_crl_fetch_total",
+            "Fetch attempts for a CRL source configured by URL, by CA and result \
+             (fetched|not_modified|error|rejected|replayed)"
+        );
+        describe_gauge!(
+            "hoike_crl_fetch_age_seconds",
+            "Seconds since the CRL host last answered with the CRL or 304, by CA"
+        );
+        describe_gauge!(
+            "hoike_crl_next_update_seconds",
+            "Seconds until the cached CRL's nextUpdate (negative once past), by CA"
+        );
         describe_gauge!(
             "hoike_gossip_members",
             "Known gossip fleet members by SWIM state (alive/suspect/down)"
@@ -270,6 +283,33 @@ mod imp {
         metrics::gauge!("hoike_gossip_members", "state" => "down").set(down as f64);
     }
 
+    /// Refresh the CRL-by-URL series from the fetchers' own status. Called on
+    /// each scrape. Every result is exported, at zero until it happens, so a
+    /// first failure is an increase Prometheus can see.
+    pub fn update_crl_fetch(
+        statuses: &[(String, hoike_sign::crl_fetch::CrlFetchStatus)],
+        now: u64,
+    ) {
+        for (ca, status) in statuses {
+            for (result, count) in &status.counts {
+                metrics::counter!(
+                    "hoike_crl_fetch_total",
+                    "ca" => ca.clone(),
+                    "result" => *result,
+                )
+                .absolute(*count);
+            }
+            if let Some(at) = status.last_success {
+                metrics::gauge!("hoike_crl_fetch_age_seconds", "ca" => ca.clone())
+                    .set(now.saturating_sub(at) as f64);
+            }
+            if let Some(next_update) = status.cached_next_update {
+                metrics::gauge!("hoike_crl_next_update_seconds", "ca" => ca.clone())
+                    .set(next_update as f64 - now as f64);
+            }
+        }
+    }
+
     /// Refresh the bundle freshness gauges from the currently loaded scopes.
     /// Called on each `/metrics` scrape (collect-on-scrape), so the age and
     /// next-update figures are computed against the scrape-time clock.
@@ -328,6 +368,12 @@ mod imp {
     pub fn record_gossip_members(_alive: u64, _suspect: u64, _down: u64) {}
     #[inline]
     pub fn update_bundle_gauges(_scopes: &[ScopeDetail], _now: u64) {}
+
+    pub fn update_crl_fetch(
+        _statuses: &[(String, hoike_sign::crl_fetch::CrlFetchStatus)],
+        _now: u64,
+    ) {
+    }
 }
 
 pub use imp::*;

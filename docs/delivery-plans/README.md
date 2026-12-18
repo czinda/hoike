@@ -36,7 +36,7 @@ Each plan has a build path and a retire path. "L / S" is build / retire.
 |---|---|---|---|---|---|
 | C1 | Delta generations | [C1-delta-generations.md](C1-delta-generations.md) | [czinda/hoike#17](https://github.com/czinda/hoike/issues/17) | L / S | **Decision 1** |
 | C2 | Dogtag/RHCS REST source | [C2-dogtag-rest-source.md](C2-dogtag-rest-source.md) | [czinda/hoike#18](https://github.com/czinda/hoike/issues/18) | L / S | **Decision 3** |
-| C3 | CRL source by URL | [C3-crl-http-fetch.md](C3-crl-http-fetch.md) | [czinda/hoike#19](https://github.com/czinda/hoike/issues/19) | M | **Decision 4** |
+| C3 | CRL source by URL — **built** (decision 4: build) | [C3-crl-http-fetch.md](C3-crl-http-fetch.md) | [czinda/hoike#19](https://github.com/czinda/hoike/issues/19) | M | **Decision 4** |
 | C4 | Signer election and fencing | [C4-signer-election.md](C4-signer-election.md) | [czinda/hoike#20](https://github.com/czinda/hoike/issues/20) | S then L | **Decision 2** |
 | C5 | Gossip pull-on-announce | [C5-gossip-pull-on-announce.md](C5-gossip-pull-on-announce.md) | [czinda/hoike#21](https://github.com/czinda/hoike/issues/21) | L | With decision 1 |
 | C6 | Batching control and size curve | [C6-response-batching.md](C6-response-batching.md) | [czinda/hoike#22](https://github.com/czinda/hoike/issues/22) | M | After measurement |
@@ -64,7 +64,11 @@ Each plan has a build path and a retire path. "L / S" is build / retire.
 |---|---|---|---|---|---|
 | R1 | 0.3.2: the ML-DSA key-loading fix and ML-DSA/RSA seals; version prepared, tag and post-publish checks outstanding | [R-next-release.md](R-next-release.md) | [czinda/hoike#35](https://github.com/czinda/hoike/issues/35) | S | Scope and number; the tag is the owner's |
 
-## The five open decisions
+## The five decisions
+
+Decided 2026-12-18: 1 — build pull-on-announce, then deltas; 2 — build both
+phases of signer high availability; 3 — spike before deciding; 4 — build.
+Decision 5 is open. The table records the recommendations made beforehand.
 
 The Delivery Status page lists these as blocking phase 4. Each plan sets out
 the options; the recommendations are:

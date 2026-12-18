@@ -501,6 +501,58 @@ impl CaConfig {
     /// construction); this pass only rejects values that can never work and
     /// combinations that would silently weaken the completeness claim.
     fn validate_source(&self) -> crate::error::Result<()> {
+        if let Some(SourceConfig::Crl {
+            path,
+            url,
+            fetch_timeout_secs,
+            max_bytes,
+            ca_cert,
+            ..
+        }) = self.source.as_ref()
+        {
+            let fail = |what: String| {
+                Err(crate::error::CoreError::Config(format!(
+                    "CA '{}': {what}",
+                    self.label
+                )))
+            };
+            return match (path, url) {
+                (Some(_), Some(_)) | (None, None) => fail(
+                    "a crl source needs exactly one of path (a file) and url (fetched by the \
+                     signer)"
+                        .into(),
+                ),
+                (Some(_), None) => {
+                    if fetch_timeout_secs.is_some() || max_bytes.is_some() || ca_cert.is_some() {
+                        return fail(
+                            "fetch_timeout_secs, max_bytes and ca_cert apply to a crl source \
+                             with url, not path"
+                                .into(),
+                        );
+                    }
+                    Ok(())
+                }
+                (None, Some(url)) => {
+                    let https = url.starts_with("https://");
+                    if !https && !url.starts_with("http://") {
+                        return fail(format!(
+                            "crl url \"{url}\" must start with http:// or https://"
+                        ));
+                    }
+                    if ca_cert.is_some() && !https {
+                        return fail(
+                            "ca_cert pins the TLS trust of an https:// crl url; this url is \
+                             http://"
+                                .into(),
+                        );
+                    }
+                    if *fetch_timeout_secs == Some(0) || *max_bytes == Some(0) {
+                        return fail("fetch_timeout_secs and max_bytes must be at least 1".into());
+                    }
+                    Ok(())
+                }
+            };
+        }
         let Some(SourceConfig::DogtagSync {
             feed,
             reconcile_secs,
@@ -661,8 +713,20 @@ pub enum SigningKeyConfig {
 pub enum SourceConfig {
     #[serde(rename = "crl")]
     Crl {
-        path: PathBuf,
+        /// A CRL file, PEM or DER, read on every pass. Exactly one of `path`
+        /// and `url`.
+        path: Option<PathBuf>,
+        /// An `http://` or `https://` URL the signer fetches the CRL from,
+        /// with a cache under `state_db/crl-cache/`.
+        url: Option<String>,
         issuer_cert: Option<PathBuf>,
+        /// `url` only: total seconds allowed for one fetch (default 30).
+        fetch_timeout_secs: Option<u64>,
+        /// `url` only: largest CRL accepted, in bytes (default 256 MiB).
+        max_bytes: Option<u64>,
+        /// `https` URLs only: the CA(s) the CRL host's certificate must chain
+        /// to, PEM or DER. Without it the public web roots are trusted.
+        ca_cert: Option<PathBuf>,
     },
 
     /// RFC 4533 syncrepl against a Dogtag 389 DS certificate repository.

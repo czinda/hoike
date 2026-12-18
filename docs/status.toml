@@ -192,12 +192,12 @@ notes = "Library support only: no configuration key, and no published size curve
 [[capability]]
 id = "source.crl"
 area = "Sources"
-title = "CRL file source"
+title = "CRL source: file or URL"
 implemented = "0.2.0"
 qualified = "partial"
-evidence = ["crates/hoike-sign/tests/crypto_agility.rs", "CI: test", "CI: pqc"]
+evidence = ["crates/hoike-sign/tests/crypto_agility.rs", "crates/hoike-sign/tests/crl_fetch.rs", "CI: test", "CI: pqc"]
 tracking = 19
-notes = "Authenticates CRLs issued by OpenSSL. Reads a local file; does not fetch a URL."
+notes = "Authenticates CRLs issued by OpenSSL and Bouncy Castle. Fetching by URL is unreleased and tested against a test HTTP server only: no real CA's CRL host, not over TLS."
 
 [[capability]]
 id = "source.feed-changelog"
