@@ -1361,3 +1361,50 @@ fn bundle_publish_and_pull_settings_are_validated() {
         assert!(err.contains(why), "expected {why:?}: {err}");
     }
 }
+
+/// C1: `urgent_revocation` keeps its boolean form and gains two names.
+#[test]
+fn urgent_revocation_takes_a_boolean_or_a_form() {
+    use hoike_core::config::UrgentRevocation;
+    let with = |value: &str| {
+        let text = format!(
+            "[server]\nmode = 'edge'\n[storage]\nbundle_dir = '/tmp/hoike-test'\n[[ca]]\nlabel = \
+             'a'\n{value}"
+        );
+        toml::from_str::<Config>(&text).map(|config| config.ca[0].urgent_revocation)
+    };
+    assert_eq!(with("").unwrap(), UrgentRevocation::Full);
+    assert_eq!(
+        with("urgent_revocation = true").unwrap(),
+        UrgentRevocation::Full
+    );
+    assert_eq!(
+        with("urgent_revocation = 'full'").unwrap(),
+        UrgentRevocation::Full
+    );
+    assert_eq!(
+        with("urgent_revocation = false").unwrap(),
+        UrgentRevocation::Off
+    );
+    assert_eq!(
+        with("urgent_revocation = 'delta'").unwrap(),
+        UrgentRevocation::Delta
+    );
+    assert!(!UrgentRevocation::Off.enabled() && UrgentRevocation::Delta.enabled());
+    let error = with("urgent_revocation = 'incremental'")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("expected true, false, \"full\" or \"delta\""),
+        "{error}"
+    );
+
+    let config = toml::from_str::<Config>(
+        "[server]\nmode = 'edge'\n[storage]\nbundle_dir = '/srv/bundles'\n[[ca]]\nlabel = 'a'\n",
+    )
+    .unwrap();
+    assert_eq!(
+        config.delta_destination("a").unwrap(),
+        std::path::Path::new("/srv/bundles/a.delta.ahu")
+    );
+}

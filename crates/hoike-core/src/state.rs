@@ -227,6 +227,11 @@ impl StateStore {
         Ok(())
     }
 
+    /// The committed snapshot serving `label`, if one is recorded.
+    pub fn active_bundle_path(&self, label: &str) -> Option<&Path> {
+        self.state.active_bundles.get(label).map(PathBuf::as_path)
+    }
+
     pub(crate) fn active_bundles(&self) -> &HashMap<String, PathBuf> {
         &self.state.active_bundles
     }

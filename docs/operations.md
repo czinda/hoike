@@ -304,7 +304,10 @@ zero-padding; readers refuse that bundle at load
 **Signer / combined.** Every `batch_interval` seconds the signer reads the
 revocation source, derives the next epoch, produces `<label>.ahu`, commits a
 snapshot and hot-reloads its own router. With `urgent_revocation = true` a
-newly seen revocation triggers an off-cycle pass for that scope alone. Each
+newly seen revocation triggers an off-cycle pass for that scope alone. With
+`urgent_revocation = "delta"` that pass signs only the newly revoked
+certificates and writes `<label>.delta.ahu` beside the bundle (see "Delta
+generations" below). Each
 pass logs `signer_generation` on the `audit` target with the CA label, epoch,
 entry count and `bundle_id`, and records
 `hoike_signer_generation_duration_seconds`. A pass that fails logs
@@ -397,6 +400,39 @@ repeats its announcements every `reannounce_secs` (default 300), and every
 node that pulls re-reads what it has heard every `anti_entropy_secs`
 (default 300) — that is how a node that was down catches up. An urgent
 revocation notice skips the waits.
+
+**Delta generations.** A signer with `urgent_revocation = "delta"` answers a
+new revocation by signing just those certificates and keeping the rest of the
+generation it holds. It writes two files: the new full bundle, `<label>.ahu`,
+and `<label>.delta.ahu`, the difference from the generation before. Nodes do
+not serve the delta. A node that holds the previous generation rebuilds the
+signer's bundle from it — the same bytes, or the attempt fails — and installs
+that through ordinary admission. Nothing changes in an edge's configuration.
+
+- With pull on, the announcement says when the announcing node has a delta
+  and from which generation. A node holding that generation fetches the delta
+  (`/.well-known/ahu/delta/<digest>`) and fetches the full bundle if that does
+  not work out; every other node fetches the full bundle. `allowed_hosts` and
+  `max_bundle_bytes` apply to both.
+- Without pull, copy either file. `<label>.delta.ahu` in the bundle directory
+  is picked up by the reload poll; `hoike import --bundle <label>.delta.ahu`
+  installs it on a stopped node. If the node does not hold the delta's base
+  the file is ignored (`hoike import` says so and exits non-zero): copy the
+  full bundle.
+- A delta generation ends when the generation it was built on ends. It buys
+  revocation latency, not validity: the scheduled pass must still run. If the
+  current generation has under five minutes left, or the signer holds none it
+  produced itself, or the responder certificate changed, the urgent pass signs
+  a whole generation instead and says so in the log.
+- `signer_generation` audit events carry `form`, `bundle_bytes` and
+  `delta_bytes`. On receiving nodes, `hoike_bundle_delta_total{ca,result}` and
+  the `bundle_delta_applied` / `bundle_delta_rejected` events say what was
+  done with each delta. `rejected` is the only result that points at a fault —
+  a delta that does not reproduce the bundle it names, or whose bundle
+  admission refused — and the node then takes the full bundle as usual.
+- The signer checks for new revocations every 300 seconds
+  (`HOIKE_URGENT_POLL_SECS` changes that; the source is read in full each
+  time).
 
 Things to know before turning it on:
 
@@ -600,6 +636,7 @@ carries the operationally significant events: `bundle_admission`,
 `signer_generation_failed`, `signer_standby`, `signer_activated`,
 `foreign_signer_seen`, `signer_stalled`, `bundle_pull_started`,
 `bundle_pull_installed`, `bundle_pull_rejected`, `bundle_pull_fork`,
+`bundle_delta_materialized`, `bundle_delta_applied`, `bundle_delta_rejected`,
 `routing_collision`,
 `completeness_downgraded`, `request_rejected` and `serials_query`. Route it to a longer-retention sink
 than ordinary diagnostics.
@@ -1289,6 +1326,10 @@ Collected from the sections above, for the person reading this at 3 a.m.:
 - **General PKIX path building.** Seal admission supports exact certificate
   pins or a bounded direct-issued CA profile, not arbitrary intermediate
   chains or policy processing.
-- **Delta bundle installation.** The default `ahu apply` output is an
-  unsigned intermediate. Authenticate the inputs and re-seal with a real
-  authorised seal before installing one.
+- **Delta bundle installation.** A delta written by a hoike signer names
+  the bundle it produces and installs as that bundle. For any other delta the
+  default `ahu apply` output is an unsigned intermediate: authenticate the
+  inputs and re-seal with a real authorised seal before installing one.
+- **Delta generations.** Urgent revocation only, one generation back, and
+  no longer-lived than the generation they were built on. Run between
+  processes on one host with a small bundle; no measurement at scale.

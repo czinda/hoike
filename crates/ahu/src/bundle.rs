@@ -237,6 +237,30 @@ impl BundleBuilder {
         ));
     }
 
+    /// Add one index record as it stands in another bundle: its key,
+    /// discriminator and flags, with the payload it points at. Records that
+    /// carry the alias flag and equal payloads share one copy in the data
+    /// section, as they do when first written, so a bundle rebuilt from its
+    /// own records is the same bytes.
+    pub fn add_record(
+        &mut self,
+        entry_key: [u8; 32],
+        discriminator: u16,
+        flags: crate::index::IndexFlags,
+        payload: Vec<u8>,
+    ) {
+        self.entries.push((
+            IndexRecord {
+                entry_key,
+                data_offset: 0,
+                data_length: payload.len() as u32,
+                flags,
+                discriminator,
+            },
+            payload,
+        ));
+    }
+
     /// Add a tombstone (delta only). The discriminator must match the
     /// target record's discriminator to suppress the correct algorithm variant.
     pub fn add_tombstone(&mut self, entry_key: [u8; 32], discriminator: u16) {

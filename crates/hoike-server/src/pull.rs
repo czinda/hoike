@@ -344,6 +344,24 @@ pub async fn pull_offer(
         manifest_digest = %hex::encode(offer.manifest_digest),
         "fetching an announced generation"
     );
+    // The peer says it also has a delta from the generation this node
+    // holds: fetch that instead. Whatever goes wrong with it, the full
+    // bundle is fetched as before.
+    let held = state
+        .responder
+        .committed_bundles()
+        .into_iter()
+        .find(|bundle| bundle.label == label)
+        .map(|bundle| bundle.manifest_digest);
+    if let Some(delta_url) = held
+        .and_then(|held| crate::publish::delta_url_for(&offer.url, &held))
+        .and_then(|delta| settings.check_url(&delta).ok())
+        .map(|(delta, _)| delta)
+    {
+        if let Some(size) = pull_delta(state, settings, label, offer, delta_url).await {
+            return Ok(size);
+        }
+    }
     let bytes = settings.download(url).await?;
     let size = bytes.len() as u64;
 
@@ -390,6 +408,52 @@ pub async fn pull_offer(
     .await
     .map_err(|e| PullError::Rejected(format!("installation task failed: {e}")))??;
     Ok(size)
+}
+
+/// Fetch the delta for an offered generation and install the bundle it
+/// stands for. `None` whenever that does not end in an installation — the
+/// peer has no delta, it is for another base, it is not the announced
+/// generation, admission refuses the result — and the caller goes on to the
+/// full bundle. What is installed is the announced bundle itself, rebuilt
+/// and admitted like one fetched whole.
+async fn pull_delta(
+    state: &AppState,
+    settings: &PullSettings,
+    label: &str,
+    offer: &Offer,
+    url: reqwest::Url,
+) -> Option<u64> {
+    let from = url.to_string();
+    let bytes = settings.download(url).await.ok()?;
+    let size = bytes.len() as u64;
+    let _signing = match state.signer.as_ref() {
+        Some(ctx) => Some(ctx.sources.lock().await),
+        None => None,
+    };
+    if !may_pull(state) {
+        return None;
+    }
+    let (state, label, expected) = (state.clone(), label.to_owned(), offer.manifest_digest);
+    tokio::task::spawn_blocking(move || {
+        let link = ahu::delta_link(&ahu::Bundle::from_bytes(&bytes).ok()?).ok()??;
+        if link.target != expected {
+            return None;
+        }
+        let outcome = state.responder.install_delta(&label, &bytes);
+        if !crate::record_delta_outcome(&label, "pull", &from, &outcome) {
+            return None;
+        }
+        // Keep the delta beside the bundle, so this node can hand it on.
+        if let Ok(path) = state.admin.config.delta_destination(&label) {
+            if let Err(error) = hoike_core::storage::write_atomic(&path, &bytes) {
+                tracing::debug!(ca = %label, %error, "could not keep the delta for relaying");
+            }
+        }
+        Some(())
+    })
+    .await
+    .ok()??;
+    Some(size)
 }
 
 #[derive(Default)]
@@ -646,7 +710,7 @@ pub async fn announce_held(state: &AppState) {
         return;
     };
     for bundle in state.responder.committed_bundles() {
-        let url = crate::publish::by_digest_url(base, &bundle.manifest_digest);
+        let url = crate::publish::offer_url(&state.admin.config, base, &bundle.manifest_digest);
         for (issuer_key_hash, epoch) in &bundle.scopes {
             if let Err(e) = gossip
                 .announce_generation(

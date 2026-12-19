@@ -310,6 +310,315 @@ where
     })
 }
 
+/// Manifest extension of a delta: the complete manifest of the full bundle
+/// the delta produces when applied to its base.
+pub const EXT_TARGET_MANIFEST: &str = "ahu.delta.target-manifest";
+/// Manifest extension of a delta: the seal over that manifest.
+pub const EXT_TARGET_SEAL: &str = "ahu.delta.target-seal";
+
+type RecordKey = ([u8; 32], u16);
+
+fn scope_identities(
+    manifest: &crate::Manifest,
+) -> std::collections::BTreeSet<(Vec<u8>, Vec<u8>, Vec<u8>)> {
+    manifest
+        .ca_scopes
+        .iter()
+        .map(|scope| {
+            (
+                scope.hash_algorithm.clone(),
+                scope.issuer_name_hash.clone(),
+                scope.issuer_key_hash.clone(),
+            )
+        })
+        .collect()
+}
+
+fn same_lineage(a: &crate::Manifest, b: &crate::Manifest) -> bool {
+    a.producer_id == b.producer_id && scope_identities(a) == scope_identities(b)
+}
+
+fn records_of(bundle: &Bundle) -> Result<BTreeMap<RecordKey, (IndexFlags, &[u8])>> {
+    let mut out = BTreeMap::new();
+    for record in &bundle.index {
+        let data = bundle.entry_bytes(record).ok_or_else(|| {
+            AhuError::InvalidOperation("an index record points outside the data section".into())
+        })?;
+        out.insert(
+            (record.entry_key, record.discriminator),
+            (record.flags, data),
+        );
+    }
+    Ok(out)
+}
+
+fn extension_bytes<'a>(manifest: &'a crate::Manifest, name: &str) -> Option<&'a [u8]> {
+    manifest
+        .extensions
+        .as_ref()?
+        .iter()
+        .find(|(key, _)| key == name)
+        .and_then(|(_, value)| value.as_bytes())
+        .map(Vec::as_slice)
+}
+
+/// What a delta says about itself, before anything is applied.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeltaLink {
+    /// Manifest digest of the full bundle the delta applies to.
+    pub base: [u8; 32],
+    /// Manifest digest of the full bundle it produces.
+    pub target: [u8; 32],
+}
+
+/// Read a delta's base and target. `Ok(None)` for a delta that names no
+/// target (one written for [`apply`], not for [`materialize`]).
+pub fn delta_link(delta: &Bundle) -> Result<Option<DeltaLink>> {
+    if delta.manifest.bundle_type != BundleType::Delta {
+        return Err(AhuError::InvalidOperation("not a delta bundle".into()));
+    }
+    let Some(base) = delta.manifest.continuity.base_manifest_digest else {
+        return Err(AhuError::InvalidOperation("the delta names no base".into()));
+    };
+    Ok(
+        extension_bytes(&delta.manifest, EXT_TARGET_MANIFEST).map(|target| DeltaLink {
+            base,
+            target: crate::manifest_digest(target),
+        }),
+    )
+}
+
+/// Build the full bundle that results from laying `patch` over `base`: every
+/// record of `base` that `patch` does not replace, and every record of
+/// `patch`. Both are full bundles of one producer and CA; `patch` is the
+/// newer generation, and its manifest — epoch, identity, continuity — becomes
+/// the result's, with the validity window widened to cover the records kept
+/// from `base`.
+///
+/// This is how a signer makes a generation that differs from the last one in
+/// a few records without signing the rest again. The caller authenticates
+/// both inputs; `seal_fn` seals the result.
+pub fn overlay<F>(base: &Bundle, patch: &Bundle, seal_fn: F) -> Result<Vec<u8>>
+where
+    F: FnOnce(&[u8]) -> Result<Vec<u8>>,
+{
+    crate::verify_structure(base)?;
+    crate::verify_structure(patch)?;
+    if base.manifest.bundle_type != BundleType::Full
+        || patch.manifest.bundle_type != BundleType::Full
+    {
+        return Err(AhuError::InvalidOperation(
+            "overlay takes two full bundles".into(),
+        ));
+    }
+    if !same_lineage(&base.manifest, &patch.manifest) {
+        return Err(AhuError::InvalidOperation(
+            "the two bundles are not of the same producer and CA scopes".into(),
+        ));
+    }
+    // The result's manifest describes every response in it, kept or new, so
+    // both must come from one responder identity and algorithm.
+    let responder = |manifest: &crate::Manifest| {
+        let mut scopes: Vec<_> = manifest
+            .ca_scopes
+            .iter()
+            .map(|s| {
+                (
+                    s.issuer_key_hash.clone(),
+                    s.hash_algorithm.clone(),
+                    s.responder_id.clone(),
+                    s.responder_chain.clone(),
+                    s.signature_algorithm.clone(),
+                )
+            })
+            .collect();
+        scopes.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+        scopes
+    };
+    if responder(&base.manifest) != responder(&patch.manifest) {
+        return Err(AhuError::InvalidOperation(
+            "the two bundles were not signed by the same responder".into(),
+        ));
+    }
+    let base_epoch = base.manifest.ca_scopes.iter().map(|s| s.epoch).max();
+    let patch_epoch = patch.manifest.ca_scopes.iter().map(|s| s.epoch).min();
+    if patch_epoch <= base_epoch {
+        return Err(AhuError::InvalidOperation(
+            "the newer bundle's epoch is not above the base's".into(),
+        ));
+    }
+    let (b, p) = (&base.manifest.window, &patch.manifest.window);
+    if p.produced_at >= b.next_update_min {
+        return Err(AhuError::InvalidOperation(
+            "the base's responses are no longer valid".into(),
+        ));
+    }
+
+    let mut records = records_of(base)?;
+    records.extend(records_of(patch)?);
+
+    let mut manifest = patch.manifest.clone();
+    manifest.window = crate::Window {
+        produced_at: p.produced_at.max(b.produced_at),
+        this_update_min: p.this_update_min.min(b.this_update_min),
+        next_update_min: p.next_update_min.min(b.next_update_min),
+        next_update_max: p.next_update_max.max(b.next_update_max),
+    };
+    let mut builder = BundleBuilder::new(manifest);
+    for ((entry_key, discriminator), (flags, data)) in records {
+        builder.add_record(entry_key, discriminator, flags, data.to_vec());
+    }
+    builder.build(seal_fn)
+}
+
+/// Build the delta that turns `base` into `target`: the records `target`
+/// adds or changes, a tombstone for each record it drops, and — in the
+/// manifest's extensions — `target`'s own manifest and seal, so that
+/// [`materialize`] gives back `target` itself, byte for byte.
+///
+/// The delta carries `target`'s scopes and epoch. `seal_fn` seals the delta;
+/// that seal is not what a reader relies on, since what it installs is
+/// `target`, under `target`'s seal.
+pub fn build_delta<F>(base: &Bundle, target: &Bundle, seal_fn: F) -> Result<Vec<u8>>
+where
+    F: FnOnce(&[u8]) -> Result<Vec<u8>>,
+{
+    crate::verify_structure(base)?;
+    crate::verify_structure(target)?;
+    if base.manifest.bundle_type != BundleType::Full
+        || target.manifest.bundle_type != BundleType::Full
+    {
+        return Err(AhuError::InvalidOperation(
+            "a delta is built from two full bundles".into(),
+        ));
+    }
+    if !same_lineage(&base.manifest, &target.manifest) {
+        return Err(AhuError::InvalidOperation(
+            "the two bundles are not of the same producer and CA scopes".into(),
+        ));
+    }
+    let base_epoch = base.manifest.ca_scopes.iter().map(|s| s.epoch).max();
+    let target_epoch = target.manifest.ca_scopes.iter().map(|s| s.epoch).min();
+    if target_epoch <= base_epoch {
+        return Err(AhuError::InvalidOperation(
+            "the target's epoch is not above the base's".into(),
+        ));
+    }
+
+    let base_digest = crate::manifest_digest(&base.manifest_bytes);
+    let target_digest = crate::manifest_digest(&target.manifest_bytes);
+    let old = records_of(base)?;
+    let new = records_of(target)?;
+
+    let mut manifest = target.manifest.clone();
+    manifest.bundle_type = BundleType::Delta;
+    manifest.continuity = crate::Continuity {
+        prev_manifest_digest: Some(base_digest),
+        base_manifest_digest: Some(base_digest),
+        chain_length: 1,
+    };
+    // One delta per (base, target), and a pure function of the two.
+    let mut id = [0u8; 16];
+    for (i, byte) in id.iter_mut().enumerate() {
+        *byte = base_digest[i] ^ target_digest[i + 16];
+    }
+    manifest.bundle_id = Uuid::new_v8(id);
+    manifest.extensions = Some(vec![
+        (
+            EXT_TARGET_MANIFEST.to_owned(),
+            ciborium::Value::Bytes(target.manifest_bytes.clone()),
+        ),
+        (
+            EXT_TARGET_SEAL.to_owned(),
+            ciborium::Value::Bytes(target.seal_bytes.clone()),
+        ),
+    ]);
+
+    let mut builder = BundleBuilder::new(manifest);
+    for (key, (flags, data)) in &new {
+        if old.get(key) != Some(&(*flags, *data)) {
+            builder.add_record(key.0, key.1, *flags, data.to_vec());
+        }
+    }
+    for key in old.keys() {
+        if !new.contains_key(key) {
+            builder.add_tombstone(key.0, key.1);
+        }
+    }
+    builder.build(seal_fn)
+}
+
+/// Apply a delta from [`build_delta`] to its base and return the full bundle
+/// it stands for — the same bytes the producer holds, with the producer's
+/// seal over the same manifest.
+///
+/// Nothing here is trusted and nothing needs to be: the result is an
+/// ordinary sealed full bundle, and the caller admits it exactly as it would
+/// admit that bundle from a file. A delta that does not reproduce the
+/// manifest it names is refused.
+pub fn materialize(base: &Bundle, delta: &Bundle) -> Result<Vec<u8>> {
+    crate::verify_structure(base)?;
+    crate::verify_structure(delta)?;
+    if base.manifest.bundle_type != BundleType::Full {
+        return Err(AhuError::InvalidOperation(
+            "base bundle must be a full bundle, not a delta".into(),
+        ));
+    }
+    let link = delta_link(delta)?.ok_or_else(|| {
+        AhuError::InvalidOperation("the delta does not carry the manifest it produces".into())
+    })?;
+    if link.base != crate::manifest_digest(&base.manifest_bytes) {
+        return Err(AhuError::InvalidOperation(
+            "the delta applies to a different base".into(),
+        ));
+    }
+    let target_manifest_bytes = extension_bytes(&delta.manifest, EXT_TARGET_MANIFEST)
+        .expect("delta_link found the extension");
+    let target_seal = extension_bytes(&delta.manifest, EXT_TARGET_SEAL).ok_or_else(|| {
+        AhuError::InvalidOperation("the delta does not carry the seal of what it produces".into())
+    })?;
+    let target = crate::Manifest::from_cbor(target_manifest_bytes)?;
+    if target.bundle_type != BundleType::Full {
+        return Err(AhuError::InvalidOperation(
+            "the delta does not produce a full bundle".into(),
+        ));
+    }
+    if !same_lineage(&base.manifest, &target) || !same_lineage(&base.manifest, &delta.manifest) {
+        return Err(AhuError::InvalidOperation(
+            "delta producer/CA scopes do not match base".into(),
+        ));
+    }
+
+    let mut records: BTreeMap<RecordKey, (IndexFlags, &[u8])> = records_of(base)?;
+    for record in &delta.index {
+        let key = (record.entry_key, record.discriminator);
+        if record.flags.contains(IndexFlags::TOMBSTONE) {
+            records.remove(&key);
+        } else {
+            let data = delta.entry_bytes(record).ok_or_else(|| {
+                AhuError::InvalidOperation("an index record points outside the data section".into())
+            })?;
+            records.insert(key, (record.flags, data));
+        }
+    }
+
+    let mut builder = BundleBuilder::new(target);
+    for ((entry_key, discriminator), (flags, data)) in records {
+        builder.add_record(entry_key, discriminator, flags, data.to_vec());
+    }
+    // The builder writes the index and data digests it computed into the
+    // manifest. If the result is the named manifest, bit for bit, then the
+    // records are the ones that manifest — and the seal over it — commit to.
+    builder.build(|rebuilt| {
+        if rebuilt != target_manifest_bytes {
+            return Err(AhuError::InvalidOperation(
+                "applying the delta does not reproduce the bundle it names".into(),
+            ));
+        }
+        Ok(target_seal.to_vec())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -597,5 +906,199 @@ mod tests {
             apply(&base, &[delta]),
             Err(AhuError::InvalidOperation(_))
         ));
+    }
+
+    /// A full bundle with single, dual (alias) and second-algorithm records,
+    /// as a signer writes them.
+    fn rich_bundle(epoch: u64, tag: &[u8], singles: &[u8], duals: &[(u8, u8)]) -> Bundle {
+        let mut builder = BundleBuilder::new(manifest(BundleType::Full, epoch));
+        for k in singles {
+            builder.add_entry(key(*k), [tag, &[*k]].concat());
+            builder.add_entry_with_discriminator(key(*k), 7, [tag, b"-pq", &[*k]].concat());
+        }
+        for (a, b) in duals {
+            builder.add_dual_entry(key(*a), key(*b), [tag, b"-dual", &[*a]].concat());
+        }
+        Bundle::from_bytes(&builder.build(seal).unwrap()).unwrap()
+    }
+
+    fn other_seal(m: &[u8]) -> Result<Vec<u8>> {
+        Ok([b"delta:".as_slice(), &Sha256::digest(m)].concat())
+    }
+
+    #[test]
+    fn a_delta_gives_back_the_target_bundle_byte_for_byte() {
+        // Adds, changes, removals, alias pairs and a second algorithm.
+        let base = rich_bundle(4, b"old", &[1, 2, 3, 9], &[(20, 21), (22, 23)]);
+        let target = rich_bundle(5, b"new", &[2, 4], &[(22, 23), (24, 25)]);
+        let target_bytes = target.to_bytes().unwrap();
+
+        let delta_bytes = build_delta(&base, &target, other_seal).unwrap();
+        let delta = Bundle::from_bytes(&delta_bytes).unwrap();
+        assert_eq!(delta.manifest.bundle_type, BundleType::Delta);
+        assert_eq!(delta.manifest.continuity.chain_length, 1);
+        assert_eq!(
+            delta_link(&delta).unwrap(),
+            Some(DeltaLink {
+                base: crate::manifest_digest(&base.manifest_bytes),
+                target: crate::manifest_digest(&target.manifest_bytes),
+            })
+        );
+        assert_eq!(materialize(&base, &delta).unwrap(), target_bytes);
+        // The same inputs give the same delta.
+        assert_eq!(
+            build_delta(&base, &target, other_seal).unwrap(),
+            delta_bytes
+        );
+    }
+
+    #[test]
+    fn a_delta_carries_only_what_changed() {
+        let unchanged: Vec<(u8, &[u8])> = (1..=40).map(|k| (k, b"same".as_slice())).collect();
+        let base = full_bundle(1, &[unchanged.clone(), vec![(50, b"good")]].concat());
+        let target = full_bundle(
+            2,
+            &[unchanged, vec![(50, b"revoked"), (51, b"added")]].concat(),
+        );
+        let delta = Bundle::from_bytes(&build_delta(&base, &target, seal).unwrap()).unwrap();
+        let keys: Vec<[u8; 32]> = delta.index.iter().map(|r| r.entry_key).collect();
+        assert_eq!(keys, vec![key(50), key(51)]);
+        assert_eq!(
+            materialize(&base, &delta).unwrap(),
+            target.to_bytes().unwrap()
+        );
+
+        // A record the target drops is a tombstone.
+        let smaller = full_bundle(3, &[(1, b"same")]);
+        let delta = Bundle::from_bytes(&build_delta(&target, &smaller, seal).unwrap()).unwrap();
+        assert_eq!(delta.index.len(), 41);
+        assert!(delta.index.iter().all(|r| r.is_tombstone()));
+        assert_eq!(
+            materialize(&target, &delta).unwrap(),
+            smaller.to_bytes().unwrap()
+        );
+    }
+
+    #[test]
+    fn a_delta_is_refused_unless_it_reproduces_what_it_names() {
+        let base = full_bundle(1, &[(1, b"one"), (2, b"two")]);
+        let target = full_bundle(2, &[(1, b"one"), (2, b"TWO"), (3, b"three")]);
+        let good = Bundle::from_bytes(&build_delta(&base, &target, seal).unwrap()).unwrap();
+
+        // Another base.
+        let stranger = full_bundle(1, &[(1, b"one"), (2, b"2")]);
+        let err = materialize(&stranger, &good).unwrap_err();
+        assert!(err.to_string().contains("different base"), "{err}");
+
+        // The right base, but records that are not the target's: a record
+        // changed, one withheld, one added.
+        let rebuild = |edit: &dyn Fn(&mut BundleBuilder)| {
+            let mut builder = BundleBuilder::new(good.manifest.clone());
+            edit(&mut builder);
+            Bundle::from_bytes(&builder.build(seal).unwrap()).unwrap()
+        };
+        for forged in [
+            rebuild(&|b| {
+                b.add_entry(key(2), b"good".to_vec());
+                b.add_entry(key(3), b"three".to_vec());
+            }),
+            rebuild(&|b| b.add_entry(key(3), b"three".to_vec())),
+            rebuild(&|b| {
+                b.add_entry(key(2), b"TWO".to_vec());
+                b.add_entry(key(3), b"three".to_vec());
+                b.add_entry(key(4), b"extra".to_vec());
+            }),
+            rebuild(&|b| {
+                b.add_entry(key(2), b"TWO".to_vec());
+                b.add_entry(key(3), b"three".to_vec());
+                b.add_tombstone(key(1), 0);
+            }),
+        ] {
+            let err = materialize(&base, &forged).unwrap_err();
+            assert!(err.to_string().contains("does not reproduce"), "{err}");
+        }
+
+        // A delta written for `apply` names no target.
+        let plain = delta_from(&base, &base, 2, 1, &[(2, b"TWO")], &[]);
+        assert_eq!(delta_link(&plain).unwrap(), None);
+        assert!(materialize(&base, &plain).is_err());
+        // A full bundle is not a delta.
+        assert!(delta_link(&target).is_err());
+        assert!(materialize(&base, &target).is_err());
+    }
+
+    #[test]
+    fn a_delta_is_built_only_forward_within_one_lineage() {
+        let base = full_bundle(3, &[(1, b"one")]);
+        for (target, why) in [
+            (full_bundle(3, &[(1, b"uno")]), "epoch is not above"),
+            (full_bundle(2, &[(1, b"uno")]), "epoch is not above"),
+        ] {
+            let err = build_delta(&base, &target, seal).unwrap_err();
+            assert!(err.to_string().contains(why), "{err}");
+        }
+        let mut foreign = full_bundle(4, &[(1, b"uno")]);
+        foreign.manifest.producer_id = "someone-else".into();
+        reseal(&mut foreign);
+        let err = build_delta(&base, &foreign, seal).unwrap_err();
+        assert!(err.to_string().contains("same producer"), "{err}");
+    }
+
+    #[test]
+    fn overlay_keeps_the_base_and_takes_the_patch() {
+        let base = rich_bundle(4, b"old", &[1, 2, 3], &[(20, 21)]);
+        let mut patch = rich_bundle(5, b"new", &[2], &[]);
+        // Signed later, expiring no later than the base.
+        patch.manifest.window.produced_at += 600;
+        patch.manifest.window.this_update_min += 600;
+        patch.manifest.window.next_update_max = patch.manifest.window.next_update_min;
+        reseal(&mut patch);
+
+        let merged = Bundle::from_bytes(&overlay(&base, &patch, seal).unwrap()).unwrap();
+        assert_eq!(merged.manifest.bundle_type, BundleType::Full);
+        assert_eq!(merged.manifest.ca_scopes[0].epoch, 5);
+        assert_eq!(merged.index.len(), base.index.len());
+        assert_eq!(merged.lookup(&key(1)), base.lookup(&key(1)));
+        assert_eq!(merged.lookup(&key(20)), base.lookup(&key(20)));
+        assert_eq!(merged.lookup(&key(2)), patch.lookup(&key(2)));
+        assert_eq!(
+            merged.lookup_preferred(&key(2), &[7]),
+            patch.lookup_preferred(&key(2), &[7])
+        );
+        // The window covers both sets of responses.
+        let (w, b, p) = (
+            &merged.manifest.window,
+            &base.manifest.window,
+            &patch.manifest.window,
+        );
+        assert_eq!(w.this_update_min, b.this_update_min);
+        assert_eq!(w.produced_at, p.produced_at);
+        assert_eq!(w.next_update_min, b.next_update_min);
+        assert_eq!(w.next_update_max, b.next_update_max);
+        crate::verify_structure(&merged).unwrap();
+
+        // And the delta between the base and the result is the patch alone.
+        let delta = Bundle::from_bytes(&build_delta(&base, &merged, seal).unwrap()).unwrap();
+        assert_eq!(delta.index.len(), patch.index.len());
+        assert_eq!(
+            materialize(&base, &delta).unwrap(),
+            merged.to_bytes().unwrap()
+        );
+
+        // Not backwards, and not over an expired base.
+        assert!(overlay(&patch, &base, seal).is_err());
+        let mut late = rich_bundle(6, b"late", &[2], &[]);
+        late.manifest.window.produced_at = base.manifest.window.next_update_min;
+        reseal(&mut late);
+        let err = overlay(&base, &late, seal).unwrap_err();
+        assert!(err.to_string().contains("no longer valid"), "{err}");
+
+        // Nor across a change of responder: the kept responses would be
+        // described by a manifest that names another signer.
+        let mut rotated = rich_bundle(5, b"new", &[2], &[]);
+        rotated.manifest.ca_scopes[0].responder_id.value = vec![0xEE; 20];
+        reseal(&mut rotated);
+        let err = overlay(&base, &rotated, seal).unwrap_err();
+        assert!(err.to_string().contains("same responder"), "{err}");
     }
 }

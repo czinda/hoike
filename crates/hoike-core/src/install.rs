@@ -87,6 +87,109 @@ pub fn install_bundle(
     install_into(config, label, bytes, &mut store)
 }
 
+/// What became of a delta offered to this node.
+#[derive(Debug, Clone)]
+pub enum DeltaOutcome {
+    /// The delta applied to the generation this node holds; the full bundle
+    /// it stands for was rebuilt and installed.
+    Installed(InstallResult),
+    /// The delta is not for the generation this node holds. Nothing was
+    /// attempted and nothing is wrong: the node needs a full bundle, or
+    /// already has what the delta produces.
+    NotApplicable(DeltaMismatch),
+}
+
+/// Why a delta did not apply to this node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeltaMismatch {
+    /// This node already holds the bundle the delta produces.
+    AlreadyHeld,
+    /// This node holds a different generation from the delta's base.
+    OtherBase,
+    /// This node holds no generation for the CA.
+    NoBase,
+}
+
+impl DeltaMismatch {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DeltaMismatch::AlreadyHeld => "already_held",
+            DeltaMismatch::OtherBase => "other_base",
+            DeltaMismatch::NoBase => "no_base",
+        }
+    }
+}
+
+/// Install the full bundle a delta stands for: `hoike import` given a delta.
+///
+/// The delta is applied to the generation committed for `label`, which must
+/// be its base. What is then installed is an ordinary sealed full bundle —
+/// the one the producer holds — through [`install_bundle`]'s checks; a delta
+/// is a way of carrying that bundle, never a way around admitting it.
+pub fn install_delta(
+    config: &Config,
+    label: &str,
+    delta_bytes: &[u8],
+    guard: &StateDirectoryLock,
+) -> Result<DeltaOutcome> {
+    let state_dir = std::fs::canonicalize(&config.storage.state_db).map_err(|e| {
+        CoreError::Config(format!(
+            "cannot resolve state directory {}: {e}",
+            config.storage.state_db.display()
+        ))
+    })?;
+    if guard.state_dir() != state_dir {
+        return Err(CoreError::Config(format!(
+            "writer guard protects state directory {} but the configuration uses {}",
+            guard.state_dir().display(),
+            state_dir.display()
+        )));
+    }
+    let mut store = StateStore::open(&config.storage.state_db.join("state.json"))?;
+    install_delta_into(config, label, delta_bytes, &mut store)
+}
+
+/// [`install_delta`] against a state store the caller already holds.
+pub(crate) fn install_delta_into(
+    config: &Config,
+    label: &str,
+    delta_bytes: &[u8],
+    store: &mut StateStore,
+) -> Result<DeltaOutcome> {
+    let delta = Bundle::from_bytes(delta_bytes)?;
+    let link = ahu::delta_link(&delta)?.ok_or_else(|| {
+        CoreError::Bundle(ahu::AhuError::InvalidOperation(
+            "the delta does not carry the manifest it produces; materialize it with `ahu apply` \
+             and a seal key instead"
+                .into(),
+        ))
+    })?;
+    let Some(base_path) = store.active_bundles().get(label).cloned() else {
+        return Ok(DeltaOutcome::NotApplicable(DeltaMismatch::NoBase));
+    };
+    let base = Bundle::from_bytes(&std::fs::read(&base_path)?)?;
+    let held = ahu::manifest_digest(&base.manifest_bytes);
+    if held == link.target {
+        return Ok(DeltaOutcome::NotApplicable(DeltaMismatch::AlreadyHeld));
+    }
+    if held != link.base {
+        return Ok(DeltaOutcome::NotApplicable(DeltaMismatch::OtherBase));
+    }
+    let target = ahu::materialize(&base, &delta)?;
+    tracing::info!(
+        target: "audit",
+        event = "bundle_delta_materialized",
+        ca = label,
+        base = %hex::encode(link.base),
+        manifest_digest = %hex::encode(link.target),
+        delta_bytes = delta_bytes.len(),
+        bundle_bytes = target.len(),
+        records = delta.index.len(),
+        "rebuilt a full bundle from a delta"
+    );
+    install_into(config, label, &target, store).map(DeltaOutcome::Installed)
+}
+
 /// The body of an installation, against a state store the caller already
 /// holds: the one [`install_bundle`] has just opened under the writer lock,
 /// or the one a running responder keeps
@@ -314,6 +417,30 @@ mod fault_tests {
                 .unwrap()
         }
 
+        fn seal(&self) -> impl FnOnce(&[u8]) -> ahu::Result<Vec<u8>> {
+            let seal_key = hoike_sign::SealKey::EcdsaP256(self.seal_key.clone());
+            let seal_cert = self.seal_cert.clone();
+            move |m| {
+                hoike_sign::create_cms_seal(m, &seal_key, &seal_cert)
+                    .map_err(|e| ahu::AhuError::SealInvalid(e.to_string()))
+            }
+        }
+
+        /// The delta that turns `from` into `to`.
+        fn delta(&self, from: &[u8], to: &[u8]) -> Vec<u8> {
+            ahu::build_delta(
+                &Bundle::from_bytes(from).unwrap(),
+                &Bundle::from_bytes(to).unwrap(),
+                self.seal(),
+            )
+            .unwrap()
+        }
+
+        fn install_delta(&self, bytes: &[u8]) -> Result<DeltaOutcome> {
+            let guard = StateDirectoryLock::acquire(&self.config.storage.state_db).unwrap();
+            install_delta(&self.config, "a", bytes, &guard)
+        }
+
         fn install(&self, bytes: &[u8]) -> Result<InstallResult> {
             let guard = StateDirectoryLock::acquire(&self.config.storage.state_db).unwrap();
             install_bundle(&self.config, "a", bytes, &guard)
@@ -430,5 +557,92 @@ mod fault_tests {
             first,
             "the unpublished path keeps the previous generation"
         );
+    }
+
+    #[test]
+    fn a_delta_installs_the_bundle_it_stands_for() {
+        let fixture = Fixture::new();
+        let (one, two) = (fixture.bundle(1), fixture.bundle(2));
+        fixture.install(&one).unwrap();
+
+        let outcome = fixture.install_delta(&fixture.delta(&one, &two)).unwrap();
+        assert!(matches!(outcome, DeltaOutcome::Installed(_)), "{outcome:?}");
+        // What is on disk is the producer's bundle, byte for byte.
+        assert_eq!(fixture.destination_bytes(), two);
+        assert_eq!(fixture.high_water(), Some(2));
+    }
+
+    #[test]
+    fn a_delta_for_another_generation_changes_nothing() {
+        let fixture = Fixture::new();
+        let (one, two, three) = (fixture.bundle(1), fixture.bundle(2), fixture.bundle(3));
+        let delta = fixture.delta(&two, &three);
+
+        // No generation at all.
+        assert!(matches!(
+            fixture.install_delta(&delta).unwrap(),
+            DeltaOutcome::NotApplicable(DeltaMismatch::NoBase)
+        ));
+
+        // A generation that is not the delta's base.
+        fixture.install(&one).unwrap();
+        let state = fixture.state_bytes();
+        assert!(matches!(
+            fixture.install_delta(&delta).unwrap(),
+            DeltaOutcome::NotApplicable(DeltaMismatch::OtherBase)
+        ));
+        assert_eq!(fixture.state_bytes(), state);
+        assert_eq!(fixture.destination_bytes(), one);
+
+        // The generation the delta produces.
+        fixture.install(&two).unwrap();
+        fixture.install_delta(&delta).unwrap();
+        assert!(matches!(
+            fixture.install_delta(&delta).unwrap(),
+            DeltaOutcome::NotApplicable(DeltaMismatch::AlreadyHeld)
+        ));
+        assert_eq!(fixture.destination_bytes(), three);
+    }
+
+    #[test]
+    fn a_delta_cannot_carry_a_bundle_admission_would_refuse() {
+        let fixture = Fixture::new();
+        let (one, two) = (fixture.bundle(1), fixture.bundle(2));
+        fixture.install(&one).unwrap();
+
+        // A delta whose target is sealed by a key this node does not trust.
+        let stranger = SigningKey::from_bytes((&[9u8; 32]).into()).unwrap();
+        let stranger_cert = hoike_sign::generate_seal_cert(&stranger).unwrap();
+        let mut builder = BundleBuilder::new(manifest("fault-test", 2, [0xBB; 32]));
+        builder.add_entry([2; 32], b"forged".to_vec());
+        let forged = builder
+            .build(move |m| {
+                hoike_sign::create_cms_seal(
+                    m,
+                    &hoike_sign::SealKey::EcdsaP256(stranger),
+                    &stranger_cert,
+                )
+                .map_err(|e| ahu::AhuError::SealInvalid(e.to_string()))
+            })
+            .unwrap();
+        let state = fixture.state_bytes();
+        assert!(
+            fixture
+                .install_delta(&fixture.delta(&one, &forged))
+                .is_err()
+        );
+        assert_eq!(fixture.state_bytes(), state);
+        assert_eq!(fixture.destination_bytes(), one);
+
+        // A delta with a record changed after it was built no longer
+        // reproduces the bundle it names.
+        let mut tampered = fixture.delta(&one, &two);
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0x01;
+        assert!(fixture.install_delta(&tampered).is_err());
+        assert_eq!(fixture.state_bytes(), state);
+
+        // And a full bundle is not a delta.
+        assert!(fixture.install_delta(&two).is_err());
     }
 }

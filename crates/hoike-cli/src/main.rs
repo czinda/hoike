@@ -598,10 +598,14 @@ async fn run_server(config_path: PathBuf) {
         // interval. `reload()` re-reads the bundle dir with anti-rollback
         // checks and is a no-op-safe swap when nothing changed.
         let edge_state = app_state.responder.clone();
+        let edge_app = app_state.clone();
         tokio::spawn(async move {
             let interval = reload_interval_secs();
             loop {
                 tokio::time::sleep(std::time::Duration::from_secs(interval)).await;
+                // A delta delivered beside the bundle first: it leaves the
+                // full bundle it stands for at the configured path.
+                hoike_server::follow_delta_files(&edge_app);
                 if let Err(e) = edge_state.reload() {
                     hoike_server::obs::record_bundle_load_failure(
                         "all",
@@ -771,6 +775,18 @@ async fn prepare_signer_material(
 /// does not wait a whole batch interval to propagate.
 const URGENT_POLL_SECS: u64 = 300;
 
+/// The urgent-revocation poll cadence in force: `HOIKE_URGENT_POLL_SECS` in
+/// the service environment (any positive integer), else
+/// [`URGENT_POLL_SECS`]. Each poll reads the revocation source, so a short
+/// interval costs a source read that often.
+fn urgent_poll_secs() -> u64 {
+    std::env::var("HOIKE_URGENT_POLL_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(URGENT_POLL_SECS)
+}
+
 /// What is due on one wake of the signer loop.
 #[derive(Debug, PartialEq, Eq)]
 struct SignerWake {
@@ -808,6 +824,7 @@ struct RotationTimer {
 struct SignerSchedule {
     full_interval: u64,
     urgent: bool,
+    urgent_interval: u64,
     rotation: Vec<RotationTimer>,
     since_full: u64,
     since_urgent: u64,
@@ -825,7 +842,7 @@ impl SignerSchedule {
         let urgent = config
             .ca
             .iter()
-            .any(|c| c.urgent_revocation && c.source.is_some());
+            .any(|c| c.urgent_revocation.enabled() && c.source.is_some());
         let rotation = config
             .ca
             .iter()
@@ -842,6 +859,7 @@ impl SignerSchedule {
         Self {
             full_interval,
             urgent,
+            urgent_interval: urgent_poll_secs(),
             rotation,
             since_full: 0,
             since_urgent: 0,
@@ -857,7 +875,7 @@ impl SignerSchedule {
     fn next_sleep(&self) -> u64 {
         let mut next = self.full_interval.saturating_sub(self.since_full);
         if self.urgent {
-            next = next.min(URGENT_POLL_SECS.saturating_sub(self.since_urgent));
+            next = next.min(self.urgent_interval.saturating_sub(self.since_urgent));
         }
         for timer in &self.rotation {
             next = next.min(timer.interval.saturating_sub(timer.elapsed));
@@ -891,7 +909,7 @@ impl SignerSchedule {
         let mut urgent = false;
         if self.urgent {
             self.since_urgent = self.since_urgent.saturating_add(slept);
-            if self.since_urgent >= URGENT_POLL_SECS {
+            if self.since_urgent >= self.urgent_interval {
                 self.since_urgent = 0;
                 urgent = true;
             }
@@ -966,6 +984,7 @@ async fn follow_bundles_in_standby(
             info!("standby ended: this node signs its own generations now");
             return;
         }
+        hoike_server::follow_delta_files(&state);
         if let Err(e) = state.responder.reload() {
             hoike_server::obs::record_bundle_load_failure(
                 "all",
@@ -1020,7 +1039,7 @@ async fn run_signer_loop(
     if any_urgent {
         let sources = ctx.sources.lock().await;
         for ca in &config.ca {
-            if ca.urgent_revocation && ca.source.is_some() {
+            if ca.urgent_revocation.enabled() && ca.source.is_some() {
                 match hoike_sign::revoked_serials_for_scope(ca, &sources) {
                     Ok(set) => {
                         known_revoked.insert(ca.label.clone(), set);
@@ -1146,7 +1165,7 @@ async fn run_signer_loop(
         // scheduled pass.
         if any_urgent {
             for ca in &config.ca {
-                if ca.urgent_revocation && ca.source.is_some() {
+                if ca.urgent_revocation.enabled() && ca.source.is_some() {
                     if let Ok(set) = hoike_sign::revoked_serials_for_scope(ca, &sources) {
                         known_revoked.insert(ca.label.clone(), set);
                     }
@@ -1172,7 +1191,7 @@ async fn urgent_revocation_pass(
         return;
     }
     for ca in &config.ca {
-        if !(ca.urgent_revocation && ca.source.is_some()) {
+        if !(ca.urgent_revocation.enabled() && ca.source.is_some()) {
             continue;
         }
         let current = match hoike_sign::revoked_serials_for_scope(ca, &sources) {
@@ -1201,7 +1220,41 @@ async fn urgent_revocation_pass(
         }
 
         let gen_start = std::time::Instant::now();
-        match hoike_sign::sign_and_write_scope(config, &sources, ca) {
+        // `urgent_revocation = "delta"`: sign the newly revoked certificates
+        // only and keep the rest of the current generation. When there is
+        // nothing to build on, or that fails, sign a whole generation: a
+        // revocation must not wait on the cheaper path.
+        let mut form = "full";
+        let mut delta_bytes = 0usize;
+        let delta = if ca.urgent_revocation == hoike_core::config::UrgentRevocation::Delta {
+            let newly_revoked: std::collections::BTreeSet<Vec<u8>> =
+                current.difference(previous).cloned().collect();
+            match hoike_sign::sign_and_write_scope_delta(config, &sources, ca, &newly_revoked) {
+                Ok(Some(signed)) => {
+                    form = "delta";
+                    delta_bytes = signed.delta.len();
+                    Some(signed.scope)
+                }
+                Ok(None) => {
+                    info!(
+                        ca = ca.label,
+                        "urgent: no current generation to build a delta on; signing a full one"
+                    );
+                    None
+                }
+                Err(e) => {
+                    warn!(ca = ca.label, error = %e, "urgent: delta production failed; signing a full generation");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let produced = match delta {
+            Some(signed) => Ok(signed),
+            None => hoike_sign::sign_and_write_scope(config, &sources, ca),
+        };
+        match produced {
             Ok(signed) => {
                 hoike_server::obs::record_signer_generation(
                     &signed.label,
@@ -1211,10 +1264,13 @@ async fn urgent_revocation_pass(
                     event = "signer_generation",
                     ca = %signed.label,
                     trigger = "urgent",
+                    form,
                     epoch = signed.epoch,
                     bundle_id = %signed.bundle_id,
                     entry_count = signed.entry_count,
                     new_revocations = new_count,
+                    bundle_bytes = signed.bytes.len(),
+                    delta_bytes,
                     "produced off-cycle bundle on new revocation"
                 );
                 // Commit the new baseline only after a successful production.
@@ -1666,6 +1722,59 @@ fn run_import(bundle_path: PathBuf, ca_label: String, config_path: PathBuf) {
             std::process::exit(1);
         }
     };
+
+    // A delta is carried to an offline node the same way a bundle is. What
+    // is installed is the full bundle it stands for, rebuilt against the
+    // generation this node holds and admitted like any other.
+    let is_delta = ahu::Bundle::from_bytes(&bytes)
+        .is_ok_and(|bundle| bundle.manifest.bundle_type == ahu::BundleType::Delta);
+    if is_delta {
+        println!("Applying the delta to the generation held for CA \'{ca_label}\'...");
+        match hoike_core::install_delta(&config, &ca_label, &bytes, &guard) {
+            Ok(hoike_core::DeltaOutcome::Installed(result)) => {
+                if let Ok(bundle) = ahu::Bundle::from_file(&result.destination) {
+                    println!("  Producer:  {}", bundle.manifest.producer_id);
+                    println!("  Entries:   {}", bundle.manifest.entry_count);
+                    for (i, scope) in bundle.manifest.ca_scopes.iter().enumerate() {
+                        println!("    [{i}] epoch={}", scope.epoch);
+                    }
+                }
+                println!("\n  Installed → {}", result.destination.display());
+                if let Some(warning) = &result.publication_warning {
+                    eprintln!("\n  WARNING: {warning}");
+                }
+            }
+            Ok(hoike_core::DeltaOutcome::NotApplicable(why)) => {
+                use hoike_core::DeltaMismatch::*;
+                match why {
+                    AlreadyHeld => {
+                        println!(
+                            "  Nothing to do: this node already holds the generation the delta produces."
+                        );
+                    }
+                    OtherBase => {
+                        eprintln!(
+                            "Import failed: the delta applies to a generation this node does not \
+                             hold. Import the full bundle instead."
+                        );
+                        std::process::exit(1);
+                    }
+                    NoBase => {
+                        eprintln!(
+                            "Import failed: this node holds no generation for CA \'{ca_label}\' \
+                             to apply a delta to. Import a full bundle first."
+                        );
+                        std::process::exit(1);
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("Import failed: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
 
     println!("Authenticating and installing for CA \'{ca_label}\'...");
     match hoike_core::install_bundle(&config, &ca_label, &bytes, &guard) {

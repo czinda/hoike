@@ -436,7 +436,8 @@ and a fencing token that mirrors check, remain to be built.
 > generation from an allow-listed host and installs it through ordinary
 > admission. Anti-entropy is that repeated announcement, not a catalog
 > exchange. A node's first bundle is not pulled, an urgent notice triggers a
-> fetch of the announced full bundle (there are no deltas), and pull has run
+> fetch of the announced generation — as a delta when the signer made one
+(`urgent_revocation = "delta"`) and the node holds its base — and pull has run
 > on loopback only. SWIM liveness is not authenticated and payloads are not
 > encrypted, which is why the fetch allow-list is mandatory configuration. See the [remediation ledger](docs/review-remediation.md) for
 > tested behavior and deployment qualifications.
