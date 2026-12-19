@@ -402,6 +402,55 @@ fn resolve_source<'a>(
     Ok(fresh_holder.as_ref().unwrap().as_ref())
 }
 
+/// The completeness claim is proven per generation. An
+/// authoritative-complete claim needs the source's proof; a source whose
+/// delete view aged past its reconciliation bound downgrades this generation
+/// to the existing partial value — loudly, via the audit target and the
+/// returned reason — rather than refusing to sign or silently keeping the
+/// claim (no manifest format change: mixed fleets need no rollout).
+fn prove_completeness(
+    ca_config: &CaConfig,
+    source: &dyn RevocationSource,
+) -> std::result::Result<(ahu::Completeness, Option<String>), String> {
+    Ok(match ca_config.completeness.as_str() {
+        "authoritative-complete" => match source.completeness() {
+            CompletenessProof::Authoritative => (ahu::Completeness::AuthoritativeComplete, None),
+            CompletenessProof::StaleReconcile {
+                bound_secs,
+                age_secs,
+            } => {
+                // hoike-sign cannot use hoike-server's `audit!` macro; the
+                // audit event is emitted on the `audit` tracing target
+                // directly.
+                tracing::warn!(
+                    target: "audit",
+                    event = "completeness_downgraded",
+                    ca = %ca_config.label,
+                    bound_secs,
+                    age_secs,
+                    "delete view older than the reconciliation bound; \
+                     generation downgraded to partial"
+                );
+                (
+                    ahu::Completeness::Partial,
+                    Some(format!(
+                        "delete view age {age_secs}s exceeds the reconciliation \
+                         bound {bound_secs}s; downgraded to partial"
+                    )),
+                )
+            }
+            CompletenessProof::Partial => {
+                return Err(format!(
+                    "CA '{}': source cannot prove authoritative completeness; configure partial",
+                    ca_config.label
+                ));
+            }
+        },
+        "partial" => (ahu::Completeness::Partial, None),
+        other => return Err(format!("unknown completeness: {other}")),
+    })
+}
+
 /// Produce a signed bundle for one CA scope from an already-resolved revocation
 /// source. Pure with respect to the filesystem for the *bundle* (does not write
 /// the `.ahu`); it does read the state store to derive the epoch.
@@ -447,50 +496,7 @@ pub fn sign_ca_scope(
         (epoch, prev)
     };
 
-    // The completeness claim is proven per generation. An
-    // authoritative-complete claim needs the source's proof; a source whose
-    // delete view aged past its reconciliation bound downgrades this
-    // generation to the existing partial value — loudly, via the audit
-    // target and the returned reason — rather than refusing to sign or
-    // silently keeping the claim (no manifest format change: mixed fleets
-    // need no rollout).
-    let (completeness, completeness_downgrade) = match ca_config.completeness.as_str() {
-        "authoritative-complete" => match source.completeness() {
-            CompletenessProof::Authoritative => (ahu::Completeness::AuthoritativeComplete, None),
-            CompletenessProof::StaleReconcile {
-                bound_secs,
-                age_secs,
-            } => {
-                // hoike-sign cannot use hoike-server's `audit!` macro; the
-                // audit event is emitted on the `audit` tracing target
-                // directly.
-                tracing::warn!(
-                    target: "audit",
-                    event = "completeness_downgraded",
-                    ca = %ca_config.label,
-                    bound_secs,
-                    age_secs,
-                    "delete view older than the reconciliation bound; \
-                     generation downgraded to partial"
-                );
-                (
-                    ahu::Completeness::Partial,
-                    Some(format!(
-                        "delete view age {age_secs}s exceeds the reconciliation \
-                         bound {bound_secs}s; downgraded to partial"
-                    )),
-                )
-            }
-            CompletenessProof::Partial => {
-                return Err(format!(
-                    "CA '{}': source cannot prove authoritative completeness; configure partial",
-                    ca_config.label
-                ));
-            }
-        },
-        "partial" => (ahu::Completeness::Partial, None),
-        other => return Err(format!("unknown completeness: {other}")),
-    };
+    let (completeness, completeness_downgrade) = prove_completeness(ca_config, source)?;
 
     let gen_config = GenerationConfig {
         producer_id: COMBINED_PRODUCER_ID.into(),
@@ -516,6 +522,186 @@ pub fn sign_ca_scope(
         completeness_downgrade,
         bundle_id,
     })
+}
+
+/// A generation produced by re-signing only some certificates, in both the
+/// forms it is published in.
+#[derive(Debug, Clone)]
+pub struct SignedDelta {
+    /// The full bundle of the new generation.
+    pub scope: SignedScope,
+    /// The delta from the generation before it to that bundle.
+    pub delta: Vec<u8>,
+    /// How many certificates were signed for it.
+    pub signed_serials: usize,
+}
+
+/// The least validity a kept response must still have for a generation to be
+/// built on it.
+const MIN_BASE_VALIDITY_SECS: u64 = 300;
+
+/// Produce the next generation for one CA scope by signing only `changed`
+/// and keeping every other response of the generation this node holds.
+///
+/// The result is an ordinary sealed full bundle — the next epoch, chained
+/// like any other when `signer.chain_generations` is on — together with the
+/// delta that turns the previous generation into it. The kept responses are
+/// not re-signed, so the new generation is valid no longer than the previous
+/// one was, and it knows of no certificate the previous one did not: the
+/// next scheduled pass renews both.
+///
+/// `Ok(None)` when there is nothing to build on — no committed generation,
+/// one this signer did not produce, or one about to expire — and the caller
+/// should sign a whole generation instead.
+pub fn sign_ca_scope_delta(
+    config: &Config,
+    ca_config: &CaConfig,
+    source: &dyn RevocationSource,
+    changed: &std::collections::BTreeSet<crate::source::SerialBytes>,
+) -> std::result::Result<Option<SignedDelta>, String> {
+    let label = &ca_config.label;
+    let material = load_scope_material(&config.crypto, ca_config)?;
+    let ca = material.ca.clone();
+    let (seal_key, seal_cert) = (material.seal_key.clone(), material.seal_cert_der.clone());
+
+    let (epoch, prev_manifest_digest, base_path) = {
+        let store = hoike_core::StateStore::open(&config.storage.state_db.join("state.json"))
+            .map_err(|e| format!("state store: {e}"))?;
+        let issuer_key_hash_hex = hex::encode(sha2::Sha256::digest(&ca.issuer_key_bytes));
+        let Some(high_water) = store.get_high_water(COMBINED_PRODUCER_ID, &issuer_key_hash_hex)
+        else {
+            return Ok(None);
+        };
+        let prev = config
+            .signer
+            .chain_generations
+            .then(|| store.get_manifest_digest(COMBINED_PRODUCER_ID, &issuer_key_hash_hex))
+            .flatten();
+        (
+            high_water.saturating_add(1),
+            prev,
+            store.active_bundle_path(label).map(PathBuf::from),
+        )
+    };
+    let Some(base_path) = base_path else {
+        return Ok(None);
+    };
+    let base = ahu::Bundle::from_file(&base_path).map_err(|e| {
+        format!(
+            "CA '{label}': committed generation {}: {e}",
+            base_path.display()
+        )
+    })?;
+    let now = crate::source::unix_now().map_err(|e| e.to_string())?;
+    if base.manifest.producer_id != COMBINED_PRODUCER_ID
+        || base.manifest.bundle_type != ahu::BundleType::Full
+        || base.manifest.window.next_update_min <= now.saturating_add(MIN_BASE_VALIDITY_SECS)
+    {
+        return Ok(None);
+    }
+
+    let mut snapshot = source
+        .snapshot(&ca)
+        .map_err(|e| format!("snapshot failed for {label}: {e}"))?;
+    snapshot
+        .entries
+        .retain(|serial, _| changed.contains(serial));
+    if snapshot.entries.is_empty() {
+        return Ok(None);
+    }
+    // The new responses expire with the kept ones, so the generation has one
+    // end of validity and the next scheduled pass replaces all of it.
+    let base_end = base.manifest.window.next_update_min;
+    snapshot.next_update = Some(
+        snapshot
+            .next_update
+            .map_or(base_end, |end| end.min(base_end)),
+    );
+
+    // A generation built on a partial one is partial: the kept responses
+    // are the earlier generation's view of the CA.
+    let (mut completeness, completeness_downgrade) = prove_completeness(ca_config, source)?;
+    if base
+        .manifest
+        .ca_scopes
+        .iter()
+        .any(|scope| scope.completeness == ahu::Completeness::Partial)
+    {
+        completeness = ahu::Completeness::Partial;
+    }
+
+    let gen_config = GenerationConfig {
+        producer_id: COMBINED_PRODUCER_ID.into(),
+        epoch,
+        validity_secs: ca_config.validity_secs,
+        jitter_secs: 0,
+        certid_compat: material.certid_compat,
+        completeness,
+        archive_cutoff_secs: 0,
+        prev_manifest_digest,
+        ..Default::default()
+    };
+    let signed_serials = snapshot.entries.len();
+    let patch_bytes = produce_scope_bundle(ca_config, material, &snapshot, &gen_config)?;
+    let patch = ahu::Bundle::from_bytes(&patch_bytes)
+        .map_err(|e| format!("CA '{label}': produced records: {e}"))?;
+
+    let seal = |manifest: &[u8]| {
+        crate::create_cms_seal(manifest, &seal_key, &seal_cert)
+            .map_err(|e| ahu::AhuError::Write(e.to_string()))
+    };
+    let target_bytes = ahu::overlay(&base, &patch, seal)
+        .map_err(|e| format!("CA '{label}': building on the current generation: {e}"))?;
+    let target = ahu::Bundle::from_bytes(&target_bytes)
+        .map_err(|e| format!("CA '{label}': produced bundle: {e}"))?;
+    let delta = ahu::build_delta(&base, &target, seal)
+        .map_err(|e| format!("CA '{label}': building the delta: {e}"))?;
+
+    Ok(Some(SignedDelta {
+        scope: SignedScope {
+            label: label.clone(),
+            entry_count: target.index.len(),
+            epoch,
+            bundle_id: target.manifest.bundle_id,
+            bytes: target_bytes,
+            completeness_downgrade,
+        },
+        delta,
+        signed_serials,
+    }))
+}
+
+/// [`sign_ca_scope_delta`], resolving the source and publishing both files:
+/// the full bundle at the CA's bundle path and the delta beside it.
+pub fn sign_and_write_scope_delta(
+    config: &Config,
+    persistent_sources: &PersistentSources,
+    ca_config: &CaConfig,
+    changed: &std::collections::BTreeSet<crate::source::SerialBytes>,
+) -> std::result::Result<Option<SignedDelta>, String> {
+    let mut fresh_holder: Option<Box<dyn RevocationSource>> = None;
+    let source = resolve_source(ca_config, persistent_sources, &mut fresh_holder)?;
+    let Some(signed) = sign_ca_scope_delta(config, ca_config, source, changed)? else {
+        return Ok(None);
+    };
+    let path = write_bundle(config, &signed.scope.label, &signed.scope.bytes)?;
+    let delta_path = config
+        .delta_destination(&signed.scope.label)
+        .map_err(|e| e.to_string())?;
+    write_bundle_atomic(&delta_path, &signed.delta)?;
+    info!(
+        ca = signed.scope.label,
+        epoch = signed.scope.epoch,
+        bundle_id = %signed.scope.bundle_id,
+        entries = signed.scope.entry_count,
+        signed = signed.signed_serials,
+        size = signed.scope.bytes.len(),
+        delta_size = signed.delta.len(),
+        path = %path.display(),
+        delta_path = %delta_path.display(),
+        "bundle and delta produced (CMS sealed)"
+    );
+    Ok(Some(signed))
 }
 
 /// Snapshot a CA scope and return the set of currently-revoked serials, without

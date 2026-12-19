@@ -144,6 +144,27 @@ delete the lines; `hoike check` names them.
 
 ### Added
 
+- **Delta generations for urgent revocation**
+  ([#17](https://github.com/czinda/hoike/issues/17)). Off by default.
+  `urgent_revocation = "delta"` on a `[[ca]]` makes the off-cycle pass sign
+  only the newly revoked certificates, keep every other response of the
+  current generation, and write the result as a full bundle and as
+  `<label>.delta.ahu`. A node never serves a delta: it rebuilds the signer's
+  full bundle from the delta and the generation it holds — byte for byte, or
+  not at all — and admits that bundle as it would any other, so there is no
+  new trust rule and every node ends on the same manifest digest. Deltas
+  arrive by pull-on-announce (`GET /.well-known/ahu/delta/<digest>`, fetched
+  in place of the full bundle by a node that holds the delta's base; the
+  announced URL names that base in a `#delta-from=` fragment), as a file in the bundle directory, or through
+  `hoike import`; `ahu apply` rebuilds one offline without a key. A delta
+  applies to the one generation before it, and a delta generation expires
+  with the generation it was built on. New: `hoike_bundle_delta_total`, audit
+  events `bundle_delta_materialized` / `_applied` / `_rejected`, `form`,
+  `bundle_bytes` and `delta_bytes` on `signer_generation`, `ahu inspect`
+  showing the manifest a delta produces, and `HOIKE_URGENT_POLL_SECS`.
+  `urgent_revocation` still takes `true` and `false`; `"full"` is the same as
+  `true`. Format: `ahu-format-spec.md` §4.1. Scheduled and on-demand passes
+  are unchanged, and nothing here has run at scale or across hosts.
 - **Bundles can travel over gossip: pull-on-announce**
   ([#21](https://github.com/czinda/hoike/issues/21)). Off by default, in two
   halves. `server.publish_bundles = true` serves the bundles a node holds at

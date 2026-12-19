@@ -504,8 +504,10 @@ sharding, and a `partial` completeness value (§2.2) — are optional to
 *represent*, never sufficient to *serve*. Nothing in the format overrides
 these admission rules.
 
-Delta bundles are consumed offline: materialize them into a full,
-uncompressed bundle (`ahu apply`) and install that. Materialization is not a
+Delta bundles are never served. A delta that names its target (§4.1) is
+turned back into the full bundle it stands for, and that bundle is admitted
+under these rules. Any other delta is consumed offline: materialize it into a
+full, uncompressed bundle (`ahu apply`) and install that. Materialization is not a
 history reset: the materialized output carries
 `continuity.prev_manifest_digest` naming its last input, so an
 authenticated, resealed full output must still satisfy predecessor
@@ -536,6 +538,49 @@ that is not enforced would be misleading.
 Applying deltas is deterministic: for a given base and an ordered set of deltas
 every mirror reaches an identical working set. Producers SHOULD publish the
 expected working-set digest in `producer extensions` so mirrors can self-check.
+
+### 4.1 Deltas that name their target
+
+A producer that holds both the base and the full bundle a delta leads to — the
+*target* — MAY put the target's identity in the delta, in two manifest
+extensions (key 11):
+
+| Extension | Value (byte string) |
+|---|---|
+| `ahu.delta.target-manifest` | The target's manifest, exactly as it appears in the target bundle. |
+| `ahu.delta.target-seal` | The target's seal, exactly as it appears in the target bundle. |
+
+Such a delta has `chain_length = 1`, and `base_manifest_digest` and
+`prev_manifest_digest` both name the base. Its `ca_scopes`, epoch and window
+are the target's.
+
+A reader holding the base **materializes** the target:
+
+1. Refuse unless the SHA-256 of the base's manifest equals
+   `base_manifest_digest`.
+2. Apply the delta's records to the base's (add, replace, remove), keeping
+   each record's flags.
+3. Build a full bundle from the result under the carried manifest, by the
+   layout rules of §2: records in index order, payloads in that order, a
+   payload shared by `ALIAS` records written once.
+4. Refuse unless the manifest so built is byte-identical to the carried one.
+   This compares the index and data digests, the entry count and every other
+   field at once.
+5. Attach the carried seal. The output is the target bundle, byte for byte.
+
+The output is then admitted exactly as if it had arrived whole (§3). The
+extensions are not trusted: a delta that names a manifest its records do not
+produce fails step 4, and one that names a manifest the reader's trust policy
+does not accept fails admission. The delta's own seal is not what the reader
+relies on, and a reader MAY ignore it.
+
+Because the target is one bundle with one manifest digest whichever way it
+reached a node, a fleet fed partly by deltas and partly by full bundles holds
+identical generations, and predecessor continuity works unchanged.
+
+A reader that does not hold the base does nothing with the delta and obtains a
+full bundle. The reference responder produces only deltas of this kind, each
+from the generation immediately before it; it has no chains.
 
 ---
 

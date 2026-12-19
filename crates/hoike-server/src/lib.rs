@@ -38,16 +38,19 @@ pub async fn announce_bundle(state: &AppState, bytes: &[u8]) {
     let Some(gossip) = state.gossip.as_ref() else {
         return;
     };
-    let base = state
-        .admin
-        .config
+    let config = &state.admin.config;
+    let base = config
         .gossip
         .as_ref()
         .and_then(|g| g.advertise_bundle_url.as_deref());
-    announce_scopes(gossip, bytes, base).await;
+    announce_scopes(gossip, bytes, base.map(|base| (config, base))).await;
 }
 
-async fn announce_scopes(gossip: &hoike_gossip::GossipNode, bytes: &[u8], base: Option<&str>) {
+async fn announce_scopes(
+    gossip: &hoike_gossip::GossipNode,
+    bytes: &[u8],
+    base: Option<(&hoike_core::Config, &str)>,
+) {
     let bundle = match ahu::Bundle::from_bytes(bytes) {
         Ok(b) => b,
         Err(e) => {
@@ -57,7 +60,7 @@ async fn announce_scopes(gossip: &hoike_gossip::GossipNode, bytes: &[u8], base: 
     };
     let producer_id = bundle.manifest.producer_id.clone();
     let manifest_digest = ahu::manifest_digest(&bundle.manifest_bytes);
-    let url = base.map(|base| publish::by_digest_url(base, &manifest_digest));
+    let url = base.map(|(config, base)| publish::offer_url(config, base, &manifest_digest));
     for scope in &bundle.manifest.ca_scopes {
         if let Err(e) = gossip
             .announce_generation(
@@ -70,6 +73,70 @@ async fn announce_scopes(gossip: &hoike_gossip::GossipNode, bytes: &[u8], base: 
             .await
         {
             tracing::warn!(error = %e, epoch = scope.epoch, "gossip announce failed");
+        }
+    }
+}
+
+/// Pick up delta files delivered beside the bundles (`<label>.delta.ahu`)
+/// and install what they stand for. Called from the directory poll of a
+/// serving node, before it re-reads the bundles. A delta for a generation
+/// this node does not hold is counted and otherwise ignored.
+pub fn follow_delta_files(state: &AppState) {
+    for found in state.responder.follow_delta_files() {
+        record_delta_outcome(
+            &found.label,
+            "file",
+            &found.path.display().to_string(),
+            &found.outcome,
+        );
+    }
+}
+
+/// Count and log what became of one delta. `true`: it was installed.
+pub(crate) fn record_delta_outcome(
+    label: &str,
+    via: &'static str,
+    from: &str,
+    outcome: &hoike_core::error::Result<hoike_core::DeltaOutcome>,
+) -> bool {
+    match outcome {
+        Ok(hoike_core::DeltaOutcome::Installed(result)) => {
+            obs::record_bundle_delta(label, "applied");
+            obs::audit!(
+                event = "bundle_delta_applied",
+                ca = label,
+                via,
+                from,
+                "installed the generation a delta stands for"
+            );
+            if let Some(warning) = &result.publication_warning {
+                tracing::warn!(ca = label, "{warning}");
+            }
+            true
+        }
+        Ok(hoike_core::DeltaOutcome::NotApplicable(why)) => {
+            obs::record_bundle_delta(label, why.as_str());
+            tracing::info!(
+                ca = label,
+                via,
+                from,
+                reason = why.as_str(),
+                "a delta does not apply to the generation held; waiting for a full bundle"
+            );
+            false
+        }
+        Err(error) => {
+            obs::record_bundle_delta(label, "rejected");
+            obs::record_bundle_load_failure(label, obs::load_failure_reason(error));
+            obs::audit!(
+                event = "bundle_delta_rejected",
+                ca = label,
+                via,
+                from,
+                error = %error,
+                "a delta was refused; serving the generation already held"
+            );
+            false
         }
     }
 }
@@ -273,7 +340,8 @@ pub fn build_router(state: AppState) -> Router {
             .route(
                 "/.well-known/ahu/by-digest/{digest}",
                 get(publish::by_digest),
-            );
+            )
+            .route("/.well-known/ahu/delta/{digest}", get(publish::delta));
     }
     let mut app = app
         .route("/{*path}", get(handlers::handle_get))

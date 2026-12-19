@@ -105,7 +105,17 @@ implemented = "0.2.0"
 qualified = "no"
 evidence = ["crates/ahu/src/ops.rs (unit tests)"]
 tracking = 17
-notes = "Reader side only. Nothing hoike produces is a delta, and the server refuses to serve one."
+notes = "Offline tooling. The server never serves a delta; see Delta generations for the ones it produces and applies."
+
+[[capability]]
+id = "signer.delta-generations"
+area = "Bundles"
+title = "Delta generations on urgent revocation (`urgent_revocation = \"delta\"`)"
+implemented = "main"
+qualified = "no"
+evidence = ["crates/hoike-cli/tests/delta_generations.rs", "crates/hoike-core/tests/installation.rs", "crates/ahu/src/ops.rs (unit tests)"]
+tracking = 17
+notes = "Off by default. Urgent passes only; one delta per generation, no chains; an edge rebuilds and admits the full bundle. Processes on loopback with a 300-certificate bundle."
 
 [[capability]]
 id = "admission.anti-rollback"

@@ -78,6 +78,98 @@ pub async fn by_digest(
     send(found, &headers, true).await
 }
 
+/// URL fragment an announcing node adds to a bundle's URL when it also
+/// holds a delta that produces the bundle: `#delta-from=<base manifest
+/// SHA-256 hex>`. A fragment is never sent to a server, so a node that does
+/// not know it fetches the bundle as before.
+const DELTA_HINT: &str = "delta-from=";
+
+/// The delta this node holds that produces the bundle with manifest digest
+/// `target`: the file beside a CA's bundle, when it is that delta.
+fn held_delta(config: &hoike_core::Config, target: &[u8; 32]) -> Option<(ahu::DeltaLink, Vec<u8>)> {
+    config.ca.iter().find_map(|ca| {
+        let path = config.delta_destination(&ca.label).ok()?;
+        let bytes = std::fs::read(path).ok()?;
+        let link = ahu::delta_link(&ahu::Bundle::from_bytes(&bytes).ok()?).ok()??;
+        (link.target == *target).then_some((link, bytes))
+    })
+}
+
+/// The URL this node announces for a bundle it holds: the by-digest URL,
+/// marked with the base of the delta it can also serve for it, if any.
+pub fn offer_url(config: &hoike_core::Config, base: &str, manifest_digest: &[u8; 32]) -> String {
+    let url = by_digest_url(base, manifest_digest);
+    match held_delta(config, manifest_digest) {
+        Some((link, _)) => format!("{url}#{DELTA_HINT}{}", hex::encode(link.base)),
+        None => url,
+    }
+}
+
+/// Where to fetch the delta for an announced bundle, for a node that holds
+/// the generation with manifest digest `held`. `None` unless the announcing
+/// node said it has a delta from exactly that generation.
+pub fn delta_url_for(announced_url: &str, held: &[u8; 32]) -> Option<String> {
+    let (url, fragment) = announced_url.split_once('#')?;
+    if fragment.strip_prefix(DELTA_HINT)? != hex::encode(held) {
+        return None;
+    }
+    let marker = format!("{WELL_KNOWN_PREFIX}/by-digest/");
+    let at = url.rfind(&marker)?;
+    Some(format!(
+        "{}{WELL_KNOWN_PREFIX}/delta/{}",
+        &url[..at],
+        &url[at + marker.len()..]
+    ))
+}
+
+/// `GET /.well-known/ahu/delta/<hex>`: the delta this node holds that
+/// produces the bundle with that manifest digest — the file beside a CA's
+/// bundle, `<label>.delta.ahu`, when it is that delta. A signer has one
+/// after a delta pass, and a node that installed a generation from a delta
+/// keeps the delta it used. Anything else is 404, and the caller fetches the
+/// full bundle.
+pub async fn delta(State(state): State<AppState>, Path(digest): Path<String>) -> Response {
+    if digest.len() != 64 {
+        return plain(StatusCode::NOT_FOUND, "not_found", "not found\n");
+    }
+    let Ok(_permit) = TRANSFERS.try_acquire() else {
+        crate::obs::record_bundle_publish("busy");
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(header::RETRY_AFTER, "5")],
+            "too many bundle transfers in progress\n",
+        )
+            .into_response();
+    };
+    let config = state.admin.config.clone();
+    let Some(target) = hex::decode(&digest)
+        .ok()
+        .and_then(|d| <[u8; 32]>::try_from(d.as_slice()).ok())
+    else {
+        return plain(StatusCode::NOT_FOUND, "not_found", "not found\n");
+    };
+    let found = tokio::task::spawn_blocking(move || held_delta(&config, &target))
+        .await
+        .ok()
+        .flatten()
+        .map(|(_, bytes)| bytes);
+    match found {
+        Some(bytes) => {
+            crate::obs::record_bundle_publish("delta");
+            (
+                StatusCode::OK,
+                [
+                    (header::CONTENT_TYPE, MEDIA_TYPE),
+                    (header::CACHE_CONTROL, "public, max-age=86400, immutable"),
+                ],
+                bytes,
+            )
+                .into_response()
+        }
+        None => plain(StatusCode::NOT_FOUND, "not_found", "not found\n"),
+    }
+}
+
 /// `bytes=a-b`, `bytes=a-` or `bytes=-n` over a body of `len` bytes, as an
 /// inclusive range. `None`: the header is absent or not a single byte range,
 /// and the whole body is sent. `Some(Err(()))`: it cannot be satisfied.
@@ -218,5 +310,25 @@ mod tests {
                 "ab".repeat(32)
             )
         );
+    }
+    #[test]
+    fn a_delta_is_asked_for_only_when_announced_for_the_held_generation() {
+        let (held, other) = ([0x11u8; 32], [0x22u8; 32]);
+        let bundle = by_digest_url("https://ocsp-1.example", &[0x33; 32]);
+        let hinted = format!("{bundle}#{DELTA_HINT}{}", hex::encode(held));
+        assert_eq!(
+            delta_url_for(&hinted, &held).unwrap(),
+            format!(
+                "https://ocsp-1.example{WELL_KNOWN_PREFIX}/delta/{}",
+                hex::encode([0x33u8; 32])
+            )
+        );
+        // No hint, a hint for another generation, or some other fragment.
+        assert_eq!(delta_url_for(&bundle, &held), None);
+        assert_eq!(delta_url_for(&hinted, &other), None);
+        assert_eq!(delta_url_for(&format!("{bundle}#top"), &held), None);
+        // Not a by-digest URL.
+        let odd = format!("https://ocsp-1.example/x#{DELTA_HINT}{}", hex::encode(held));
+        assert_eq!(delta_url_for(&odd, &held), None);
     }
 }

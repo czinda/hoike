@@ -649,11 +649,14 @@ pub struct CaConfig {
     /// `0` (default) disables pruning.
     #[serde(default)]
     pub archive_cutoff_secs: u64,
-    /// When true (default), the signer produces an off-cycle bundle immediately
-    /// upon detecting a newly revoked certificate, instead of waiting for the
-    /// next `batch_interval`.
-    #[serde(default = "default_urgent_revocation")]
-    pub urgent_revocation: bool,
+    /// What the signer does between scheduled passes when it sees a newly
+    /// revoked certificate: `true` or `"full"` (default) signs a whole
+    /// off-cycle generation; `"delta"` signs only the newly revoked
+    /// certificates, keeps every other response of the current generation,
+    /// and also writes `<label>.delta.ahu`; `false` waits for the next
+    /// `batch_interval`.
+    #[serde(default)]
+    pub urgent_revocation: UrgentRevocation,
     /// DER bytes of the issuer DN (for CertID computation in signer mode).
     /// Base64-encoded in config, decoded on load.
     pub issuer_name_der_b64: Option<String>,
@@ -1053,8 +1056,65 @@ fn default_certid_compat() -> String {
 fn default_max_age_fraction() -> f64 {
     0.5
 }
-fn default_urgent_revocation() -> bool {
-    true
+/// `[[ca]] urgent_revocation`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UrgentRevocation {
+    /// `false`: no off-cycle generation.
+    Off,
+    /// `true` or `"full"`: a whole off-cycle generation.
+    #[default]
+    Full,
+    /// `"delta"`: an off-cycle generation that re-signs only what changed,
+    /// published as a full bundle and as a delta.
+    Delta,
+}
+
+impl UrgentRevocation {
+    /// Whether the signer watches for new revocations between passes.
+    pub fn enabled(self) -> bool {
+        self != UrgentRevocation::Off
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            UrgentRevocation::Off => "false",
+            UrgentRevocation::Full => "full",
+            UrgentRevocation::Delta => "delta",
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for UrgentRevocation {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl serde::de::Visitor<'_> for Visitor {
+            type Value = UrgentRevocation;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("true, false, \"full\" or \"delta\"")
+            }
+
+            fn visit_bool<E: serde::de::Error>(self, value: bool) -> Result<Self::Value, E> {
+                Ok(if value {
+                    UrgentRevocation::Full
+                } else {
+                    UrgentRevocation::Off
+                })
+            }
+
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                match value {
+                    "full" => Ok(UrgentRevocation::Full),
+                    "delta" => Ok(UrgentRevocation::Delta),
+                    other => Err(E::custom(format!(
+                        "invalid urgent_revocation \"{other}\" — expected true, false, \
+                         \"full\" or \"delta\""
+                    ))),
+                }
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
 }
 
 impl Config {
@@ -1077,6 +1137,12 @@ impl Config {
     /// file-name components, and a destination shared with another
     /// configured CA label: replacing it would ambiguously serve multiple
     /// labels from one file.
+    /// Where a delta for `label` is published and looked for: beside the
+    /// bundle, `<label>.delta.ahu` for a default destination.
+    pub fn delta_destination(&self, label: &str) -> crate::error::Result<std::path::PathBuf> {
+        Ok(self.bundle_destination(label)?.with_extension("delta.ahu"))
+    }
+
     pub fn bundle_destination(&self, label: &str) -> crate::error::Result<std::path::PathBuf> {
         if self.ca.is_empty() {
             return Err(crate::error::CoreError::Config(

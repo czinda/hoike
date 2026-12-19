@@ -6,6 +6,47 @@
 - **Decide together with:** [C5](C5-gossip-pull-on-announce.md) — both serve distribution
 - **Verified at:** `d7dd932`
 
+## Progress
+
+**Built 2026-12-19, for urgent revocation, in a different shape from the build
+plan below.** The plan had the signer run a full pass and diff it against the
+previous generation, and the edge apply the delta and serve the result under a
+new "the delta is sealed, so its output is trusted" rule. Two things were wrong
+with that:
+
+- a full pass re-signs every response, so every record differs and the delta is
+  as large as the bundle;
+- an edge-materialised bundle would have a manifest no signer sealed, which
+  needs a second admission rule and gives every node a different manifest
+  digest — breaking by-digest URLs, fork detection and generation chaining.
+
+What was built instead:
+
+- **Signer** — the urgent pass signs only the newly revoked certificates
+  (`orchestrate::sign_ca_scope_delta`), lays them over the committed generation
+  (`ahu::overlay`) to make the next full bundle, seals it, and writes the delta
+  between the two (`ahu::build_delta`).
+- **Format** — the delta carries the target bundle's manifest and seal
+  (`ahu-format-spec.md` §4.1). `ahu::materialize` rebuilds the target byte for
+  byte or fails.
+- **Edge** — rebuilds the target and admits it through the unchanged
+  `install_into`. No new trust rule; the same digest on every node.
+- **Transport** — `/.well-known/ahu/delta/<digest>`, fetched by
+  pull-on-announce when the announced URL names the node's held generation as
+  the delta's base (a URL fragment; the gossip message is unchanged); a file in the bundle directory; `hoike import`.
+- No chains: each delta is from the generation before it, so `max_chain` and
+  chain policy are not needed. A node that missed a generation takes the full
+  bundle.
+
+Not built, and still open on the issue: deltas for scheduled passes,
+`changes_since` in the sources (the source is still read in full), spec test
+vectors for a delta (§8), any measurement on a large bundle or a real network.
+
+Evidence: `crates/hoike-cli/tests/delta_generations.rs`,
+`crates/hoike-core/tests/installation.rs`
+(`a_running_responder_follows_a_delta_file`), `crates/hoike-core/src/install.rs`
+and `crates/ahu/src/ops.rs` unit tests.
+
 ## What exists
 
 | Piece | State |
@@ -42,7 +83,7 @@ edge-side materialise* — which keeps the serving profile unchanged, and only
 after C5's decision. If C5 is retired, retire this too and keep `ahu apply` as
 an offline tool.
 
-## Build plan — "materialise before serving"
+## Build plan — "materialise before serving" (superseded by Progress above)
 
 The key simplification: **the edge never serves from a delta.** It applies the
 delta to its committed full snapshot with the existing `apply_sealed`, and

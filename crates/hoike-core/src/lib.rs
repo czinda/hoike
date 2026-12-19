@@ -11,13 +11,14 @@ pub mod storage;
 
 pub use config::Config;
 pub use error::CoreError;
-pub use install::{InstallResult, install_bundle};
+pub use install::{DeltaMismatch, DeltaOutcome, InstallResult, install_bundle, install_delta};
 pub use request::{
     NonceAction, ParsedCertId, ParsedRequest, decode_get_path, parse_ocsp_request, validate_nonce,
 };
 pub use response::*;
 pub use router::{
-    CommittedBundle, LookupResult, MissScope, Resolution, ResponderState, ScopeDetail,
+    CommittedBundle, DeltaFileResult, LookupResult, MissScope, Resolution, ResponderState,
+    ScopeDetail,
 };
 pub use state::StateStore;
 pub use storage::{StateDirectoryLock, WRITER_LOCK_FILE};

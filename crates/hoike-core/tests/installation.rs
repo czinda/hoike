@@ -655,3 +655,62 @@ fn install_requires_an_initialized_state_directory() {
         "nothing may be published without committed state"
     );
 }
+
+/// C1: a running responder finds a delta beside its bundle, installs the
+/// bundle it stands for and serves it; a delta for some other generation is
+/// looked at once and left alone.
+#[test]
+fn a_running_responder_follows_a_delta_file() {
+    use hoike_core::{DeltaMismatch, DeltaOutcome};
+    let fixture = Fixture::new();
+    let config = fixture.config("[[ca]]\nlabel = 'a'\n");
+    fixture.init_state(&config);
+    let one = fixture.trusted("p", 1, None, IKH_A);
+    let two = fixture.trusted("p", 2, None, IKH_A);
+    let three = fixture.trusted("p", 3, None, IKH_A);
+    fixture.install(&config, "a", &one).unwrap();
+    let delta = |from: &[u8], to: &[u8]| {
+        ahu::build_delta(
+            &Bundle::from_bytes(from).unwrap(),
+            &Bundle::from_bytes(to).unwrap(),
+            |m| {
+                hoike_sign::create_cms_seal(
+                    m,
+                    &hoike_sign::SealKey::EcdsaP256(fixture.key.clone()),
+                    &fixture.cert,
+                )
+                .map_err(|e| ahu::AhuError::SealInvalid(e.to_string()))
+            },
+        )
+        .unwrap()
+    };
+
+    let guard = Arc::new(StateDirectoryLock::acquire(&config.storage.state_db).unwrap());
+    let responder = ResponderState::load(config.clone(), guard).unwrap();
+    let epoch = || responder.bundle_scopes()[0].epoch;
+    let path = config.delta_destination("a").unwrap();
+    assert!(responder.follow_delta_files().is_empty());
+
+    // A delta for a generation this node does not hold.
+    std::fs::write(&path, delta(&two, &three)).unwrap();
+    let results = responder.follow_delta_files();
+    assert!(matches!(
+        results[0].outcome,
+        Ok(DeltaOutcome::NotApplicable(DeltaMismatch::OtherBase))
+    ));
+    assert_eq!(epoch(), 1);
+    // The same file is not read again.
+    assert!(responder.follow_delta_files().is_empty());
+
+    // The delta for the generation it holds.
+    std::fs::write(&path, delta(&one, &two)).unwrap();
+    let results = responder.follow_delta_files();
+    assert!(
+        matches!(results[0].outcome, Ok(DeltaOutcome::Installed(_))),
+        "{:?}",
+        results[0].outcome
+    );
+    assert_eq!(epoch(), 2);
+    assert_eq!(std::fs::read(destination(&config, "a")).unwrap(), two);
+    assert!(responder.follow_delta_files().is_empty());
+}

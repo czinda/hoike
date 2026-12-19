@@ -229,6 +229,26 @@ cargo run --bin hoike -- query --url http://localhost:2560 --serial 0A --issuer-
   there is no admission path of its own and none may be added. Active signers never
   pull (`may_pull`); a standby installs under `ctx.sources`. The gossip consumer in
   `hoike-cli/src/main.rs` hands every message to `PullHandle::notify`.
+- **Delta generations (C1)**: off by default; `[[ca]] urgent_revocation = "delta"`
+  (`hoike_core::config::UrgentRevocation`, closed enum — `enabled()`, never a bool).
+  A delta is a *transport encoding of a full bundle*, never served: it carries the
+  changed records plus the target bundle's manifest and seal in manifest extensions
+  (`ahu::ops::EXT_TARGET_MANIFEST` / `EXT_TARGET_SEAL`, spec §4.1), and
+  `ahu::materialize(base, delta)` rebuilds the target byte for byte or fails.
+  `hoike_core::install_delta` / `ResponderState::install_delta` materialize against the
+  committed generation and then call `install_into` — admission is unchanged and no
+  delta-specific trust rule may be added. `DeltaOutcome::NotApplicable` (other base, no
+  base, already held) is not an error. The signer side is
+  `orchestrate::sign_ca_scope_delta`: sign only the newly revoked serials into a patch,
+  `ahu::overlay` it on the committed generation (same responder, base still valid,
+  window clamped to the base's), `ahu::build_delta`; `Ok(None)` or an error means the
+  urgent pass signs a whole generation. Files: `<label>.ahu` and
+  `Config::delta_destination` (`<label>.delta.ahu`, bundle directory, not state path).
+  Edges pick deltas up in `hoike_server::follow_delta_files` (reload poll),
+  `pull::pull_delta` (`/.well-known/ahu/delta/{digest}`, tried before the full bundle
+  only when the announced URL carries `#delta-from=<the held digest>` —
+  `publish::offer_url` / `delta_url_for`; the gossip message format is unchanged)
+  and `hoike import`. `tests/delta_generations.rs` runs it across processes.
 - **Gossip message authentication (FPT_ITT.1)**: Generation/urgent-revocation broadcasts
   are Ed25519-signed at the JSON payload boundary and verified on receive
   (`hoike-gossip/src/crypto.rs`, `broadcast.rs::receive_item`); forged/unsigned messages
@@ -309,8 +329,13 @@ cargo run --bin hoike -- query --url http://localhost:2560 --serial 0A --issuer-
 - **Signer election / lease / fencing (C4 phase B)**: none. Active/standby is manual
   (runbook §5); nothing proves the old signer is stopped, and no token reaches the
   edge. The lease on the SQL backends is the planned next step.
+- **Delta remainder**: urgent passes only — scheduled and on-demand passes sign whole
+  generations and `hoike sign` has no `--delta`; one delta per generation, no chains,
+  no `max_chain`; `RevocationSource::changes_since` still has no caller (the source is
+  read in full each poll); a delta generation expires with its base and does not drop
+  released holds; nothing measured at scale or across hosts.
 - **Pull-on-announce remainder**: a node's first bundle is never pulled (no bundle, no
-  start); full bundles only; no `catalog.json` — anti-entropy is the repeated
+  start); no `catalog.json` — anti-entropy is the repeated
   announcement; the download is in memory; no per-client rate limit on the route; the
   TLS fetch (`ca_cert`), a real network and `deploy/compose` are untested.
 - **SQL mirror TLS remainder**: the MariaDB client cannot be limited to the pinned CA

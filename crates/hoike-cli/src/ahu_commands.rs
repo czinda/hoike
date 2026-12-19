@@ -44,6 +44,14 @@ pub fn inspect(path: &Path) -> Result<()> {
     if let Some(base) = &m.continuity.base_manifest_digest {
         println!("  base_manifest_digest: {}", hex::encode(base));
     }
+    if m.bundle_type == BundleType::Delta {
+        if let Ok(Some(link)) = ahu::delta_link(&bundle) {
+            println!(
+                "  produces manifest:    {} (carried with its seal)",
+                hex::encode(link.target)
+            );
+        }
+    }
 
     println!("\n── CA Scopes ({}) ──", m.ca_scopes.len());
     for (i, scope) in m.ca_scopes.iter().enumerate() {
@@ -453,6 +461,25 @@ pub fn apply(
         let delta = Bundle::from_file(delta_path)?;
         ahu::verify_structure(&delta)?;
         deltas.push(delta);
+    }
+
+    // A delta that carries the manifest and seal of the bundle it produces
+    // needs no key here: applying it gives back that bundle itself, under
+    // its producer's seal, or fails.
+    if seal_key_path.is_none() && deltas.len() == 1 {
+        if let Some(link) = ahu::delta_link(&deltas[0])? {
+            let bytes = ahu::materialize(&base, &deltas[0])?;
+            hoike_sign::orchestrate::write_bundle_atomic(output_path, &bytes)
+                .map_err(std::io::Error::other)?;
+            println!(
+                "\nWrote the bundle the delta names: {} ({} bytes, manifest {})\n\
+                 It carries its producer's seal; the destination admits it like any other bundle.",
+                output_path.display(),
+                bytes.len(),
+                hex::encode(link.target)
+            );
+            return Ok(());
+        }
     }
 
     let result = if let (Some(key_path), Some(cert_path)) = (seal_key_path, seal_cert_path) {

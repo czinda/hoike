@@ -311,7 +311,7 @@ distinct ephemeral seal pair for testing only. See
 | `ahu verify FILE --structure-only` | Check structure and digests without authenticating the bundle |
 | `ahu extract FILE --certid HEX` | Extract a single response by entry key |
 | `ahu diff A B` | Show differences between two generations |
-| `ahu apply BASE DELTAS... -o OUT` | Apply delta bundles to a base, producing a materialized full bundle (`--seal-key`/`--seal-cert`/`--seal-alg` with `--input-signer-pin` to seal it) |
+| `ahu apply BASE DELTAS... -o OUT` | Apply delta bundles to a base, producing a materialized full bundle. A single delta that names its target gives back the producer's sealed bundle; otherwise `--seal-key`/`--seal-cert`/`--seal-alg` with `--input-signer-pin` seal the output |
 
 Verification requires an explicit mode. Bare `ahu verify FILE` fails; it does not
 discover configuration. `--structure-only` conflicts with `--config` and
@@ -437,6 +437,56 @@ reports the effective mode and its unsigned-acceptance posture using the same
 policy loading. Unreachable gossip peers (a partition) only degrade gossip;
 OCSP serving continues independently.
 
+#### Delta generations
+
+With `urgent_revocation = "delta"` on a `[[ca]]`, a signer that sees a new
+revocation between scheduled passes signs **only the newly revoked
+certificates**, keeps every other response of the generation it holds, and
+publishes the result twice: as an ordinary sealed full bundle at the next
+epoch (`<label>.ahu`), and as a delta from the previous generation
+(`<label>.delta.ahu` beside it). `urgent_revocation = true` (or `"full"`, the
+default) still signs a whole generation; `false` turns the check off.
+
+The delta is a way to *carry* the new bundle, not something a node serves. It
+holds the changed records plus the new bundle's manifest and seal. A node that
+holds the previous generation rebuilds the new bundle from the two — byte for
+byte the file the signer wrote, or the attempt fails — and admits it like any
+other bundle: same seal check, same anti-rollback, same manifest digest
+everywhere. There is no second trust rule and nothing new to configure on an
+edge. A delta reaches a node three ways:
+
+- **pull-on-announce** — a node that holds a delta for the bundle it
+  announces says so, with the delta's base, in the announced URL
+  (`…/by-digest/<digest>#delta-from=<base digest>`). A pulling node that holds
+  exactly that base fetches
+  `GET /.well-known/ahu/delta/<manifest SHA-256 hex>` instead, and falls back
+  to the full bundle if that fails. A node that installed a generation from a
+  delta keeps the delta and offers it on;
+- **a file** — `<label>.delta.ahu` copied into the bundle directory is picked
+  up by the reload poll;
+- **`hoike import --bundle <label>.delta.ahu`** on a stopped node.
+  `ahu apply BASE DELTA -o OUT` rebuilds the bundle without installing it.
+
+A delta applies only to the generation immediately before it. A node that
+holds anything else ignores it and needs the full bundle, which is always
+published alongside.
+
+What a delta generation is not: its kept responses are not re-signed, so it
+**expires when the generation it was built on does**, and it does not drop a
+certificate the CRL has since released from hold — the next scheduled pass
+does both. It is `partial` if the generation before it was. The signer falls
+back to a whole generation when it holds no generation of its own to build
+on, when that one has under five minutes left, or when the responder
+certificate or algorithm changed. Scheduled and on-demand passes always sign
+whole generations.
+
+`hoike_bundle_delta_total{ca,result}` counts what a node did with each delta
+it saw (`applied`, `already_held`, `other_base`, `no_base`, `rejected`); audit
+events `bundle_delta_materialized`, `bundle_delta_applied` and
+`bundle_delta_rejected`; the signer's `signer_generation` event carries
+`form` (`full` or `delta`), `bundle_bytes` and `delta_bytes`. The signer looks
+for new revocations every 300 seconds (`HOIKE_URGENT_POLL_SECS`).
+
 #### Bundle distribution over gossip (pull-on-announce)
 
 A node with `server.publish_bundles = true` serves the bundles it holds on the
@@ -487,11 +537,14 @@ Admission accepts only the supported serving profile: full, uncompressed
 bundles. The ahu format can *represent* deltas, tombstones, Zstd compression,
 and delta chains, but the responder implements no runtime delta overlays or
 decompression, so admission rejects those profiles before any durable state
-changes — including startup, hot reload, `hoike check`, and `hoike import`.
-A correctly sealed delta or compressed bundle is still inspectable with
-`ahu verify --config`; to serve one, materialize it into a full, uncompressed
-bundle first with `ahu apply` (an authenticated, resealed output must still
-satisfy predecessor continuity against the actual destination). The obsolete
+changes — including startup, hot reload and `hoike check`. A delta is never
+served. One that names the bundle it produces (see
+[Delta generations](#delta-generations)) is turned back into that full bundle
+first, and the full bundle is what admission sees. Any other delta, and any
+compressed bundle, is still inspectable with `ahu verify --config`; to serve
+one, materialize it into a full, uncompressed bundle with `ahu apply` (an
+authenticated, resealed output must still satisfy predecessor continuity
+against the actual destination). The obsolete
 `storage.max_chain` setting was removed: accepting a chain-limit promise that
 was never implemented is misleading. Configurations that still set it fail to
 parse with an unknown-field error; remove the line when upgrading.
@@ -982,7 +1035,8 @@ are in [`docs/delivery-plans/`](docs/delivery-plans/README.md).
 | Bundles | `ahu` bundle format: read, write, verify, inspect | 0.2.0 | **Partly** | Golden vectors pin the wire form. No second implementation of the format exists. Evidence: `testdata/wire-profile-0.1/`; `crates/ahu/tests/`. |  |
 | Bundles | CMS seal, ECDSA P-256 | 0.2.0 | **Partly** | Verified across the 0.3.0 release and 0.3.2 in both directions. Evidence: `testdata/wire-profile-0.1/`; CI: enclave. |  |
 | Bundles | CMS seal, ML-DSA-44/65/87 and RSA | 0.3.2 | **Partly** | File keys only; no seal key on a PKCS#11 token. Evidence: testdata/wire-profile-0.1/ (seals made by OpenSSL); CI: pqc. | [#30](https://github.com/czinda/hoike/issues/30) |
-| Bundles | Delta bundles: `ahu apply`, `ahu diff` | 0.2.0 | **No** | Reader side only. Nothing hoike produces is a delta, and the server refuses to serve one. Evidence: crates/ahu/src/ops.rs (unit tests). | [#17](https://github.com/czinda/hoike/issues/17) |
+| Bundles | Delta bundles: `ahu apply`, `ahu diff` | 0.2.0 | **No** | Offline tooling. The server never serves a delta; see Delta generations for the ones it produces and applies. Evidence: crates/ahu/src/ops.rs (unit tests). | [#17](https://github.com/czinda/hoike/issues/17) |
+| Bundles | Delta generations on urgent revocation (`urgent_revocation = "delta"`) | main | **No** | Off by default. Urgent passes only; one delta per generation, no chains; an edge rebuilds and admits the full bundle. Processes on loopback with a 300-certificate bundle. Evidence: `crates/hoike-cli/tests/delta_generations.rs`; `crates/hoike-core/tests/installation.rs`; crates/ahu/src/ops.rs (unit tests). | [#17](https://github.com/czinda/hoike/issues/17) |
 | Bundles | Fail-closed admission, anti-rollback state, enclave import | 0.2.0 | **Partly** | The process is killed at every step of an installation, and every state a power cut could leave under a strict POSIX model is checked. No run on a real block layer; the signer's write path and the SQL mirror are not covered. Evidence: `crates/hoike-core/tests/anti_rollback.rs`; `crates/hoike-core/tests/installation.rs`; `crates/hoike-cli/tests/crash_points.rs`; `crates/hoike-cli/tests/power_loss.rs`; `docs/qualification/durability.md`; CI: enclave; CI: platform; CI: durability. | [#27](https://github.com/czinda/hoike/issues/27) |
 | Signing | File keys: ECDSA P-256/P-384/P-521, RSA PKCS#1 and PSS | 0.3.1 | **Partly** | OpenSSL verifies every algorithm. P-256 alone since 0.2.0. Evidence: `crates/hoike-sign/tests/crypto_agility.rs`; CI: test. |  |
 | Signing | File keys: ML-DSA-44/65/87 | 0.2.0 | **Partly** | Responses verified by OpenSSL 3.5, Bouncy Castle 1.87, Go 1.27 and Python cryptography 51, from response files. Not NSS, GnuTLS, a Dogtag ML-DSA CA or any client over HTTP. Key files in OpenSSL's default encoding load from 0.3.2, not in 0.3.1 or earlier. Evidence: `crates/hoike-sign/tests/crypto_agility.rs`; `docs/qualification/pqc-verifiers.md`; CI: pqc. | [#29](https://github.com/czinda/hoike/issues/29) |
@@ -1011,7 +1065,7 @@ are in [`docs/delivery-plans/`](docs/delivery-plans/README.md).
 | Delivery | RPM spec | 0.3.0 | **No** | Targets RHEL 10 and later; RHEL 9 is not supported. Never built or installed. | [#15](https://github.com/czinda/hoike/issues/15) |
 | Delivery | NIAP, FIPS 140-3, STIG | — | **No** | Engineering self-assessments. hoike holds no certification or validation. Evidence: docs/security-target/ (self-assessment); `docs/niap-ppca-gap-matrix.md`. | [#33](https://github.com/czinda/hoike/issues/33) |
 
-36 capabilities: 2 qualified, 22 partly, 12 not.
+37 capabilities: 2 qualified, 22 partly, 13 not.
 
 <!-- status:end -->
 
@@ -1026,7 +1080,7 @@ changes, regression evidence, migration requirements, and remaining release gate
 |--|-------|--------|
 | **M0** | `ahu` crate: read, write, verify, CLI | Yes |
 | **M1** | Single-CA edge server: GET/POST, RFC 9919 headers | Yes |
-| **M2** | Signer tier: CRL adapter, ECDSA/ML-DSA signing, batch production | Yes — full generations only; delta production is not implemented |
+| **M2** | Signer tier: CRL adapter, ECDSA/ML-DSA signing, batch production | Yes — full generations; a delta only for an urgent revocation (`urgent_revocation = "delta"`) |
 | **M3** | Multi-CA routing, nonce policies (ignore/forward/live), combined mode | Yes |
 | **M4** | Gossip (SWIM/foca), enclave import, anti-rollback persistence | Yes |
 | **M5** | ML-DSA-44/65/87, batching benchmarks, RFC 9919/9654 conformance suite | Yes — the batching benchmark exists as an example; no bucket-size config and no published curve |
@@ -1085,12 +1139,16 @@ changes, regression evidence, migration requirements, and remaining release gate
   (`docs/qualification/389ds.md`). A directory populated by a real Dogtag CA,
   repositories of 10⁵–10⁶ records, a connection cut mid-refresh and a
   directory restored from backup are untested.
-- **Delta bundles are read-only — nothing here produces one** — the `ahu`
-  format defines deltas and `ahu apply` materializes them, but no hoike code
-  path emits a delta bundle: `hoike sign` has no `--delta`, and
-  `urgent_revocation` triggers an off-cycle *full* generation plus a gossip
-  notice. The design's `[--full|--delta]` CLI and "full and delta generations"
-  milestone describe an intent, not shipped behaviour.
+- **Delta generations are for urgent revocation only** — a signer with
+  `urgent_revocation = "delta"` produces a delta beside the full bundle when a
+  revocation appears between passes; scheduled and on-demand passes do not,
+  and `hoike sign` has no `--delta`. Each delta applies to the one generation
+  before it: there are no chains, and a node that missed a generation needs
+  the full bundle. A delta generation expires with the generation it was built
+  on. The source is still read in full on every poll
+  (`RevocationSource::changes_since` has no caller), so a delta saves signing
+  and transfer, not the directory or CRL read. Tested between processes on one
+  host; no large bundle and no real network.
 - **No signer election** — one active signer per CA is an operational
   convention. There is no lease, fencing token or automatic failover; the
   `.writer.lock` below bounds writers on one host only. What exists is a
@@ -1113,12 +1171,14 @@ changes, regression evidence, migration requirements, and remaining release gate
 - **Revocation source adapters** — CRL file and 389 DS (syncrepl/changelog/
   timestamp/fullpoll) only. The Dogtag/RHCS REST, akamu and generic SQL
   adapters named in the design are not implemented.
-- **Serving profile** — only full, uncompressed bundles are admitted. Deltas,
-  tombstones, Zstd compression, and nonempty delta-chain metadata are ahu
-  *format* features the serving path rejects at admission; runtime delta
-  overlays and decompression are not implemented. Materialize deltas offline
-  with `ahu apply` first.
-- **Delta apply output** — unsigned intermediate by default; authenticate inputs and
+- **Serving profile** — only full, uncompressed bundles are admitted and
+  served. A delta that names its target is rebuilt into that full bundle
+  before admission; tombstones in a served bundle, Zstd compression and delta
+  chains are ahu *format* features with no serving support, and decompression
+  is not implemented.
+- **Delta apply output** — `ahu apply` on a delta that names its target gives
+  back the producer's sealed bundle. On any other delta the output is an
+  unsigned intermediate by default; authenticate inputs and
   use an authorized real CMS sealing callback before trusted installation.
 - **Multi-CertID requests** — by design, one `CertID` per request (RFC 9919
   single-Request profile; a pre-signed answer cannot cover several).

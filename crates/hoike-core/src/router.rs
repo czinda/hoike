@@ -176,6 +176,17 @@ pub struct ResponderState {
     /// entire purpose.
     #[allow(dead_code)]
     writer_guard: Arc<StateDirectoryLock>,
+    /// The delta file last examined for each CA, by size and modification
+    /// time, so that a poll does not parse the same file again.
+    delta_files_seen: Mutex<HashMap<String, (u64, std::time::SystemTime)>>,
+}
+
+/// A delta file found beside a CA's bundle, and what was done with it.
+#[derive(Debug)]
+pub struct DeltaFileResult {
+    pub label: String,
+    pub path: std::path::PathBuf,
+    pub outcome: Result<crate::install::DeltaOutcome>,
 }
 
 impl ResponderState {
@@ -249,6 +260,7 @@ impl ResponderState {
                         config,
                         state_store: Mutex::new(state_store),
                         writer_guard: guard,
+                        delta_files_seen: Mutex::new(HashMap::new()),
                     });
                 }
                 for ca in &mut recovery.ca {
@@ -271,6 +283,7 @@ impl ResponderState {
             config,
             state_store: Mutex::new(state_store),
             writer_guard: guard,
+            delta_files_seen: Mutex::new(HashMap::new()),
         })
     }
 
@@ -430,6 +443,68 @@ impl ResponderState {
         self.scope_map.store(Arc::new(scope_map));
         info!(ca = label, "bundle installed on the running node");
         Ok(result)
+    }
+
+    /// Install the full bundle a delta stands for on this running node.
+    /// See [`crate::install::install_delta`]: the delta must apply to the
+    /// generation this node holds, and what is installed is the rebuilt full
+    /// bundle, through [`Self::install`]'s checks.
+    pub fn install_delta(
+        &self,
+        label: &str,
+        delta_bytes: &[u8],
+    ) -> Result<crate::install::DeltaOutcome> {
+        let mut store = self
+            .state_store
+            .lock()
+            .map_err(|e| CoreError::StateStore(format!("state store lock poisoned: {e}")))?;
+        let outcome =
+            crate::install::install_delta_into(&self.config, label, delta_bytes, &mut store)?;
+        if matches!(outcome, crate::install::DeltaOutcome::Installed(_)) {
+            let scope_map = load_scope_map(&self.config, &mut store)?;
+            self.scope_map.store(Arc::new(scope_map));
+            info!(
+                ca = label,
+                "delta applied and installed on the running node"
+            );
+        }
+        Ok(outcome)
+    }
+
+    /// Look beside each CA's bundle for a delta file (`<label>.delta.ahu`)
+    /// that has not been examined yet, and install what it stands for when
+    /// it applies to the generation this node holds. A delta for another
+    /// generation is left alone: it is not an error, and the node goes on
+    /// serving what it has. Returns one result per file examined.
+    pub fn follow_delta_files(&self) -> Vec<DeltaFileResult> {
+        let mut results = Vec::new();
+        for ca in &self.config.ca {
+            let Ok(path) = self.config.delta_destination(&ca.label) else {
+                continue;
+            };
+            let Ok(meta) = std::fs::metadata(&path) else {
+                continue;
+            };
+            let stamp = (meta.len(), meta.modified().unwrap_or(std::time::UNIX_EPOCH));
+            {
+                let Ok(mut seen) = self.delta_files_seen.lock() else {
+                    continue;
+                };
+                if seen.get(&ca.label) == Some(&stamp) {
+                    continue;
+                }
+                seen.insert(ca.label.clone(), stamp);
+            }
+            let outcome = std::fs::read(&path)
+                .map_err(CoreError::from)
+                .and_then(|bytes| self.install_delta(&ca.label, &bytes));
+            results.push(DeltaFileResult {
+                label: ca.label.clone(),
+                path,
+                outcome,
+            });
+        }
+        results
     }
 
     /// The committed snapshot of every bundle being served, by CA label:

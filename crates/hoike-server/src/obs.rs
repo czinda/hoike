@@ -305,6 +305,14 @@ mod imp {
         metrics::counter!("hoike_bundle_publish_total", "result" => result).increment(1);
     }
 
+    /// A delta this node was offered, by file or over the network.
+    /// `result`: `applied`, `already_held`, `other_base`, `no_base` or
+    /// `rejected`.
+    pub fn record_bundle_delta(ca: &str, result: &'static str) {
+        metrics::counter!("hoike_bundle_delta_total", "ca" => ca.to_string(), "result" => result)
+            .increment(1);
+    }
+
     pub fn record_bundle_load_failure(ca: &str, reason: &'static str) {
         metrics::counter!(
             "hoike_bundle_load_failures_total",
@@ -434,6 +442,8 @@ mod imp {
     pub fn record_bundle_pull(_ca: &str, _result: &'static str, _bytes: u64, _seconds: f64) {}
     #[inline]
     pub fn record_bundle_publish(_result: &'static str) {}
+    #[inline]
+    pub fn record_bundle_delta(_ca: &str, _result: &'static str) {}
     #[inline]
     pub fn record_signer_generation(_ca: &str, _seconds: f64) {}
 
