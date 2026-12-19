@@ -522,9 +522,94 @@ tests:
             exp_annotations:
               summary: "no hoike signer is active"
               description: >-
-                Every signer Prometheus scrapes is in standby or stalled, so no new
-                generation is being produced. If the active signer is down, follow
-                the runbook section "Signer failover" and activate the standby.
+                Every signer Prometheus scrapes is in standby, stalled or without
+                the signer lease, so no new generation is being produced. If the
+                active signer is down, follow the runbook section "Signer
+                failover" and activate the standby.
+
+  # ────────────────────────────────────────────────────────────────
+  - interval: 1m
+    name: a lease database outage, a lease nobody holds, and a lease that flaps
+    input_series:
+      # Two signers. `a` holds the lease for 30 minutes; from then on neither
+      # can renew (three failures a minute each) and `a` stops relying on it.
+      # The database is back at minute 60 and `b` takes the lease.
+      - series: 'hoike_signer_lease_held{instance="a"}'
+        values: '1x30 0x150'
+      - series: 'hoike_signer_lease_held{instance="b"}'
+        values: '0x60 1x30 0 1 0 1 0 1 0x80'
+      - series: 'hoike_signer_lease_renew_failures_total{instance="a"}'
+        values: '0x30 0+3x30 90x120'
+      - series: 'hoike_signer_lease_renew_failures_total{instance="b"}'
+        values: '0x180'
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: HoikeSignerLeaseStoreUnreachable
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: HoikeSignerLeaseNotHeld
+        exp_alerts: []
+      - eval_time: 37m
+        alertname: HoikeSignerLeaseStoreUnreachable
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              instance: a
+            exp_annotations:
+              summary: "a hoike signer cannot reach the lease database"
+              description: >-
+                This signer has `[signer.lease]` and its renewals are failing. A
+                signer that cannot renew stops signing before its lease runs out,
+                and no other signer can take the lease from a database it cannot
+                reach either: while this lasts nothing new is signed. Responses
+                stay valid for `validity_secs`. Check the database, then the
+                `signer_lease_unavailable` audit event and `GET /api/admin/signer`
+                (`lease.store_error`) on this node.
+      # Four minutes without a holder is still a takeover in progress.
+      - eval_time: 34m
+        alertname: HoikeSignerLeaseNotHeld
+        exp_alerts: []
+      - eval_time: 37m
+        alertname: HoikeSignerLeaseNotHeld
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+            exp_annotations:
+              summary: "no hoike signer holds the signer lease"
+              description: >-
+                Signers with `[signer.lease]` are running and none of them holds
+                the lease, so nothing new is being signed. A node that was
+                released (`POST /api/admin/signer/release`) or started with
+                `signer.standby` does not compete until it is activated; a node
+                that cannot reach the lease database cannot take it. See
+                `GET /api/admin/signer` on each signer and the runbook section
+                "Signer lease".
+      # The database is back and `b` holds the lease: both clear.
+      - eval_time: 70m
+        alertname: HoikeSignerLeaseStoreUnreachable
+        exp_alerts: []
+      - eval_time: 70m
+        alertname: HoikeSignerLeaseNotHeld
+        exp_alerts: []
+      # One takeover is not flapping; six changes in six minutes is.
+      - eval_time: 85m
+        alertname: HoikeSignerLeaseFlapping
+        exp_alerts: []
+      - eval_time: 100m
+        alertname: HoikeSignerLeaseFlapping
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              instance: b
+            exp_annotations:
+              summary: "the signer lease keeps changing hands on b"
+              description: >-
+                This signer gained or lost the lease more than four times in 30
+                minutes. Every change of holder is a whole generation, and a
+                holder that keeps losing the lease is not renewing in time: look
+                for a slow or overloaded lease database, a paused or starved
+                signer process, or `ttl_secs` too short for the path to the
+                database.
 
   # ────────────────────────────────────────────────────────────────
   - interval: 1m

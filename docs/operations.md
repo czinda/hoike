@@ -470,8 +470,9 @@ one host only (`docs/delivery-plans/C5-gossip-pull-on-announce.md`).
 
 ### A standby signer
 
-There is no election. One signer per CA is active because you made it so, and
-a second signer host is safe to keep running only as a **standby**:
+Without a signer lease (next but one section) there is no election: one
+signer per CA is active because you made it so, and a second signer host is
+safe to keep running only as a **standby**:
 
 ```toml
 [signer]
@@ -498,14 +499,16 @@ hoike import --bundle /srv/transfer/issuing.ahu --ca issuing --config /etc/hoike
 
 `hoike check` prints the role (`Start: STANDBY`), whether a second signer can
 be detected, and whether generations are chained. `GET /api/admin/signer`
-(Viewer) reports `state` (`active`, `standby`, `stalled`), every foreign
+(Viewer) reports `state` (`active`, `standby`, `stalled`, or `no_lease` on a
+node with a signer lease it does not hold), every foreign
 generation seen, and `behind_fleet` — announcements for this node's CAs that
 are ahead of what it holds.
 
 ### Signer failover
 
-Use this when the active signer host is lost, or to move signing on purpose.
-It is manual: the outage budget in §1 is the time you have.
+Use this when the active signer host is lost, or to move signing on purpose,
+and the signers have no lease. It is manual: the outage budget in §1 is the
+time you have. With `[signer.lease]` the next section replaces steps 1 to 4.
 
 1. **Prove the old signer is stopped.** This is the step nothing checks for
    you. Disable its unit and confirm the process is gone; if the host is
@@ -556,6 +559,126 @@ activates it. Detection needs gossip between the two signers; without gossip
 the first sign of a second signer is an edge refusing a bundle
 (`reason="fork"` or `"rollback"`, §7). Live-nonce responses are not affected
 by a stall: they are signed per request and fork nothing.
+
+### Signer lease
+
+With a lease, two or more signer hosts for a CA are all configured as active
+and a shared database decides which one signs. Failover needs nobody: when
+the holder stops renewing, another signer takes the lease within `ttl_secs`
+and signs at once. It is off unless configured, and it needs a build with the
+database's feature (`--features mirror-postgres` or `mirror-mariadb`; a
+default build refuses to start with `[signer.lease]`).
+
+```toml
+[signer]
+chain_generations = true          # recommended with a lease; see below
+
+[signer.lease]
+backend = "postgres"              # or "mariadb"; sqlite is refused
+dsn_env = "HOIKE_LEASE_DSN"       # the NAME of the variable holding the DSN
+tls_ca  = "/etc/hoike/lease-ca.pem"
+holder  = "signer-1"              # unique per host; default: gossip.node_name
+ttl_secs = 60                     # 15 to 3600
+margin_secs = 15                  # 1 to ttl_secs / 3
+```
+
+The DSN follows the SQL mirror's rules (README, "SQL issuance mirror"):
+`sslmode=verify-full` / `ssl-mode=VERIFY_IDENTITY` with `tls_ca`; cleartext
+only by an explicit `disable` / `DISABLED`. The database need not be the
+mirror's. hoike creates one table, `signer_lease`, with one row per CA; the
+account needs `CREATE TABLE` once and `SELECT`, `INSERT`, `UPDATE` on it.
+
+**What it guarantees.** The database, not the signer, numbers the
+generations. A pass asks it for the next epoch, signs, and then asks it to
+clear that one bundle for publication; the database says yes only to the
+current holder, for the last epoch it handed out. A signer that was paused,
+partitioned or slow past its lease gets a no, and **throws the signed bundle
+away** — it is never written, installed or announced
+(`signer_lease_discarded` audit event). So one epoch has at most one
+published generation whatever the signers do, and that is the check every
+edge already makes. Nothing changes on an edge, in the bundle format or in
+gossip.
+
+**What a node does.**
+
+- It renews every `ttl_secs / 3` and stops relying on the lease
+  `margin_secs` before its own deadline, measured on its monotonic clock from
+  before the request that granted it. Wall-clock steps on a signer do not
+  matter; the database's clock is the only one that judges expiry.
+- Without the lease it behaves like a standby: state `no_lease`, `409` on
+  `POST /api/admin/sign/*`, follows its bundle directory, pulls announced
+  generations if `[gossip.pull]` is on, and does not count the holder's
+  announcements as a second signer. **Deliver generations to every signer**
+  (shared transfer, or pull-on-announce) exactly as for a standby: a signer
+  that starts with no bundle and no lease exits and says so.
+- When it gains the lease it signs a whole generation immediately. Its first
+  generation as holder is never a delta.
+- A node with several CAs holds the lease for all of them or none.
+
+**Timing.** An unplanned takeover takes up to `ttl_secs` plus one renewal
+interval (80 s with the defaults). Raise `ttl_secs` if the path to the
+database is slow enough that renewals are missed (`HoikeSignerLeaseFlapping`);
+lower it only if 80 s matters against `validity_secs`, which it rarely does.
+
+**Planned handover.**
+
+```bash
+curl -sS -X POST -H "Authorization: Bearer $TOKEN" \
+  https://signer-1.example:2561/api/admin/signer/release
+```
+
+Administrator role; audit event `signer_lease_released`. The node finishes
+any pass in progress, gives the lease up and becomes a standby, so another
+signer takes over within one renewal interval instead of a whole TTL. It
+competes again after `POST /api/admin/signer/activate` (or a restart, unless
+`signer.standby = true`). `activate` on a node in `no_lease` answers `409`:
+a lease is not granted by an operator, it is released by the holder.
+`signer.standby = true` still means "do not compete".
+
+**The database is now a signing dependency.** While no signer can reach it,
+no signer signs (`HoikeSignerLeaseStoreUnreachable`); serving is unaffected
+and responses stay valid for `validity_secs`, so the outage budget in §1
+applies to the database too. Run it the way that budget demands. Two
+properties are required of it:
+
+1. *It must not lose acknowledged writes on failover.* Use synchronous
+   replication (PostgreSQL `synchronous_commit = on` with a synchronous
+   standby; Galera or semi-synchronous replication for MariaDB). An
+   asynchronous replica promoted after a crash can hand out an epoch a
+   second time.
+2. *Its clock must not jump.* Lease expiry is the database server's clock.
+
+**After restoring the lease database from a backup**, its epoch counter may
+be behind the fleet. The holder's own state keeps it above anything it
+published or was given, so **bring every signer level with the fleet before
+it can take the lease** (deliver or `hoike import` the current bundle, as for
+a standby). A signer that was not level repeats epochs: every edge refuses
+them (`reason="rollback"`, and with chained generations one further
+generation as `reason="fork"`), loudly, until its numbering is clear of what
+the fleet holds — an outage of signing progress, not a fork. `hoike check
+--online` prints each CA's row (holder, term, epoch); compare `epoch` with
+`hoike_bundle_epoch` on the edges before starting signers after a restore.
+
+**Chained generations with a lease.** With `chain_generations = true` the
+new holder's first generation names the last one the database cleared, even
+if that generation never reached the new holder. Recommended: it makes the
+sequence auditable end to end (`ahu inspect`).
+
+**Looking at it.** `hoike check` prints the lease settings and the channel
+to the database; `--online` adds the rows. `GET /api/admin/signer` has a
+`lease` object: `held`, this node's `holder` name, `store_error` when the
+last renewal failed, and each CA's row. Metrics:
+`hoike_signer_lease_held` (0/1), `hoike_signer_lease_renew_failures_total`,
+and `hoike_signer_state{state="no_lease"}`. Audit events:
+`signer_lease_acquired`, `signer_lease_lost`, `signer_lease_unavailable`,
+`signer_lease_released`, `signer_lease_discarded`.
+
+**What it does not do.** It does not stop a host you have lost control of
+from *serving*, and it does not protect against two signers pointed at
+different lease databases, or one configured without `[signer.lease]` at
+all — `on_foreign_signer` detection (above) still covers those, and stays
+on. It has run against single PostgreSQL and MariaDB servers, not against
+managed or clustered databases (`docs/qualification/sql-mirrors.md`).
 
 ### Chained generations
 
@@ -613,7 +736,10 @@ refused at startup rather than silently ignored.
 | `HoikeSignerPassFailing` | warning | A signing pass failed in the last hour, or the node started on a failed first pass and no pass has succeeded since. The node is serving its last generation. | Read the `signer_generation_failed` audit event; usually the revocation source. `hoike check` on the signer rules out its own material. |
 | `HoikeForeignSignerSeen` | critical | A signer received another node's generation for a CA it signs, ahead of or forked from its own. Two signers are producing. | Stop one of them before anything else. `foreign_signer_seen` audit events and `GET /api/admin/signer` name both nodes. §5 (Signer failover). |
 | `HoikeSignerStalled` | critical | A signer with `on_foreign_signer = "stall"` stopped signing after such a sighting. | Decide which signer is the active one, stop the other, then `POST /api/admin/signer/activate` on the one that stays. |
-| `HoikeNoActiveSigner` | warning | Every scraped signer has been in standby or stalled for 15 minutes. | If the active signer is down, fail over (§5). |
+| `HoikeNoActiveSigner` | warning | Every scraped signer has been in standby, stalled or without the lease for 15 minutes. | If the active signer is down, fail over (§5). |
+| `HoikeSignerLeaseStoreUnreachable` | critical | A signer's lease renewals have been failing for minutes. No signer signs while the lease database is unreachable. | The database first. `signer_lease_unavailable` audit event and `lease.store_error` in `GET /api/admin/signer` give the error. §5 (Signer lease). |
+| `HoikeSignerLeaseNotHeld` | critical | Signers with a lease are running and none has held it for 5 minutes. | Every node is a standby (released or `signer.standby`) — activate one — or none reaches the database. §5 (Signer lease). |
+| `HoikeSignerLeaseFlapping` | warning | A signer gained or lost the lease more than four times in 30 minutes. | Renewals are arriving late: database latency, a starved signer process, or `ttl_secs` too short. |
 | `HoikeBundlePullFailing` | warning | Every pull of an announced generation for a CA failed for 30 minutes. The node serves what it holds. | `bundle_pull_rejected` audit events name the peer, URL and reason: `refused_url` is an `allowed_hosts` mismatch, `too_large` is `max_bundle_bytes`, `rejected` is a wrong or inadmissible bundle (§7), `error` is the transfer. |
 | `HoikeBundlePullFork` | critical | A peer announced this node's epoch under a different manifest. Nothing was fetched. | Two signers produced the same epoch. Stop one; §5 (Signer failover). |
 | `HoikeGossipMembersDown` / `HoikeGossipNoPeers` | warning / info | Fleet membership shrank or is empty. | No serving dependency. With pull-on-announce, a node outside the mesh stops receiving generations: check `hoike_bundle_epoch` on it. |

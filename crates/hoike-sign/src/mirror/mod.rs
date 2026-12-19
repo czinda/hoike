@@ -43,6 +43,8 @@ mod postgres;
 mod sqlite;
 mod tls;
 
+pub mod lease;
+
 pub use tls::{Channel, MirrorTls};
 
 use crate::error::{Result, SignError};

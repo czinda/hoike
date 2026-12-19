@@ -197,6 +197,27 @@ cargo run --bin hoike -- query --url http://localhost:2560 --serial 0A --issuer-
   the state store in `sign_ca_scope`; `StateStore::check_continuity` lets a *full*
   bundle more than one epoch ahead skip the link (deltas never). Construct contexts
   with `SignerContext::new` / `from_config`, not a struct literal.
+- **Signer lease (C4 phase B)**: off by default; `[signer.lease]`
+  (`hoike_core::config::LeaseConfig`: `backend` postgres|mariadb, `dsn_env`, `tls_*`,
+  `ttl_secs` 60, `margin_secs` 15, `holder` defaulting to `gossip.node_name`). The lease
+  store issues the epoch — that is the fencing token, so edges, format and gossip are
+  unchanged. `hoike_core::lease`: `LeaseStore` (one CAS per call, store clock judges
+  expiry), `MemoryLease` (tests), `LeaseKeeper` (what a node runs: `tick` every ttl/3,
+  own monotonic deadline minus margin, all scopes or none, `is_fresh` until its first
+  confirmed generation). A pass is `next_epoch` → `keeper.issue` → sign and seal →
+  `confirm_with_lease` → write; **a refused confirm discards the bundle** — never add a
+  write, install or announce before it. Deltas are skipped while a scope is fresh.
+  `SignerHold::NoLease`, `SignerControl::follows()` (standby or lease not held: follow
+  the bundle directory, may pull, ignore the holder's announcements), `stand_down()`
+  behind `POST /api/admin/signer/release`. SQL stores in
+  `hoike-sign/src/mirror/lease.rs` reuse the mirror's connector and TLS gate; each
+  call runs on its own thread with a timeout; a database that is down is a lease not
+  held, never a failed start. `hoike-server/src/lease.rs::spawn_keeper` renews and
+  notifies `run_signer_loop` on gain. Tests: `hoike-sign/tests/signer_lease.rs`
+  (simulated clock: stop between epoch and publication, store lost, store restored),
+  `mirror::lease` and `hoike-cli/tests/signer_lease.rs` against real servers
+  (`HOIKE_REQUIRE_SQL_LEASE`, CI job `sql-mirrors`). `hoike-cli` has
+  `mirror-postgres` / `mirror-mariadb` features.
 - **On-demand signing endpoint**: `POST /api/admin/sign/{label}` and `/api/admin/sign/all`
   produce a bundle and hot-reload it, sharing the background loop's `SignerContext`
   mutex so epoch derivation and `.ahu` writes never race. Orchestration lives in
@@ -326,9 +347,12 @@ cargo run --bin hoike -- query --url http://localhost:2560 --serial 0A --issuer-
   *encrypted*, and foca's SWIM liveness traffic (pings/acks) is not authenticated. Signing
   covers the trust-bearing broadcasts (design §6.3); channel encryption is the remaining
   surface.
-- **Signer election / lease / fencing (C4 phase B)**: none. Active/standby is manual
-  (runbook §5); nothing proves the old signer is stopped, and no token reaches the
-  edge. The lease on the SQL backends is the planned next step.
+- **Signer lease remainder**: PostgreSQL and MariaDB only (no etcd/Consul); the
+  manifest carries no term or holder (the design note's optional audit extension was
+  not built); the lease database must not lose acknowledged writes and nothing checks
+  that it cannot — restored to an older state it repeats epochs, which edges refuse.
+  Two processes on one host with SIGSTOP as the outage;
+  no clustered or managed database, no database failover, no network partition.
 - **Delta remainder**: urgent passes only — scheduled and on-demand passes sign whole
   generations and `hoike sign` has no `--delta`; one delta per generation, no chains,
   no `max_chain`; `RevocationSource::changes_since` still has no caller (the source is

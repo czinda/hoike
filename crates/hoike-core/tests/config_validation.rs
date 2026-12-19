@@ -1248,6 +1248,78 @@ fn signer_block_is_for_signing_nodes_and_stall_needs_gossip() {
     }
     let err = parse("signer", "[signer]\nstandbye = true\n", "").unwrap_err();
     assert!(err.contains("standbye"), "{err}");
+
+    // C4 phase B: the lease. Off unless configured; a shared SQL database,
+    // named by an environment variable; every signer has a name in it.
+    assert!(parse("signer", "", "").unwrap().signer.lease.is_none());
+    let lease = |body: &str| format!("[signer.lease]\n{body}");
+    let minimal = "backend = \"postgres\"\ndsn_env = \"HOIKE_LEASE_DSN\"\n";
+    let set = parse(
+        "signer",
+        &lease(&format!("{minimal}holder = \"signer-1\"\n")),
+        "",
+    )
+    .unwrap()
+    .signer
+    .lease
+    .unwrap();
+    assert_eq!((set.ttl_secs, set.margin_secs), (60, 15));
+    assert_eq!(set.holder_name(None).as_deref(), Some("signer-1"));
+    // Without a name of its own a node is known by its gossip name.
+    let named = parse("combined", &lease(minimal), gossip).unwrap();
+    assert_eq!(
+        named
+            .signer
+            .lease
+            .unwrap()
+            .holder_name(named.gossip.as_ref())
+            .as_deref(),
+        Some("a")
+    );
+    for (body, expected) in [
+        (minimal.to_string(), "every signer needs its own name"),
+        (
+            "backend = \"sqlite\"\ndsn_env = \"X\"\nholder = \"s\"\n".to_string(),
+            "sqlite is not one of them",
+        ),
+        (
+            "backend = \"mariadb\"\ndsn_env = \"\"\nholder = \"s\"\n".to_string(),
+            "must name the environment variable",
+        ),
+        (
+            format!("{minimal}holder = \"s\"\nttl_secs = 10\n"),
+            "expected 15 to 3600",
+        ),
+        (
+            format!("{minimal}holder = \"s\"\nmargin_secs = 21\n"),
+            "expected 1 to 20",
+        ),
+        (
+            format!("{minimal}holder = \"s\"\nmargin_secs = 0\n"),
+            "expected 1 to 20",
+        ),
+        (
+            format!("{minimal}holder = \"s\"\ntls_cert = \"/x/c.pem\"\n"),
+            "tls_cert and tls_key are set together",
+        ),
+        (
+            format!("{minimal}holder = \"{}\"\n", "n".repeat(129)),
+            "longer than 128 bytes",
+        ),
+        // The DSN is never written in the file.
+        (
+            format!("{minimal}holder = \"s\"\ndsn = \"postgres://u:p@h/db\"\n"),
+            "unknown field `dsn`",
+        ),
+    ] {
+        let err = parse("signer", &lease(&body), "").unwrap_err();
+        assert!(err.contains(expected), "{body}: {err}");
+    }
+    let err = parse("edge", &lease(&format!("{minimal}holder = \"s\"\n")), "").unwrap_err();
+    assert!(
+        err.contains("[signer] settings apply to signer and combined nodes only"),
+        "{err}"
+    );
 }
 
 /// C5: publishing and pulling bundles are both off by default, and a pull

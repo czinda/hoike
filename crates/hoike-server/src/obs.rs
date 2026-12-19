@@ -169,8 +169,17 @@ mod imp {
              ahead of or forked from this node's own, by CA"
         );
         describe_gauge!(
+            "hoike_signer_lease_held",
+            "1 while this node holds the signer lease and can rely on it, else 0 \
+             (nodes with [signer.lease] only)"
+        );
+        describe_counter!(
+            "hoike_signer_lease_renew_failures_total",
+            "Rounds in which the lease store could not be reached"
+        );
+        describe_gauge!(
             "hoike_signer_state",
-            "1 for the state this signer is in (active|standby|stalled), 0 for the others"
+            "1 for the state this signer is in (active|standby|stalled|no_lease), 0 for the others"
         );
         describe_counter!(
             "hoike_crl_fetch_total",
@@ -201,6 +210,17 @@ mod imp {
         .increment(1);
     }
 
+    pub fn record_lease_renew_failure() {
+        metrics::counter!("hoike_signer_lease_renew_failures_total").increment(1);
+    }
+
+    /// Export whether this node holds the signer lease. Called on each
+    /// scrape, for a node with `[signer.lease]`.
+    pub fn update_signer_lease(held: bool) {
+        metrics::gauge!("hoike_signer_lease_held").set(if held { 1.0 } else { 0.0 });
+        metrics::counter!("hoike_signer_lease_renew_failures_total").increment(0);
+    }
+
     pub fn record_foreign_signer(ca: &str) {
         metrics::counter!("hoike_signer_foreign_generation_total", "ca" => ca.to_string())
             .increment(1);
@@ -210,7 +230,7 @@ mod imp {
     /// every CA this node signs so a first sighting is an increase. Called on
     /// each scrape.
     pub fn update_signer_state(state: &'static str, signed_cas: &[String]) {
-        for name in ["active", "standby", "stalled"] {
+        for name in ["active", "standby", "stalled", "no_lease"] {
             metrics::gauge!("hoike_signer_state", "state" => name).set(if name == state {
                 1.0
             } else {
@@ -420,6 +440,10 @@ mod imp {
     pub fn record_request(_ca: &str, _method: &'static str, _status: &'static str) {}
     #[inline]
     pub fn record_multi_certid(_ca: &str, _handling: &'static str) {}
+    #[inline]
+    pub fn record_lease_renew_failure() {}
+    #[inline]
+    pub fn update_signer_lease(_held: bool) {}
     #[inline]
     pub fn record_foreign_signer(_ca: &str) {}
     #[inline]

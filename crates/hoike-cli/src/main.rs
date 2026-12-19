@@ -325,7 +325,7 @@ async fn run_server(config_path: PathBuf) {
     // Create persistent revocation sources — stateful sources like DogtagSync
     // must survive across signer loop iterations to retain their in-memory
     // snapshot and sync cookie. Needed for both combined and signer modes.
-    let persistent_sources = if needs_signing {
+    let mut persistent_sources = if needs_signing {
         Some(
             hoike_sign::create_persistent_sources(&config).unwrap_or_else(|e| {
                 eprintln!("Failed to create revocation sources: {e}");
@@ -334,6 +334,32 @@ async fn run_server(config_path: PathBuf) {
         )
     } else {
         None
+    };
+
+    // C4 phase B: a node configured with a signer lease signs only while it
+    // holds it, and takes its epochs from the lease store. What can be
+    // checked without the database is checked here and stops the node; the
+    // database being down does not — the lease is then simply not held.
+    let lease_keeper = match (persistent_sources.as_mut(), config.signer.lease.as_ref()) {
+        (Some(sources), Some(lease)) => {
+            let keeper = hoike_sign::mirror::lease::open_lease_store(lease)
+                .and_then(|store| {
+                    hoike_sign::orchestrate::lease_keeper(
+                        &config,
+                        store,
+                        hoike_core::lease::monotonic_clock(),
+                    )
+                })
+                .unwrap_or_else(|e| {
+                    eprintln!("Signer lease: {e}");
+                    std::process::exit(1);
+                });
+            if let Some(keeper) = keeper.as_ref() {
+                sources.set_lease(keeper.clone());
+            }
+            keeper
+        }
+        _ => None,
     };
 
     // Install the Prometheus recorder (no-op unless built with --features
@@ -360,6 +386,19 @@ async fn run_server(config_path: PathBuf) {
             event = "signer_standby",
             trigger = "startup",
             "signer started in standby"
+        );
+    } else if lease_keeper.as_ref().is_some_and(|keeper| {
+        // The first round, before anything is signed. Renewal takes over
+        // once the server is up.
+        let round = keeper.tick();
+        hoike_server::lease::report(keeper, round, &mut false);
+        !keeper.holds()
+    }) {
+        // Like a standby, but not by configuration: another node holds the
+        // lease, or the lease store cannot be reached.
+        warn!(
+            mode = config.server.mode.as_str(),
+            "the signer lease is not held: no generation is produced until it is"
         );
     } else if let Some(sources) = persistent_sources.as_ref() {
         info!(
@@ -414,6 +453,15 @@ async fn run_server(config_path: PathBuf) {
                 "initial bundle load failed"
             );
             eprintln!("Failed to initialize responder: {e}");
+            if config.signer.lease.is_some() && !config.signer.standby {
+                eprintln!(
+                    "This node does not hold the signer lease, so it produced no generation \
+                     of its own. A node that follows starts from the holder's current \
+                     bundle: install it with `hoike import --bundle <file> --ca <label> \
+                     --config {}` (or deliver it to the bundle directory) and start again.",
+                    config_path.display()
+                );
+            }
             if config.signer.standby {
                 eprintln!(
                     "signer.standby is set, so this node produced no generation of its own. \
@@ -579,15 +627,28 @@ async fn run_server(config_path: PathBuf) {
             let signer_state = app_state.clone();
             let signer_config = config.clone();
             let signer_gossip = app_state.gossip.clone();
-            if ctx.control.is_standby() {
+            // A standby follows until it is activated; a node with a lease
+            // follows whenever it is not the holder, for as long as it runs.
+            if ctx.control.is_standby() || ctx.control.lease().is_some() {
                 let follower_state = app_state.clone();
                 let follower_ctx = ctx.clone();
                 tokio::spawn(async move {
                     follow_bundles_in_standby(follower_state, follower_ctx).await;
                 });
             }
+            // Renew the lease, and wake the signer loop when it is gained:
+            // a new holder signs at once, not at its next interval.
+            let lease_gained = Arc::new(tokio::sync::Notify::new());
+            hoike_server::lease::spawn_keeper(app_state.clone(), lease_gained.clone());
             tokio::spawn(async move {
-                run_signer_loop(signer_state, signer_config, ctx, signer_gossip).await;
+                run_signer_loop(
+                    signer_state,
+                    signer_config,
+                    ctx,
+                    signer_gossip,
+                    lease_gained,
+                )
+                .await;
             });
         }
     } else {
@@ -966,6 +1027,8 @@ fn reload_interval_secs() -> u64 {
 /// state store therefore records each generation the active signer delivers,
 /// and the first epoch it signs after activation follows the last of them.
 /// Ends at activation — from then on this node writes the directory itself.
+/// A node with a signer lease does the same whenever it is not the holder,
+/// and never stops: it may lose the lease again.
 /// Runs under the signing-context lock, so a reload and an activation never
 /// interleave.
 async fn follow_bundles_in_standby(
@@ -975,12 +1038,16 @@ async fn follow_bundles_in_standby(
     let interval = reload_interval_secs();
     info!(
         interval_secs = interval,
-        "standby: following the bundle directory"
+        "following the bundle directory while this node does not sign"
     );
     loop {
         tokio::time::sleep(std::time::Duration::from_secs(interval)).await;
         let _sources = ctx.sources.lock().await;
-        if !ctx.control.is_standby() {
+        if !ctx.control.follows() {
+            if ctx.control.lease().is_some() {
+                // The holder writes the directory itself.
+                continue;
+            }
             info!("standby ended: this node signs its own generations now");
             return;
         }
@@ -1019,6 +1086,7 @@ async fn run_signer_loop(
     config: hoike_core::Config,
     ctx: Arc<hoike_server::SignerContext>,
     gossip: Option<Arc<hoike_gossip::GossipNode>>,
+    lease_gained: Arc<tokio::sync::Notify>,
 ) {
     let mut schedule = SignerSchedule::from_config(&config);
     let any_urgent = schedule.urgent;
@@ -1057,8 +1125,18 @@ async fn run_signer_loop(
 
     loop {
         let sleep_secs = schedule.next_sleep();
-        tokio::time::sleep(std::time::Duration::from_secs(sleep_secs)).await;
-        let wake = schedule.advance(sleep_secs);
+        let wake = tokio::select! {
+            _ = tokio::time::sleep(std::time::Duration::from_secs(sleep_secs)) => {
+                schedule.advance(sleep_secs)
+            }
+            // This node has just become the lease holder: a whole pass now,
+            // so the fleet is not left on the last holder's generation until
+            // the next interval.
+            _ = lease_gained.notified() => {
+                info!("signer loop: signer lease gained, signing now");
+                schedule.advance(u64::MAX)
+            }
+        };
 
         if !wake.full {
             // Between full passes: the certificate check first, so an urgent
@@ -1919,6 +1997,7 @@ fn run_check(config_path: PathBuf, online: bool) {
     check_signing_material(&config);
     check_crl_urls(&config, online);
     check_signer_roles(&config);
+    check_signer_lease(&config, online);
 
     // ── Transport / Trusted Channels (NIAP PPCA v2.1) ──
     // Surface cleartext management and inter-component channels. The OCSP data
@@ -2076,6 +2155,92 @@ fn check_signer_roles(config: &hoike_core::Config) {
         );
     } else {
         println!("    Chain:     off — generations name no predecessor");
+    }
+}
+
+/// The signer lease: what can be told without the database and, with
+/// `--online`, the row for each CA. Takes nothing and changes no row.
+fn check_signer_lease(config: &hoike_core::Config, online: bool) {
+    use hoike_sign::mirror::Channel;
+    use hoike_sign::mirror::lease as sql;
+    let Some(lease) = config
+        .signer
+        .lease
+        .as_ref()
+        .filter(|_| config.needs_signing())
+    else {
+        if config.needs_signing() {
+            println!(
+                "    Lease:     none — nothing stops two signer hosts signing the same CA; \
+                 run one, or configure [signer.lease]"
+            );
+        }
+        return;
+    };
+    let holder = lease
+        .holder_name(config.gossip.as_ref())
+        .unwrap_or_default();
+    println!(
+        "    Lease:     {} — this node competes as \"{holder}\"; ttl {}s, stops relying on \
+         it {}s early; the lease store issues every epoch",
+        lease.backend, lease.ttl_secs, lease.margin_secs
+    );
+    if config.signer.standby {
+        println!("               (standby: does not compete until activated)");
+    }
+    let fail = |why: String| -> ! {
+        eprintln!("    FAIL: signer lease: {why}");
+        std::process::exit(1);
+    };
+    match sql::lease_channel(lease) {
+        Ok(Channel::VerifyFull) => {
+            println!("    Lease DB:  TLS, server certificate and host name verified against tls_ca")
+        }
+        Ok(Channel::VerifyCa) => eprintln!(
+            "    WARNING: the lease database uses TLS without host name verification: any \
+             server holding a certificate from tls_ca can grant or refuse the lease."
+        ),
+        Ok(Channel::Cleartext) => eprintln!(
+            "    WARNING: the lease database is cleartext by explicit opt-out: anyone on the \
+             path can grant or refuse the lease. Lab use only."
+        ),
+        // The error text never contains the DSN.
+        Err(e) => fail(e),
+    }
+    println!(
+        "    Lease DB:  a signing dependency — while it cannot be reached no signer signs, \
+         and it must not lose acknowledged writes (synchronous replication, no restore to \
+         an older state without the runbook step)"
+    );
+    if !online {
+        println!("    Lease row: not read (run `hoike check --online`)");
+        return;
+    }
+    let keeper = sql::open_lease_store(lease)
+        .and_then(|store| {
+            hoike_sign::orchestrate::lease_keeper(
+                config,
+                store,
+                hoike_core::lease::monotonic_clock(),
+            )
+        })
+        .unwrap_or_else(|e| fail(e));
+    let Some(keeper) = keeper else {
+        return;
+    };
+    for (scope, row) in keeper.rows() {
+        match row {
+            Ok(Some(row)) => println!(
+                "    Lease row: {scope}: holder \"{}\" ({}), term {}, epoch {} (confirmed {})",
+                row.holder,
+                if row.live { "live" } else { "expired" },
+                row.term,
+                row.epoch,
+                row.confirmed_epoch
+            ),
+            Ok(None) => println!("    Lease row: {scope}: never held"),
+            Err(e) => fail(e.to_string()),
+        }
     }
 }
 
@@ -3618,7 +3783,13 @@ rotation_command = "echo run >> '{0}/runs' && cp '{0}/renewed.der' '{0}/active.d
         let ctx = state.signer.clone().unwrap();
         let bundle_before = std::fs::read(d.join("bundles/test.ahu")).unwrap();
 
-        let handle = tokio::spawn(run_signer_loop(state, config, ctx, None));
+        let handle = tokio::spawn(run_signer_loop(
+            state,
+            config,
+            ctx,
+            None,
+            Arc::new(tokio::sync::Notify::new()),
+        ));
 
         // The command runs on a blocking thread in real time while the test
         // clock is paused, so wait for its effect rather than for a duration.

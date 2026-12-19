@@ -3,6 +3,7 @@ pub mod certid;
 pub mod config;
 pub mod error;
 pub mod install;
+pub mod lease;
 pub mod request;
 pub mod response;
 pub mod router;
