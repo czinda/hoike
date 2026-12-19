@@ -1,0 +1,778 @@
+//! Pull-on-announce (design §6.3).
+//!
+//! A node that hears another node announce a generation newer than the one
+//! it holds fetches that bundle and installs it. The invariants are the
+//! review checklist for everything in this file:
+//!
+//! 1. A node acts on gossip only by fetching and **admitting** a sealed
+//!    bundle. Gossip carries no status; there is no path around admission:
+//!    the bytes go to [`hoike_core::ResponderState::install`], the
+//!    installation `hoike import` performs.
+//! 2. Epoch rules apply to a pulled bundle exactly as to a file.
+//! 3. The node stays keyless: nothing here signs.
+//! 4. With gossip or `gossip.pull` off, nothing is fetched.
+//!
+//! An announcement is signed by a peer, but a compromised peer must not be
+//! able to make the fleet request an arbitrary URL, so a URL is fetched only
+//! if its host is in `gossip.pull.allowed_hosts`, its scheme is `https`
+//! (unless `insecure`), it names the bundle route, and it is followed nowhere
+//! (no redirects, no proxy).
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use hoike_gossip::GossipMessage;
+use tokio::sync::{Notify, mpsc};
+
+use crate::publish::WELL_KNOWN_PREFIX;
+use crate::state::AppState;
+
+/// First back-off after a failed fetch from a host; doubles per failure.
+const BACKOFF_BASE: Duration = Duration::from_secs(30);
+const BACKOFF_MAX: Duration = Duration::from_secs(600);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// `[gossip.pull]`, checked and with its HTTP client built.
+pub struct PullSettings {
+    allowed_hosts: Vec<String>,
+    max_bytes: u64,
+    insecure: bool,
+    anti_entropy: Duration,
+    jitter: Duration,
+    client: reqwest::Client,
+}
+
+impl PullSettings {
+    /// `Ok(None)` when pull is not configured or not enabled.
+    pub fn from_config(config: &hoike_core::Config) -> Result<Option<Self>, String> {
+        let Some(gossip) = config.gossip.as_ref().filter(|g| g.enabled) else {
+            return Ok(None);
+        };
+        let Some(pull) = gossip.pull.as_ref().filter(|p| p.enabled) else {
+            return Ok(None);
+        };
+        let max_bytes = pull
+            .max_bundle_bytes
+            .filter(|n| *n > 0)
+            .ok_or("gossip.pull.max_bundle_bytes is required")?;
+        if pull.allowed_hosts.is_empty() {
+            return Err("gossip.pull.allowed_hosts is empty".into());
+        }
+        // No redirects: the allow-list is checked against the URL that was
+        // announced, and a redirect would leave it. No proxy: the peer is
+        // named, not looked up through the environment.
+        let mut builder = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .connect_timeout(CONNECT_TIMEOUT)
+            .timeout(Duration::from_secs(pull.timeout_secs.max(1)));
+        if let Some(path) = &pull.ca_cert {
+            let pem = std::fs::read(path)
+                .map_err(|e| format!("gossip.pull.ca_cert {}: {e}", path.display()))?;
+            let roots = reqwest::Certificate::from_pem_bundle(&pem)
+                .map_err(|e| format!("gossip.pull.ca_cert {}: {e}", path.display()))?;
+            if roots.is_empty() {
+                return Err(format!(
+                    "gossip.pull.ca_cert {} contains no certificates",
+                    path.display()
+                ));
+            }
+            builder = builder.tls_built_in_root_certs(false);
+            for root in roots {
+                builder = builder.add_root_certificate(root);
+            }
+        }
+        let client = builder
+            .build()
+            .map_err(|e| format!("gossip.pull: building the HTTP client: {e}"))?;
+        Ok(Some(PullSettings {
+            allowed_hosts: pull.allowed_hosts.clone(),
+            max_bytes,
+            insecure: pull.insecure,
+            anti_entropy: Duration::from_secs(pull.anti_entropy_secs.max(1)),
+            jitter: Duration::from_secs(pull.jitter_secs),
+            client,
+        }))
+    }
+
+    /// Whether an announced URL may be fetched at all. Returns the parsed
+    /// URL and its `host[:port]`.
+    pub fn check_url(&self, url: &str) -> Result<(reqwest::Url, String), String> {
+        let parsed = reqwest::Url::parse(url).map_err(|e| format!("not a URL: {e}"))?;
+        match parsed.scheme() {
+            "https" => {}
+            "http" if self.insecure => {}
+            "http" => return Err("http:// is refused unless gossip.pull.insecure is set".into()),
+            other => return Err(format!("scheme '{other}' is not http or https")),
+        }
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return Err("a URL with credentials is refused".into());
+        }
+        let host = parsed.host_str().ok_or("the URL has no host")?;
+        let authority = match parsed.port() {
+            Some(port) => format!("{host}:{port}"),
+            None => host.to_owned(),
+        };
+        if !self
+            .allowed_hosts
+            .iter()
+            .any(|allowed| allowed.eq_ignore_ascii_case(&authority))
+        {
+            return Err(format!(
+                "host '{authority}' is not in gossip.pull.allowed_hosts"
+            ));
+        }
+        let path = parsed.path();
+        if !path.starts_with(&format!("{WELL_KNOWN_PREFIX}/"))
+            || path.contains("..")
+            || parsed.query().is_some()
+        {
+            return Err(format!(
+                "the path is not under {WELL_KNOWN_PREFIX}/ — only the bundle route is fetched"
+            ));
+        }
+        Ok((parsed, authority))
+    }
+
+    /// Download at most `max_bundle_bytes`.
+    async fn download(&self, url: reqwest::Url) -> Result<Vec<u8>, PullError> {
+        let mut response = self
+            .client
+            .get(url)
+            .send()
+            .await
+            .map_err(|e| PullError::Transfer(e.to_string()))?;
+        if response.status() != reqwest::StatusCode::OK {
+            return Err(PullError::Transfer(format!(
+                "the peer answered {}",
+                response.status()
+            )));
+        }
+        if response
+            .content_length()
+            .is_some_and(|n| n > self.max_bytes)
+        {
+            return Err(PullError::TooLarge(self.max_bytes));
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|e| PullError::Transfer(e.to_string()))?
+        {
+            if (bytes.len() + chunk.len()) as u64 > self.max_bytes {
+                return Err(PullError::TooLarge(self.max_bytes));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok(bytes)
+    }
+}
+
+/// Why a pull did not end in an installation.
+#[derive(Debug)]
+pub enum PullError {
+    /// The URL is outside what this node will fetch. Nothing was requested.
+    RefusedUrl(String),
+    /// The transfer failed or the peer did not answer 200.
+    Transfer(String),
+    /// The body passed `max_bundle_bytes`; the transfer was cut off.
+    TooLarge(u64),
+    /// The bytes are not the generation that was announced, or admission
+    /// refused them.
+    Rejected(String),
+    /// This node is an active signer, or stopped being a standby meanwhile.
+    NotAPuller,
+}
+
+impl PullError {
+    /// The `result` label of `hoike_bundle_pull_total`.
+    pub fn result(&self) -> &'static str {
+        match self {
+            PullError::RefusedUrl(_) => "refused_url",
+            PullError::Transfer(_) => "error",
+            PullError::TooLarge(_) => "too_large",
+            PullError::Rejected(_) => "rejected",
+            PullError::NotAPuller => "error",
+        }
+    }
+}
+
+impl std::fmt::Display for PullError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PullError::RefusedUrl(why) => write!(f, "URL refused: {why}"),
+            PullError::Transfer(why) => write!(f, "transfer failed: {why}"),
+            PullError::TooLarge(max) => {
+                write!(
+                    f,
+                    "the bundle is larger than gossip.pull.max_bundle_bytes ({max})"
+                )
+            }
+            PullError::Rejected(why) => write!(f, "rejected: {why}"),
+            PullError::NotAPuller => f.write_str("this node signs its own generations"),
+        }
+    }
+}
+
+/// One generation a peer says it holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Offer {
+    pub origin_node: String,
+    pub producer_id: String,
+    /// Hex.
+    pub issuer_key_hash: String,
+    pub epoch: u64,
+    pub manifest_digest: [u8; 32],
+    pub url: String,
+}
+
+impl Offer {
+    fn from_message(msg: &GossipMessage) -> Option<Self> {
+        let GossipMessage::GenerationAnnouncement {
+            producer_id,
+            issuer_key_hash,
+            epoch,
+            manifest_digest,
+            bundle_url: Some(url),
+            origin_node,
+        } = msg
+        else {
+            return None;
+        };
+        Some(Offer {
+            origin_node: origin_node.clone(),
+            producer_id: producer_id.clone(),
+            issuer_key_hash: hex::encode(issuer_key_hash),
+            epoch: *epoch,
+            manifest_digest: *manifest_digest,
+            url: url.clone(),
+        })
+    }
+
+    fn from_record(record: &hoike_gossip::node::GenRecord) -> Option<Self> {
+        let digest = hex::decode(&record.manifest_digest).ok()?;
+        Some(Offer {
+            origin_node: record.origin_node.clone(),
+            producer_id: record.producer_id.clone(),
+            issuer_key_hash: record.issuer_key_hash.clone(),
+            epoch: record.epoch,
+            manifest_digest: <[u8; 32]>::try_from(digest.as_slice()).ok()?,
+            url: record.bundle_url.clone()?,
+        })
+    }
+}
+
+/// What an offer means to this node.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Need {
+    /// Not a scope this node serves, or not newer than what it holds.
+    Nothing,
+    /// Newer than the generation this node holds for the CA `label`.
+    Fetch { label: String, local_epoch: u64 },
+    /// The epoch this node holds, under a different manifest. Never fetched.
+    Fork { label: String, epoch: u64 },
+}
+
+/// Whether this node pulls at all right now: a node that does not sign, or a
+/// signer in standby. An active signer produces its own generations and
+/// installs nobody else's.
+pub fn may_pull(state: &AppState) -> bool {
+    match state.signer.as_ref() {
+        None => true,
+        Some(ctx) => ctx.control.is_standby(),
+    }
+}
+
+/// Weigh an offer against the generation this node holds for the same
+/// producer and CA scope.
+pub fn need(state: &AppState, offer: &Offer) -> Need {
+    let Some(held) = state.responder.committed_bundles().into_iter().find(|b| {
+        b.producer_id == offer.producer_id
+            && b.scopes
+                .iter()
+                .any(|(ikh, _)| hex::encode(ikh) == offer.issuer_key_hash)
+    }) else {
+        return Need::Nothing;
+    };
+    let Some((local_epoch, local_digest)) = state
+        .responder
+        .generation_mark(&offer.producer_id, &offer.issuer_key_hash)
+    else {
+        return Need::Nothing;
+    };
+    if offer.epoch > local_epoch {
+        Need::Fetch {
+            label: held.label,
+            local_epoch,
+        }
+    } else if offer.epoch == local_epoch && offer.manifest_digest != local_digest {
+        Need::Fork {
+            label: held.label,
+            epoch: local_epoch,
+        }
+    } else {
+        Need::Nothing
+    }
+}
+
+/// Fetch one offered generation and install it for `label`.
+///
+/// The order is the point: URL policy before any request; the size bound
+/// while reading; the announced manifest digest before any state is opened;
+/// then the full installation, which authenticates the seal and applies the
+/// rollback and continuity rules. Returns the number of bytes installed.
+pub async fn pull_offer(
+    state: &AppState,
+    settings: &PullSettings,
+    label: &str,
+    offer: &Offer,
+) -> Result<u64, PullError> {
+    if !may_pull(state) {
+        return Err(PullError::NotAPuller);
+    }
+    let (url, _) = settings
+        .check_url(&offer.url)
+        .map_err(PullError::RefusedUrl)?;
+    crate::obs::audit!(
+        event = "bundle_pull_started",
+        ca = label,
+        peer = %offer.origin_node,
+        url = %offer.url,
+        epoch = offer.epoch,
+        manifest_digest = %hex::encode(offer.manifest_digest),
+        "fetching an announced generation"
+    );
+    let bytes = settings.download(url).await?;
+    let size = bytes.len() as u64;
+
+    let label_owned = label.to_owned();
+    let expected = offer.manifest_digest;
+    let install_state = state.clone();
+    // A standby signer installs under the signing lock, so an activation
+    // never lands in the middle of an installation — and one that landed
+    // during the download stops it here.
+    let _signing = match state.signer.as_ref() {
+        Some(ctx) => Some(ctx.sources.lock().await),
+        None => None,
+    };
+    if !may_pull(state) {
+        return Err(PullError::NotAPuller);
+    }
+    tokio::task::spawn_blocking(move || {
+        let bundle = ahu::Bundle::from_bytes(&bytes)
+            .map_err(|e| PullError::Rejected(format!("not an ahu bundle: {e}")))?;
+        let digest = ahu::manifest_digest(&bundle.manifest_bytes);
+        if digest != expected {
+            return Err(PullError::Rejected(format!(
+                "the peer sent manifest {} where {} was announced",
+                hex::encode(digest),
+                hex::encode(expected)
+            )));
+        }
+        drop(bundle);
+        let result = install_state
+            .responder
+            .install(&label_owned, &bytes)
+            .map_err(|e| {
+                crate::obs::record_bundle_load_failure(
+                    &label_owned,
+                    crate::obs::load_failure_reason(&e),
+                );
+                PullError::Rejected(e.to_string())
+            })?;
+        if let Some(warning) = result.publication_warning {
+            tracing::warn!(ca = %label_owned, "{warning}");
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| PullError::Rejected(format!("installation task failed: {e}")))??;
+    Ok(size)
+}
+
+#[derive(Default)]
+struct Backoff {
+    hosts: HashMap<String, (u32, Instant)>,
+}
+
+impl Backoff {
+    fn blocked(&self, host: &str, now: Instant) -> bool {
+        self.hosts.get(host).is_some_and(|(_, until)| now < *until)
+    }
+
+    fn failed(&mut self, host: &str, now: Instant) -> Duration {
+        let entry = self.hosts.entry(host.to_owned()).or_insert((0, now));
+        entry.0 = entry.0.saturating_add(1);
+        let wait = BACKOFF_BASE
+            .saturating_mul(1u32 << (entry.0 - 1).min(8))
+            .min(BACKOFF_MAX);
+        entry.1 = now + wait;
+        wait
+    }
+
+    fn succeeded(&mut self, host: &str) {
+        self.hosts.remove(host);
+    }
+}
+
+enum Trigger {
+    Offer(Offer),
+    Urgent,
+}
+
+/// The receiving end of the gossip consumer: hand it every message.
+#[derive(Clone)]
+pub struct PullHandle {
+    tx: mpsc::Sender<Trigger>,
+    urgent: Arc<Notify>,
+}
+
+impl PullHandle {
+    /// Never blocks the gossip consumer: a full queue drops the trigger, and
+    /// the anti-entropy pass finds the generation again.
+    pub fn notify(&self, msg: &GossipMessage) {
+        let trigger = match msg {
+            GossipMessage::GenerationAnnouncement { .. } => match Offer::from_message(msg) {
+                Some(offer) => Trigger::Offer(offer),
+                None => return,
+            },
+            GossipMessage::UrgentRevocation { .. } => {
+                // Cut short a jitter wait that is in progress.
+                self.urgent.notify_one();
+                Trigger::Urgent
+            }
+        };
+        let _ = self.tx.try_send(trigger);
+    }
+}
+
+struct Puller {
+    state: AppState,
+    settings: PullSettings,
+    backoff: Backoff,
+    urgent: Arc<Notify>,
+}
+
+impl Puller {
+    /// Try one offer. `true`: installed.
+    async fn attempt(&mut self, offer: &Offer) -> bool {
+        if !may_pull(&self.state) {
+            return false;
+        }
+        let label = match need(&self.state, offer) {
+            Need::Nothing => return false,
+            Need::Fork { label, epoch } => {
+                crate::obs::record_bundle_pull(&label, "fork", 0, 0.0);
+                crate::obs::audit!(
+                    event = "bundle_pull_fork",
+                    ca = %label,
+                    peer = %offer.origin_node,
+                    epoch,
+                    manifest_digest = %hex::encode(offer.manifest_digest),
+                    "a peer announced this node's epoch under a different manifest; not fetched"
+                );
+                tracing::error!(
+                    ca = %label,
+                    peer = %offer.origin_node,
+                    epoch,
+                    "a peer holds a different generation at this node's epoch: two signers"
+                );
+                return false;
+            }
+            Need::Fetch { label, .. } => label,
+        };
+        let host = match self.settings.check_url(&offer.url) {
+            Ok((_, host)) => host,
+            Err(why) => {
+                self.refused(&label, offer, &PullError::RefusedUrl(why));
+                return false;
+            }
+        };
+        if self.backoff.blocked(&host, Instant::now()) {
+            return false;
+        }
+        let started = Instant::now();
+        match pull_offer(&self.state, &self.settings, &label, offer).await {
+            Ok(bytes) => {
+                self.backoff.succeeded(&host);
+                let seconds = started.elapsed().as_secs_f64();
+                crate::obs::record_bundle_pull(&label, "installed", bytes, seconds);
+                crate::obs::audit!(
+                    event = "bundle_pull_installed",
+                    ca = %label,
+                    peer = %offer.origin_node,
+                    url = %offer.url,
+                    epoch = offer.epoch,
+                    manifest_digest = %hex::encode(offer.manifest_digest),
+                    bytes,
+                    "installed a generation pulled from a peer"
+                );
+                // This node now holds the generation: say so, so that nodes
+                // which missed the first announcement can fetch it from here.
+                announce_held(&self.state).await;
+                true
+            }
+            Err(PullError::NotAPuller) => false,
+            Err(error) => {
+                let wait = self.backoff.failed(&host, Instant::now());
+                crate::obs::record_bundle_pull(
+                    &label,
+                    error.result(),
+                    0,
+                    started.elapsed().as_secs_f64(),
+                );
+                crate::obs::audit!(
+                    event = "bundle_pull_rejected",
+                    ca = %label,
+                    peer = %offer.origin_node,
+                    url = %offer.url,
+                    epoch = offer.epoch,
+                    manifest_digest = %hex::encode(offer.manifest_digest),
+                    result = error.result(),
+                    backoff_secs = wait.as_secs(),
+                    error = %error,
+                    "a pulled generation was not installed"
+                );
+                tracing::warn!(
+                    ca = %label,
+                    peer = %offer.origin_node,
+                    error = %error,
+                    "bundle pull failed; serving the generation already held"
+                );
+                false
+            }
+        }
+    }
+
+    fn refused(&self, label: &str, offer: &Offer, error: &PullError) {
+        crate::obs::record_bundle_pull(label, error.result(), 0, 0.0);
+        crate::obs::audit!(
+            event = "bundle_pull_rejected",
+            ca = label,
+            peer = %offer.origin_node,
+            url = %offer.url,
+            epoch = offer.epoch,
+            result = error.result(),
+            error = %error,
+            "an announced bundle URL was not fetched"
+        );
+    }
+
+    /// Everything peers have announced that this node is behind on, newest
+    /// first.
+    async fn catch_up(&mut self) {
+        let Some(gossip) = self.state.gossip.clone() else {
+            return;
+        };
+        let me = gossip.identity().name.clone();
+        let mut offers: Vec<Offer> = gossip
+            .generations()
+            .await
+            .iter()
+            .filter(|record| record.origin_node != me)
+            .filter_map(Offer::from_record)
+            .collect();
+        offers.sort_by_key(|offer| std::cmp::Reverse(offer.epoch));
+        for offer in offers {
+            // `need` is re-evaluated per offer: once the newest generation
+            // is installed, the older offers for the scope need nothing.
+            self.attempt(&offer).await;
+        }
+    }
+
+    async fn wait_jitter(&self) {
+        if self.settings.jitter.is_zero() {
+            return;
+        }
+        let millis = rand::random_range(0..=self.settings.jitter.as_millis() as u64);
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_millis(millis)) => {}
+            _ = self.urgent.notified() => {}
+        }
+    }
+
+    async fn run(mut self, mut rx: mpsc::Receiver<Trigger>) {
+        let mut tick = tokio::time::interval(self.settings.anti_entropy);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        tick.tick().await;
+        loop {
+            tokio::select! {
+                trigger = rx.recv() => match trigger {
+                    None => return,
+                    Some(Trigger::Offer(offer)) => {
+                        if matches!(need(&self.state, &offer), Need::Fetch { .. }) {
+                            self.wait_jitter().await;
+                        }
+                        self.attempt(&offer).await;
+                    }
+                    // An urgent revocation names a scope and an epoch, not a
+                    // URL: fetch whatever has been announced, now.
+                    Some(Trigger::Urgent) => self.catch_up().await,
+                },
+                _ = tick.tick() => self.catch_up().await,
+            }
+        }
+    }
+}
+
+/// Start the puller. The returned handle is fed by the gossip consumer.
+pub fn spawn(state: AppState, settings: PullSettings) -> PullHandle {
+    let (tx, rx) = mpsc::channel(256);
+    let urgent = Arc::new(Notify::new());
+    let puller = Puller {
+        state,
+        settings,
+        backoff: Backoff::default(),
+        urgent: urgent.clone(),
+    };
+    tokio::spawn(puller.run(rx));
+    PullHandle { tx, urgent }
+}
+
+/// Announce every generation this node holds, with its URL here. A no-op
+/// unless gossip runs and `gossip.advertise_bundle_url` is set.
+pub async fn announce_held(state: &AppState) {
+    let (Some(gossip), Some(base)) = (
+        state.gossip.as_ref(),
+        state
+            .admin
+            .config
+            .gossip
+            .as_ref()
+            .and_then(|g| g.advertise_bundle_url.as_deref()),
+    ) else {
+        return;
+    };
+    for bundle in state.responder.committed_bundles() {
+        let url = crate::publish::by_digest_url(base, &bundle.manifest_digest);
+        for (issuer_key_hash, epoch) in &bundle.scopes {
+            if let Err(e) = gossip
+                .announce_generation(
+                    bundle.producer_id.clone(),
+                    issuer_key_hash.clone(),
+                    *epoch,
+                    bundle.manifest_digest,
+                    Some(url.clone()),
+                )
+                .await
+            {
+                tracing::warn!(error = %e, ca = %bundle.label, "gossip re-announce failed");
+            }
+        }
+    }
+}
+
+/// Announce what this node holds again on an interval. Announcements are
+/// best-effort and a node that was down heard none of them; this is what a
+/// late or recovering node catches up from.
+pub fn spawn_announcer(state: AppState, every: Duration) {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(every);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        tick.tick().await;
+        loop {
+            tick.tick().await;
+            announce_held(&state).await;
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn settings(allowed: &[&str], insecure: bool) -> PullSettings {
+        PullSettings {
+            allowed_hosts: allowed.iter().map(|s| s.to_string()).collect(),
+            max_bytes: 1024,
+            insecure,
+            anti_entropy: Duration::from_secs(300),
+            jitter: Duration::ZERO,
+            client: reqwest::Client::new(),
+        }
+    }
+
+    #[test]
+    fn only_the_bundle_route_on_an_allowed_host_is_fetched() {
+        let s = settings(&["ocsp-1.example", "10.0.0.5:2560"], false);
+        let digest = "ab".repeat(32);
+        let ok = format!("https://ocsp-1.example/.well-known/ahu/by-digest/{digest}");
+        assert_eq!(s.check_url(&ok).unwrap().1, "ocsp-1.example");
+        assert!(
+            s.check_url("https://OCSP-1.example/.well-known/ahu/issuing.ahu")
+                .is_ok()
+        );
+
+        for (url, why) in [
+            // A host nobody listed — the metadata-service case.
+            (
+                "https://169.254.169.254/.well-known/ahu/x.ahu",
+                "not in gossip.pull.allowed_hosts",
+            ),
+            // The right host on another port is another service.
+            (
+                "https://ocsp-1.example:8443/.well-known/ahu/x.ahu",
+                "not in gossip.pull.allowed_hosts",
+            ),
+            (
+                "http://ocsp-1.example/.well-known/ahu/x.ahu",
+                "http:// is refused",
+            ),
+            (
+                "https://ocsp-1.example/api/admin/config",
+                "only the bundle route",
+            ),
+            (
+                "https://ocsp-1.example/.well-known/ahu/../../api/admin/config",
+                "only the bundle route",
+            ),
+            (
+                "https://ocsp-1.example/.well-known/ahu/x.ahu?next=http://evil",
+                "only the bundle route",
+            ),
+            (
+                "https://user:pw@ocsp-1.example/.well-known/ahu/x.ahu",
+                "credentials",
+            ),
+            (
+                "file:///var/lib/hoike/state/state.json",
+                "not http or https",
+            ),
+            ("not a url", "not a URL"),
+        ] {
+            let err = s.check_url(url).unwrap_err();
+            assert!(err.contains(why), "{url}: {err}");
+        }
+
+        // `insecure` admits http, and nothing else changes.
+        let s = settings(&["10.0.0.5:2560"], true);
+        assert!(
+            s.check_url("http://10.0.0.5:2560/.well-known/ahu/x.ahu")
+                .is_ok()
+        );
+        assert!(
+            s.check_url("http://10.0.0.6:2560/.well-known/ahu/x.ahu")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn a_failing_host_is_left_alone_for_longer_each_time() {
+        let mut backoff = Backoff::default();
+        let now = Instant::now();
+        assert!(!backoff.blocked("a", now));
+        assert_eq!(backoff.failed("a", now), Duration::from_secs(30));
+        assert!(backoff.blocked("a", now + Duration::from_secs(29)));
+        assert!(!backoff.blocked("a", now + Duration::from_secs(31)));
+        assert!(!backoff.blocked("b", now), "another host is not affected");
+        assert_eq!(backoff.failed("a", now), Duration::from_secs(60));
+        for _ in 0..20 {
+            backoff.failed("a", now);
+        }
+        assert_eq!(backoff.failed("a", now), BACKOFF_MAX);
+        backoff.succeeded("a");
+        assert!(!backoff.blocked("a", now));
+    }
+}

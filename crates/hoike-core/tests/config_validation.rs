@@ -1249,3 +1249,115 @@ fn signer_block_is_for_signing_nodes_and_stall_needs_gossip() {
     let err = parse("signer", "[signer]\nstandbye = true\n", "").unwrap_err();
     assert!(err.contains("standbye"), "{err}");
 }
+
+/// C5: publishing and pulling bundles are both off by default, and a pull
+/// configuration that would fetch from anywhere, or without a size bound,
+/// is refused.
+#[test]
+fn bundle_publish_and_pull_settings_are_validated() {
+    let parse = |server: &str, gossip: &str| -> Result<Config, String> {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("hoike.toml");
+        std::fs::write(
+            &config_path,
+            format!(
+                "[server]\nmode = \"edge\"\n{server}\n[storage]\nbundle_dir = \"{}\"\n{gossip}\n\
+                 [[ca]]\nlabel = \"a\"\n",
+                dir.path().display()
+            ),
+        )
+        .unwrap();
+        let config = Config::from_file(&config_path).map_err(|e| e.to_string())?;
+        config.validate_for_mode().map_err(|e| e.to_string())?;
+        Ok(config)
+    };
+    let gossip = "[gossip]\nenabled = true\nbind = \"127.0.0.1:7946\"\nnode_name = \"a\"\n";
+    let pull = |body: &str| format!("{gossip}[gossip.pull]\nenabled = true\n{body}");
+
+    let defaults = parse("", gossip).unwrap();
+    assert!(!defaults.server.publish_bundles);
+    let g = defaults.gossip.unwrap();
+    assert!(g.pull.is_none() && g.advertise_bundle_url.is_none());
+    assert_eq!(g.reannounce_secs, 300);
+
+    let full = parse(
+        "publish_bundles = true",
+        &format!(
+            "{gossip}advertise_bundle_url = \"https://ocsp-1.example\"\n[gossip.pull]\nenabled = \
+             true\nallowed_hosts = [\"ocsp-2.example\", \"10.0.0.5:2560\"]\nmax_bundle_bytes = \
+             1048576\n"
+        ),
+    )
+    .unwrap();
+    let p = full.gossip.unwrap().pull.unwrap();
+    assert!(p.enabled && !p.insecure);
+    assert_eq!(
+        (p.timeout_secs, p.anti_entropy_secs, p.jitter_secs),
+        (120, 300, 5)
+    );
+
+    // A disabled block is inert, whatever it lacks.
+    parse("", &format!("{gossip}[gossip.pull]\nenabled = false\n")).unwrap();
+
+    for (server, gossip, why) in [
+        (
+            "",
+            format!("{gossip}advertise_bundle_url = \"https://ocsp-1.example\"\n"),
+            "needs server.publish_bundles = true",
+        ),
+        (
+            "publish_bundles = true",
+            format!("{gossip}advertise_bundle_url = \"ocsp-1.example\"\n"),
+            "must start with http:// or https://",
+        ),
+        (
+            "publish_bundles = true",
+            format!("{gossip}advertise_bundle_url = \"https://ocsp-1.example/bundles\"\n"),
+            "no path, query or credentials",
+        ),
+        (
+            "publish_bundles = true",
+            format!("{gossip}advertise_bundle_url = \"https://u:p@ocsp-1.example\"\n"),
+            "no path, query or credentials",
+        ),
+        ("", pull("max_bundle_bytes = 1\n"), "allowed_hosts is empty"),
+        (
+            "",
+            pull("allowed_hosts = [\"https://ocsp-1.example/\"]\nmax_bundle_bytes = 1\n"),
+            "must be host or host:port",
+        ),
+        (
+            "",
+            pull("allowed_hosts = [\"ocsp-1.example\"]\n"),
+            "max_bundle_bytes is required",
+        ),
+        (
+            "",
+            pull("allowed_hosts = [\"ocsp-1.example\"]\nmax_bundle_bytes = 0\n"),
+            "max_bundle_bytes is required",
+        ),
+        (
+            "",
+            pull(
+                "allowed_hosts = [\"ocsp-1.example\"]\nmax_bundle_bytes = 1\ninsecure = \
+                 true\nca_cert = \"/x/ca.pem\"\n",
+            ),
+            "set one",
+        ),
+        (
+            "",
+            pull("allowed_hosts = [\"ocsp-1.example\"]\nmax_bundle_bytes = 1\nfollow = true\n"),
+            "follow",
+        ),
+        (
+            "",
+            "[gossip]\nenabled = false\nbind = \"127.0.0.1:7946\"\nnode_name = \"a\"\n\
+             [gossip.pull]\nenabled = true\nallowed_hosts = [\"x\"]\nmax_bundle_bytes = 1\n"
+                .to_owned(),
+            "gossip.pull needs gossip.enabled = true",
+        ),
+    ] {
+        let err = parse(server, &gossip).unwrap_err();
+        assert!(err.contains(why), "expected {why:?}: {err}");
+    }
+}

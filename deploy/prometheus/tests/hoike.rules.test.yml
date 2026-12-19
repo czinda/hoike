@@ -525,3 +525,51 @@ tests:
                 Every signer Prometheus scrapes is in standby or stalled, so no new
                 generation is being produced. If the active signer is down, follow
                 the runbook section "Signer failover" and activate the standby.
+
+  # ────────────────────────────────────────────────────────────────
+  - interval: 1m
+    name: a node whose pulls all fail warns, and a forked offer is critical
+    input_series:
+      # One pull installed at minute 10; from minute 60 every pull is rejected.
+      - series: 'hoike_bundle_pull_total{instance="edge-1",ca="issuing",result="installed"}'
+        values: '0x10 1x170'
+      - series: 'hoike_bundle_pull_total{instance="edge-1",ca="issuing",result="rejected"}'
+        values: '0x60 0+1x120'
+      # A forked offer at minute 150.
+      - series: 'hoike_bundle_pull_total{instance="edge-1",ca="issuing",result="fork"}'
+        values: '0x150 1x30'
+    alert_rule_test:
+      - eval_time: 50m
+        alertname: HoikeBundlePullFailing
+        exp_alerts: []
+      - eval_time: 105m
+        alertname: HoikeBundlePullFailing
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              instance: edge-1
+              ca: issuing
+            exp_annotations:
+              summary: "hoike node edge-1 cannot pull CA issuing"
+              description: >-
+                Every pull of an announced generation for CA issuing in
+                the last 30 minutes failed. The node serves the generation it
+                holds until that expires. Read the `bundle_pull_rejected` audit
+                events: they name the peer, the URL and the reason.
+      - eval_time: 140m
+        alertname: HoikeBundlePullFork
+        exp_alerts: []
+      - eval_time: 152m
+        alertname: HoikeBundlePullFork
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              instance: edge-1
+              ca: issuing
+            exp_annotations:
+              summary: "hoike node edge-1 was offered a forked generation for CA issuing"
+              description: >-
+                A peer announced the epoch this node already holds for CA
+                issuing under a different manifest. Two signers produced
+                the same epoch. Nothing was fetched. Stop one signer; the
+                `bundle_pull_fork` audit event names the announcing node.

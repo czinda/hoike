@@ -211,6 +211,91 @@ pub struct GossipConfigSection {
     pub peer_keys: Vec<PathBuf>,
     #[serde(default)]
     pub peer_identities: std::collections::BTreeMap<String, PathBuf>,
+    /// The base URL other nodes fetch this node's bundles from, for example
+    /// `https://ocsp-1.example`. Set, every generation this node announces
+    /// carries `<base>/.well-known/ahu/by-digest/<manifest digest>`. Needs
+    /// `server.publish_bundles = true`.
+    pub advertise_bundle_url: Option<String>,
+    /// With `advertise_bundle_url`: how often this node announces the
+    /// generations it holds again. Announcements are best-effort and a node
+    /// that was down heard none of them; the repeat is what it catches up
+    /// from. Default 300.
+    #[serde(default = "default_reannounce_secs")]
+    pub reannounce_secs: u64,
+    /// Fetch and install the generations other nodes announce.
+    pub pull: Option<GossipPullConfig>,
+}
+
+fn default_reannounce_secs() -> u64 {
+    300
+}
+
+/// `[gossip.pull]` — pull-on-announce. A node acts on an announcement only
+/// by fetching the sealed bundle it names and admitting it exactly as it
+/// admits a file: gossip carries no status and there is no way around
+/// admission.
+#[derive(Debug, Deserialize, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct GossipPullConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    /// The hosts a bundle may be fetched from, as `host` or `host:port`,
+    /// exactly as they appear in the announced URL. An announcement is signed
+    /// by a peer, but a compromised peer must not be able to point the fleet
+    /// at an arbitrary URL, and gossip membership is not authenticated.
+    #[serde(default)]
+    pub allowed_hosts: Vec<String>,
+    /// The largest bundle this node will download, in bytes. No default:
+    /// the operator knows the size of their bundles.
+    pub max_bundle_bytes: Option<u64>,
+    /// Allow `http://` URLs. A bundle is authenticated by its seal either
+    /// way; TLS keeps the transfer private and the peer identified.
+    #[serde(default)]
+    pub insecure: bool,
+    /// PEM roots for `https://` peers, replacing the public web roots.
+    pub ca_cert: Option<PathBuf>,
+    /// Whole-transfer timeout.
+    #[serde(default = "default_pull_timeout_secs")]
+    pub timeout_secs: u64,
+    /// How often this node compares what peers have announced with what it
+    /// holds and fetches anything it is behind on — and, when it advertises
+    /// a URL, how often it announces what it holds again.
+    #[serde(default = "default_pull_anti_entropy_secs")]
+    pub anti_entropy_secs: u64,
+    /// Upper bound of the random delay before an announced generation is
+    /// fetched, so a fleet does not arrive at one node together. Not applied
+    /// to an urgent revocation.
+    #[serde(default = "default_pull_jitter_secs")]
+    pub jitter_secs: u64,
+}
+
+fn default_pull_timeout_secs() -> u64 {
+    120
+}
+fn default_pull_anti_entropy_secs() -> u64 {
+    300
+}
+fn default_pull_jitter_secs() -> u64 {
+    5
+}
+
+/// Split an `http(s)://host[:port]` base URL into scheme and authority.
+/// Nothing else is accepted: no path, query, fragment or credentials.
+pub fn parse_base_url(value: &str) -> Result<(&str, &str), String> {
+    let (scheme, rest) = value
+        .split_once("://")
+        .filter(|(scheme, _)| matches!(*scheme, "http" | "https"))
+        .ok_or_else(|| format!("'{value}' must start with http:// or https://"))?;
+    let authority = rest.strip_suffix('/').unwrap_or(rest);
+    if authority.is_empty()
+        || authority.contains(['/', '?', '#', '@', ' '])
+        || authority.starts_with(':')
+    {
+        return Err(format!(
+            "'{value}' must be scheme://host[:port] with no path, query or credentials"
+        ));
+    }
+    Ok((scheme, authority))
 }
 
 fn default_gossip_bind() -> String {
@@ -369,6 +454,11 @@ pub struct ServerConfig {
     /// way the request is counted in `hoike_requests_multi_certid_total`.
     #[serde(default)]
     pub multi_certid: MultiCertId,
+    /// Serve the bundles this node holds at `GET /.well-known/ahu/` on the
+    /// OCSP listener, for other nodes to pull. Off by default: a bundle is
+    /// public, sealed data, but it is large.
+    #[serde(default)]
+    pub publish_bundles: bool,
     pub admin: Option<AdminConfig>,
     pub webui: Option<WebUiConfig>,
     /// Optional dedicated listener for the Prometheus `/metrics` endpoint, e.g.
@@ -1105,6 +1195,66 @@ impl Config {
                     "gossip.auth_mode must be \"required\" or \"permissive\" (got '{}')",
                     g.auth_mode
                 )));
+            }
+            let fail = |m: String| Err(crate::error::CoreError::Config(m));
+            if let Some(base) = &g.advertise_bundle_url {
+                if let Err(e) = parse_base_url(base) {
+                    return fail(format!("gossip.advertise_bundle_url: {e}"));
+                }
+                if !self.server.publish_bundles {
+                    return fail(
+                        "gossip.advertise_bundle_url needs server.publish_bundles = true: \
+                         the URL would name a route this node does not serve"
+                            .into(),
+                    );
+                }
+                if !g.enabled {
+                    return fail("gossip.advertise_bundle_url needs gossip.enabled = true".into());
+                }
+                if g.reannounce_secs == 0 {
+                    return fail("gossip.reannounce_secs must be at least 1".into());
+                }
+            }
+            if let Some(pull) = g.pull.as_ref().filter(|p| p.enabled) {
+                if !g.enabled {
+                    return fail("gossip.pull needs gossip.enabled = true".into());
+                }
+                if pull.allowed_hosts.is_empty() {
+                    return fail(
+                        "gossip.pull.allowed_hosts is empty: list every host (host or \
+                         host:port) bundles may be fetched from"
+                            .into(),
+                    );
+                }
+                for host in &pull.allowed_hosts {
+                    if host.is_empty() || host.contains(['/', '@', ' ', '?', '#']) {
+                        return fail(format!(
+                            "gossip.pull.allowed_hosts: '{host}' must be host or host:port"
+                        ));
+                    }
+                }
+                match pull.max_bundle_bytes {
+                    None | Some(0) => {
+                        return fail(
+                            "gossip.pull.max_bundle_bytes is required: the largest bundle, \
+                             in bytes, this node will download"
+                                .into(),
+                        );
+                    }
+                    Some(_) => {}
+                }
+                if pull.timeout_secs == 0 || pull.anti_entropy_secs == 0 {
+                    return fail(
+                        "gossip.pull.timeout_secs and anti_entropy_secs must be at least 1".into(),
+                    );
+                }
+                if pull.ca_cert.is_some() && pull.insecure {
+                    return fail(
+                        "gossip.pull.ca_cert pins TLS trust and gossip.pull.insecure allows \
+                         cleartext: set one"
+                            .into(),
+                    );
+                }
             }
         }
         let mut labels = std::collections::HashSet::new();

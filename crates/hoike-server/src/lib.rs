@@ -2,6 +2,8 @@ mod admin;
 mod forwarding;
 mod handlers;
 pub mod obs;
+pub mod publish;
+pub mod pull;
 pub mod signer_control;
 mod state;
 #[cfg(feature = "tls")]
@@ -19,13 +21,33 @@ use axum::Router;
 /// per scope. The generation identity is `ahu::manifest_digest` of the
 /// serialized manifest — it changes whenever any signed manifest metadata
 /// (epoch, window, continuity) changes, unlike the index digest, which only
-/// covers the index section. `bundle_url` stays `None` until a bundle
-/// retrieval route actually exists; announcing a fabricated URL would point
-/// receivers at nothing. Failures are logged, never fatal — gossip is
-/// best-effort and must not break a successful signing pass. Centralized
-/// here because this is the only crate that depends on both `ahu` (to parse)
-/// and `hoike-gossip` (to send).
+/// covers the index section. No URL is announced: use [`announce_bundle`]
+/// on a node that publishes its bundles. Failures are logged, never fatal —
+/// gossip is best-effort and must not break a successful signing pass.
+/// Centralized here because this is the only crate that depends on both
+/// `ahu` (to parse) and `hoike-gossip` (to send).
 pub async fn announce_bundle_scopes(gossip: &hoike_gossip::GossipNode, bytes: &[u8]) {
+    announce_scopes(gossip, bytes, None).await;
+}
+
+/// Announce a bundle this node has just produced and installed. When
+/// `gossip.advertise_bundle_url` is set (which requires
+/// `server.publish_bundles`), the announcement carries the bundle's
+/// by-digest URL on this node, so peers can pull it. A no-op without gossip.
+pub async fn announce_bundle(state: &AppState, bytes: &[u8]) {
+    let Some(gossip) = state.gossip.as_ref() else {
+        return;
+    };
+    let base = state
+        .admin
+        .config
+        .gossip
+        .as_ref()
+        .and_then(|g| g.advertise_bundle_url.as_deref());
+    announce_scopes(gossip, bytes, base).await;
+}
+
+async fn announce_scopes(gossip: &hoike_gossip::GossipNode, bytes: &[u8], base: Option<&str>) {
     let bundle = match ahu::Bundle::from_bytes(bytes) {
         Ok(b) => b,
         Err(e) => {
@@ -35,6 +57,7 @@ pub async fn announce_bundle_scopes(gossip: &hoike_gossip::GossipNode, bytes: &[
     };
     let producer_id = bundle.manifest.producer_id.clone();
     let manifest_digest = ahu::manifest_digest(&bundle.manifest_bytes);
+    let url = base.map(|base| publish::by_digest_url(base, &manifest_digest));
     for scope in &bundle.manifest.ca_scopes {
         if let Err(e) = gossip
             .announce_generation(
@@ -42,7 +65,7 @@ pub async fn announce_bundle_scopes(gossip: &hoike_gossip::GossipNode, bytes: &[
                 scope.issuer_key_hash.clone(),
                 scope.epoch,
                 manifest_digest,
-                None,
+                url.clone(),
             )
             .await
         {
@@ -50,6 +73,7 @@ pub async fn announce_bundle_scopes(gossip: &hoike_gossip::GossipNode, bytes: &[
         }
     }
 }
+
 /// The CAs this node signs, with the SHA-256 of each issuer key — the scope
 /// identity generation announcements carry.
 pub fn signed_scopes(config: &hoike_core::Config) -> Vec<(String, Vec<u8>)> {
@@ -240,7 +264,18 @@ async fn metrics_handler(State(state): State<AppState>) -> Response {
 pub fn build_router(state: AppState) -> Router {
     let mut app = Router::new()
         .route("/", post(handlers::handle_post))
-        .route("/", get(handlers::handle_get_root))
+        .route("/", get(handlers::handle_get_root));
+    // Off by default. Registered ahead of the OCSP-over-GET catch-all, which
+    // would otherwise answer these paths with `malformedRequest`.
+    if state.admin.config.server.publish_bundles {
+        app = app
+            .route("/.well-known/ahu/{name}", get(publish::by_label))
+            .route(
+                "/.well-known/ahu/by-digest/{digest}",
+                get(publish::by_digest),
+            );
+    }
+    let mut app = app
         .route("/{*path}", get(handlers::handle_get))
         .route("/{*path}", post(handlers::handle_post))
         .with_state(state.clone());

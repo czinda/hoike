@@ -361,6 +361,7 @@ mode = "edge"
 listen = "0.0.0.0:2560"
 max_request = 8192
 # multi_certid = "first"   # or "reject": malformedRequest for more than one CertID
+# publish_bundles = false  # true: serve this node's bundles at /.well-known/ahu/ for peers to pull
 
 # [signer]                      # signer and combined nodes only
 # standby = false               # true: sign nothing until POST /api/admin/signer/activate
@@ -397,6 +398,19 @@ auth_mode = "required"
 # [gossip.peer_identities]
 # edge-01 = "/etc/hoike/gossip/edge-01.pub.pem"
 # edge-02 = "/etc/hoike/gossip/edge-02.pub.pem"
+
+# Bundle distribution over gossip. Both halves are off by default.
+# advertise_bundle_url = "https://edge-01.example"   # needs server.publish_bundles = true
+# reannounce_secs = 300
+# [gossip.pull]
+# enabled = true
+# allowed_hosts = ["signer-01.example", "edge-02.example"]   # required: host or host:port
+# max_bundle_bytes = 268435456                               # required: no default
+# ca_cert = "/etc/hoike/fleet-ca.pem"   # trust only this CA for the fetch (default: public web roots)
+# insecure = false                      # true allows http:// URLs
+# timeout_secs = 120
+# anti_entropy_secs = 300
+# jitter_secs = 5
 ```
 
 Gossip authentication is enabled through an explicit rollout sequence, not
@@ -422,6 +436,37 @@ disagrees with the local `identity_key` is a fatal startup error. `hoike check`
 reports the effective mode and its unsigned-acceptance posture using the same
 policy loading. Unreachable gossip peers (a partition) only degrade gossip;
 OCSP serving continues independently.
+
+#### Bundle distribution over gossip (pull-on-announce)
+
+A node with `server.publish_bundles = true` serves the bundles it holds on the
+OCSP listener — `GET /.well-known/ahu/<label>.ahu` and
+`GET /.well-known/ahu/by-digest/<manifest SHA-256 hex>` (`ETag`,
+`If-None-Match`, single byte ranges, `application/vnd.hoike.ahu`, at most 8
+transfers at once, then `503` with `Retry-After`). The route is unauthenticated:
+a bundle is public, sealed data. With `gossip.advertise_bundle_url` the node's
+generation announcements carry the by-digest URL, and the node repeats them
+every `reannounce_secs`.
+
+A node with `[gossip.pull] enabled = true` fetches a generation a peer
+announces when it is newer than the one it holds for that CA, checks that the
+bytes are the announced manifest, and installs them with the same admission
+`hoike import` performs: seal trust, scope authorization, rollback and
+continuity. It fetches only `http(s)` URLs under `/.well-known/ahu/` on a host
+in `allowed_hosts`, follows no redirect, uses no proxy, and stops reading at
+`max_bundle_bytes`. A failed fetch leaves the node serving what it had and the
+host is left alone for 30 seconds, doubling to 10 minutes. An announcement of
+the node's own epoch under a different manifest is reported as a fork
+(`bundle_pull_fork`) and not fetched. An active signer pulls nothing; a
+standby signer pulls like an edge. Gossip still carries no status: with
+`gossip.pull` off or gossip disabled, nothing is fetched.
+
+Metrics: `hoike_bundle_pull_total{ca,result}` (`installed`, `rejected`,
+`error`, `refused_url`, `too_large`, `fork`), `hoike_bundle_pull_bytes_total`,
+`hoike_bundle_pull_duration_seconds`, `hoike_bundle_publish_total{result}`.
+Audit events: `bundle_pull_started`, `bundle_pull_installed`,
+`bundle_pull_rejected`, `bundle_pull_fork`. `hoike check` prints the publish
+and pull posture. Limits are listed under Known limitations.
 
 Bundle admission requires configured seal trust by default, including startup,
 hot reload, and recovery from committed snapshots. Existing deployments with no
@@ -954,7 +999,8 @@ are in [`docs/delivery-plans/`](docs/delivery-plans/README.md).
 | Sources | SQL issuance mirror: SQLite | 0.3.0 | **Partly** | A real, bundled SQLite. Power-loss behaviour is untested. Evidence: crates/hoike-sign/src/mirror/sqlite.rs (tests); CI: test. | [#27](https://github.com/czinda/hoike/issues/27) |
 | Sources | SQL issuance mirror: PostgreSQL | 0.3.0 | **Partly** | Live servers in CI, cleartext and TLS with a pinned CA. Managed and clustered databases untested. Evidence: CI: sql-mirrors (PostgreSQL 14, 17); `docs/qualification/sql-mirrors.md`. | [#25](https://github.com/czinda/hoike/issues/25) |
 | Sources | SQL issuance mirror: MariaDB | 0.3.0 | **Partly** | Live servers in CI, cleartext and TLS. The client also trusts public web roots, not only the pinned CA. Evidence: CI: sql-mirrors (MariaDB 10.11, 11.4); `docs/qualification/sql-mirrors.md`. | [#25](https://github.com/czinda/hoike/issues/25) |
-| Fleet | Gossip membership, signed generation announcements, fleet view | 0.2.0 | **No** | Loopback tests. An announcement is recorded; nothing is fetched. Channel not encrypted. Evidence: `crates/hoike-server/tests/gossip_announcements.rs`; `crates/hoike-cli/tests/gossip_startup.rs`. | [#21](https://github.com/czinda/hoike/issues/21) |
+| Fleet | Gossip membership, signed generation announcements, fleet view | 0.2.0 | **No** | Loopback tests. Channel not encrypted. Evidence: `crates/hoike-server/tests/gossip_announcements.rs`; `crates/hoike-cli/tests/gossip_startup.rs`. | [#21](https://github.com/czinda/hoike/issues/21) |
+| Fleet | Bundle pull-on-announce and the bundle retrieval route | main | **No** | Off by default. Full bundles; the first bundle is not pulled; in-memory download; no catalog. Four processes on loopback over http: no TLS fetch, no real network. Evidence: `crates/hoike-server/tests/bundle_pull.rs`; `crates/hoike-cli/tests/bundle_pull.rs`. | [#21](https://github.com/czinda/hoike/issues/21) |
 | Fleet | Signer exclusion and failover | 0.2.0 | **No** | No election, no lease, no fencing token. Manual active/standby with a written procedure: a standby that signs nothing until activated, a second signer reported (and optionally stalled) when seen over gossip, optional chained generations. Two-process loopback tests; no real outage, and gossip between two signer processes is not exercised. Evidence: `crates/hoike-core/tests/state_lock.rs`; `crates/hoike-cli/tests/signer_failover.rs`; `crates/hoike-server/tests/e2e.rs`. | [#20](https://github.com/czinda/hoike/issues/20) |
 | Management | Admin API: status, on-demand signing, bundle tooling, serials queries | 0.3.0 | **No** | In-process tests only. No external tool has driven it in any gate. Evidence: `crates/hoike-server/tests/serials_api.rs`; `crates/hoike-server/tests/e2e.rs`. |  |
 | Management | Web UI | 0.3.0 | **Partly** | Unit tests for the API client, session and role gating and three pages; a Chromium smoke of login, every page, a signing pass and viewer refusal. No accessibility audit, no upload-page tests, one browser. Evidence: `webui/src/App.test.tsx`; `webui/e2e/smoke.mjs`; `crates/hoike-server/tests/admin_headers.rs`; CI: check; CI: webui. | [#32](https://github.com/czinda/hoike/issues/32) |
@@ -965,7 +1011,7 @@ are in [`docs/delivery-plans/`](docs/delivery-plans/README.md).
 | Delivery | RPM spec | 0.3.0 | **No** | Targets RHEL 10 and later; RHEL 9 is not supported. Never built or installed. | [#15](https://github.com/czinda/hoike/issues/15) |
 | Delivery | NIAP, FIPS 140-3, STIG | — | **No** | Engineering self-assessments. hoike holds no certification or validation. Evidence: docs/security-target/ (self-assessment); `docs/niap-ppca-gap-matrix.md`. | [#33](https://github.com/czinda/hoike/issues/33) |
 
-35 capabilities: 2 qualified, 22 partly, 11 not.
+36 capabilities: 2 qualified, 22 partly, 12 not.
 
 <!-- status:end -->
 
@@ -999,10 +1045,20 @@ changes, regression evidence, migration requirements, and remaining release gate
   unreadable key material abort startup. Not yet
   covered: payload *confidentiality* and authentication of foca's SWIM liveness traffic
   (pings/acks).
-- **Gossip does not distribute bundles** — a `GenerationAnnouncement` records
-  the peer's epoch in the fleet view but does not fetch, verify, or install the
-  peer's bundle (no pull-on-announce); bundle movement is an operator/import
-  concern.
+- **Pull-on-announce is new and narrow** — off by default
+  (`server.publish_bundles`, `gossip.advertise_bundle_url`, `[gossip.pull]`).
+  A node's *first* bundle still arrives by file or `hoike import`: a node
+  with nothing to serve does not start, and pull only replaces a generation
+  it already holds. Full bundles only. The download is held in memory up to
+  `max_bundle_bytes`, one at a time, with no resume. A late node catches up
+  from repeated announcements (kept for an hour), not from a catalog. The
+  retrieval route has a concurrency cap and no per-client rate limit; put
+  the OCSP listener's usual front end in front of it. SWIM membership is
+  unauthenticated, which is why `allowed_hosts` is mandatory and never
+  derived from membership. An urgent revocation notice makes a node fetch
+  what has been announced at once; it carries no bundle of its own. Tested
+  with processes on loopback over `http://`; the TLS fetch path
+  (`ca_cert`), a real network and the compose example are not exercised.
 - **Writer exclusion is single-host** — the exclusive `.writer.lock` (flock)
   bounds writers on one machine and one local filesystem. It is not
   distributed signer fencing, and it is not qualified on network filesystems.

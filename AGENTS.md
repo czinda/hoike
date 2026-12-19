@@ -216,6 +216,19 @@ cargo run --bin hoike -- query --url http://localhost:2560 --serial 0A --issuer-
   generation table. Admin `/api/admin/gossip` returns members + per-node epoch and
   staleness (`epochs_behind`, last-heard age); the Gossip UI page renders both with
   color-coding.
+- **Pull-on-announce (C5)**: off by default. `server.publish_bundles` registers
+  `GET /.well-known/ahu/{name}` and `/by-digest/{digest}` ahead of the OCSP catch-all
+  (`hoike-server/src/publish.rs`; serves the committed snapshot, never the configured
+  path). `gossip.advertise_bundle_url` makes `announce_bundle` / `pull::announce_held`
+  carry the by-digest URL; signing paths call `hoike_server::announce_bundle(state, bytes)`.
+  `[gossip.pull]` (`hoike-server/src/pull.rs`): `need` decides (newer epoch → fetch;
+  same epoch, other manifest → fork, never fetched), `PullSettings::check_url` is the
+  URL policy (mandatory `allowed_hosts`, bundle route only, no redirects/proxy),
+  `pull_offer` downloads up to `max_bundle_bytes`, checks the announced manifest digest
+  and calls `ResponderState::install` — the same `install_into` `hoike import` uses, so
+  there is no admission path of its own and none may be added. Active signers never
+  pull (`may_pull`); a standby installs under `ctx.sources`. The gossip consumer in
+  `hoike-cli/src/main.rs` hands every message to `PullHandle::notify`.
 - **Gossip message authentication (FPT_ITT.1)**: Generation/urgent-revocation broadcasts
   are Ed25519-signed at the JSON payload boundary and verified on receive
   (`hoike-gossip/src/crypto.rs`, `broadcast.rs::receive_item`); forged/unsigned messages
@@ -296,8 +309,10 @@ cargo run --bin hoike -- query --url http://localhost:2560 --serial 0A --issuer-
 - **Signer election / lease / fencing (C4 phase B)**: none. Active/standby is manual
   (runbook §5); nothing proves the old signer is stopped, and no token reaches the
   edge. The lease on the SQL backends is the planned next step.
-- **Gossip bundle pull-on-announce**: Receiving a `GenerationAnnouncement` records it in
-  the generation table but does not yet fetch/verify/swap the peer's bundle.
+- **Pull-on-announce remainder**: a node's first bundle is never pulled (no bundle, no
+  start); full bundles only; no `catalog.json` — anti-entropy is the repeated
+  announcement; the download is in memory; no per-client rate limit on the route; the
+  TLS fetch (`ca_cert`), a real network and `deploy/compose` are untested.
 - **SQL mirror TLS remainder**: the MariaDB client cannot be limited to the pinned CA
   (it always adds the public web roots); no revocation checking, no leaf pinning, no
   reload of TLS material on a running signer. Managed and clustered databases are
@@ -326,7 +341,7 @@ delegated cert, live nonce, key rotation, syncrepl, on-demand signing, Prometheu
 metrics + audit log, ahu admin tooling, the M4 gossip fleet view, and the SQL
 issuance mirror with dogtag change feeds and the serials query API) are
 implemented. The design doc (`hoike-design.md`) is the roadmap — it describes the
-target architecture including automatic bundle pull-on-announce, which is not built. The README describes what runs today.
+target architecture. The README describes what runs today.
 
 See `docs/review-remediation.md` for all 29 review findings, migrations and evidence,
 `docs/audit-remediation-2026-10-23.md` for the October 2026 twelve-finding audit

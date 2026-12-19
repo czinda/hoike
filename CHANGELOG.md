@@ -144,6 +144,30 @@ delete the lines; `hoike check` names them.
 
 ### Added
 
+- **Bundles can travel over gossip: pull-on-announce**
+  ([#21](https://github.com/czinda/hoike/issues/21)). Off by default, in two
+  halves. `server.publish_bundles = true` serves the bundles a node holds at
+  `GET /.well-known/ahu/<label>.ahu` and
+  `/.well-known/ahu/by-digest/<manifest digest>` on the OCSP listener
+  (unauthenticated; ETag, single byte ranges, at most 8 transfers at once),
+  and `gossip.advertise_bundle_url` puts the by-digest URL in the node's
+  generation announcements and repeats them every `gossip.reannounce_secs`.
+  `[gossip.pull] enabled = true` makes a node fetch an announced generation
+  that is newer than the one it holds and install it with the admission
+  `hoike import` performs — seal trust, scope authorization, rollback and
+  continuity. `allowed_hosts` and `max_bundle_bytes` are required; a URL on
+  another host, off the bundle route, or `http://` without `insecure` is not
+  requested; redirects are not followed; a failing host is backed off. An
+  active signer never pulls, a standby does. New metrics
+  `hoike_bundle_pull_total{ca,result}`, `hoike_bundle_pull_bytes_total`,
+  `hoike_bundle_pull_duration_seconds`, `hoike_bundle_publish_total`; audit
+  events `bundle_pull_started` / `_installed` / `_rejected` / `_fork`; alerts
+  `HoikeBundlePullFailing` and `HoikeBundlePullFork`; `Publish:` and `Pull:`
+  lines in `hoike check`. Limits: a node's first bundle still arrives by file
+  or `hoike import`; full bundles only; the download is held in memory; a
+  late node catches up from repeated announcements, not a catalog; tested
+  between processes on one host over `http://` — the TLS fetch and a real
+  network are not. Runbook §5, "Pulling bundles over gossip".
 - **A standby signer, and a written failover**
   ([#20](https://github.com/czinda/hoike/issues/20), phase A). A new
   `[signer]` block for signer and combined nodes. `standby = true` starts a

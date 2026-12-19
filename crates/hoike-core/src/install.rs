@@ -80,6 +80,23 @@ pub fn install_bundle(
         )));
     }
 
+    // Strict state open: a missing or incomplete state directory is an
+    // operator error (init-state / restore), never a fresh timeline.
+    let state_path = config.storage.state_db.join("state.json");
+    let mut store = StateStore::open(&state_path)?;
+    install_into(config, label, bytes, &mut store)
+}
+
+/// The body of an installation, against a state store the caller already
+/// holds: the one [`install_bundle`] has just opened under the writer lock,
+/// or the one a running responder keeps
+/// ([`crate::ResponderState::install`]). Same checks, same commit order.
+pub(crate) fn install_into(
+    config: &Config,
+    label: &str,
+    bytes: &[u8],
+    store: &mut StateStore,
+) -> Result<InstallResult> {
     // Target resolution (S5): the selected CA destination, nothing else.
     let destination = config.bundle_destination(label)?;
 
@@ -96,10 +113,6 @@ pub fn install_bundle(
     let verification = authenticate_bundle(&bundle, &config.storage, now)?;
     validate_serving_profile(&bundle)?;
 
-    // Strict state open: a missing or incomplete state directory is an
-    // operator error (init-state / restore), never a fresh timeline.
-    let state_path = config.storage.state_db.join("state.json");
-    let mut store = StateStore::open(&state_path)?;
     store.check_rollback(&bundle)?;
     store.check_continuity(&bundle)?;
 

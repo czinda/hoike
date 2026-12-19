@@ -394,6 +394,38 @@ groups:
             serving; a down signer is not producing. Membership is not
             authority — check the node itself, not only the gossip view.
 
+      - alert: HoikeBundlePullFailing
+        # The node keeps serving the generation it holds, so nothing is wrong
+        # yet. `rejected` means a peer sent bytes that are not the announced
+        # generation or that admission refused; `refused_url` means a peer
+        # announced a URL outside `gossip.pull.allowed_hosts`.
+        expr: >-
+          sum by (instance, ca) (increase(hoike_bundle_pull_total{result=~"error|rejected|refused_url|too_large"}[30m])) > 0
+          and
+          sum by (instance, ca) (increase(hoike_bundle_pull_total{result="installed"}[30m])) == 0
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "hoike node {{ $labels.instance }} cannot pull CA {{ $labels.ca }}"
+          description: >-
+            Every pull of an announced generation for CA {{ $labels.ca }} in
+            the last 30 minutes failed. The node serves the generation it
+            holds until that expires. Read the `bundle_pull_rejected` audit
+            events: they name the peer, the URL and the reason.
+
+      - alert: HoikeBundlePullFork
+        expr: sum by (instance, ca) (increase(hoike_bundle_pull_total{result="fork"}[15m])) > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: "hoike node {{ $labels.instance }} was offered a forked generation for CA {{ $labels.ca }}"
+          description: >-
+            A peer announced the epoch this node already holds for CA
+            {{ $labels.ca }} under a different manifest. Two signers produced
+            the same epoch. Nothing was fetched. Stop one signer; the
+            `bundle_pull_fork` audit event names the announcing node.
+
       - alert: HoikeGossipNoPeers
         # A node that sees only itself has either lost the mesh or was never
         # seeded. Gossip carries no authority, so this is informational — but

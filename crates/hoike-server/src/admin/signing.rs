@@ -102,9 +102,7 @@ pub async fn sign_ca(
             .into_response();
     }
     // Announce the new generation to the mesh (best-effort; never fails the API).
-    if let Some(g) = state.gossip.as_ref() {
-        crate::announce_bundle_scopes(g, &signed.bytes).await;
-    }
+    crate::announce_bundle(&state, &signed.bytes).await;
     Json(serde_json::json!({
         "status": "ok",
         "ca_label": signed.label,
@@ -201,10 +199,8 @@ pub async fn sign_all(State(state): State<AppState>, auth: Authenticated) -> imp
         )
             .into_response();
     }
-    if let Some(g) = state.gossip.as_ref() {
-        for s in &signed {
-            crate::announce_bundle_scopes(g, &s.bytes).await;
-        }
+    for s in &signed {
+        crate::announce_bundle(&state, &s.bytes).await;
     }
     let scopes: Vec<serde_json::Value> = signed
         .iter()

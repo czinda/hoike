@@ -123,6 +123,44 @@ edge. Plus a fuzz target on the catalog parser if `catalog.json` is consumed.
 (`docs/operations.md:105`, `:849`); README limitation `:786`; `deploy/compose`
 switched to pull so the example exercises it.
 
+## Progress (2026-12-19)
+
+Decision 1 is "build". **The first cut is built**; what the plan asked for
+and what exists differ as follows.
+
+- Task 1 (route): `hoike-server/src/publish.rs`, by label and by manifest
+  digest, `server.publish_bundles`, concurrency cap of 8, ETag and single
+  ranges. **Not built:** `catalog.json`; a per-client rate limit.
+- Task 2 (URL): `gossip.advertise_bundle_url`; every node that publishes
+  announces, so a fetch can come from any of them.
+- Tasks 3–5 (puller, triggers, anti-entropy): `hoike-server/src/pull.rs`.
+  One worker, `jitter_secs`, per-host back-off 30 s → 10 min, redirects and
+  proxies off, mandatory `allowed_hosts`. Anti-entropy is the announcing
+  side repeating itself (`gossip.reannounce_secs`) plus the puller re-reading
+  the generation table (`anti_entropy_secs`), in place of a catalog
+  exchange. Candidates are the URLs announced, not URLs derived from
+  membership. An urgent revocation notice triggers an immediate pass over
+  what has been announced. The download is in memory, not a temporary file
+  in the state path, so it adds no durable write of its own; installation
+  is `install_into`, with its existing crash points.
+- Task 6 (signer side): an active signer never pulls; a standby does.
+- Task 7 (metrics): four metrics, four audit events, two alert rules with
+  promtool tests.
+- Task 8 (tests): `hoike-server/tests/bundle_pull.rs` (12: route, honest
+  pull, wrong bytes, unpinned seal, replay, oversize with and without a
+  Content-Length, URL policy, redirect, fork, signer/standby, back-off,
+  urgent, announced URL) and `hoike-cli/tests/bundle_pull.rs` (four
+  processes: convergence with no file copied, a late node catching up from
+  another edge after the signer is gone, a node with pull off staying put).
+  **Not built:** a fuzz target (there is no catalog parser); a process-level
+  urgent-revocation run.
+- Task 9 (docs): README, runbook §5 and §6, design §6.3, status table.
+  **Not done:** `deploy/compose` still uses the shared volume — it cannot be
+  run here, and an untested example would claim more than is known.
+
+Open before this is called qualified: a fetch over TLS with `ca_cert`, a
+run across real hosts, the first-bundle bootstrap, and the compose example.
+
 ## Dependencies and ordering
 
 - Independent of [C4](C4-signer-election.md), but C4's Phase A item 3 (foreign

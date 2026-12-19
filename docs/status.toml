@@ -279,7 +279,17 @@ implemented = "0.2.0"
 qualified = "no"
 evidence = ["crates/hoike-server/tests/gossip_announcements.rs", "crates/hoike-cli/tests/gossip_startup.rs"]
 tracking = 21
-notes = "Loopback tests. An announcement is recorded; nothing is fetched. Channel not encrypted."
+notes = "Loopback tests. Channel not encrypted."
+
+[[capability]]
+id = "gossip.pull"
+area = "Fleet"
+title = "Bundle pull-on-announce and the bundle retrieval route"
+implemented = "main"
+qualified = "no"
+evidence = ["crates/hoike-server/tests/bundle_pull.rs", "crates/hoike-cli/tests/bundle_pull.rs"]
+tracking = 21
+notes = "Off by default. Full bundles; the first bundle is not pulled; in-memory download; no catalog. Four processes on loopback over http: no TLS fetch, no real network."
 
 [[capability]]
 id = "signer.failover"
