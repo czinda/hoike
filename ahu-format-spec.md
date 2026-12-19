@@ -543,7 +543,7 @@ expected working-set digest in `producer extensions` so mirrors can self-check.
 
 A producer that holds both the base and the full bundle a delta leads to — the
 *target* — MAY put the target's identity in the delta, in two manifest
-extensions (key 11):
+extensions (key 13):
 
 | Extension | Value (byte string) |
 |---|---|

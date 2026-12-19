@@ -30,6 +30,11 @@ Decision 2 is "both, in order". **Phase A is built**; phase B is not started.
   The reader now admits a full bundle more than one epoch ahead without the
   link, and the setting waits until every edge is upgraded.
 
+Phase B has a design note, **awaiting a decision**:
+[C4-signer-lease-design-note.md](C4-signer-lease-design-note.md). It proposes
+that the lease store issue the epoch, in place of both B4 proposals below, so
+that no edge, format or gossip change is needed.
+
 Not done in phase A: detection between two signer *processes* over real gossip
 is not in a test (the unit under test is fed the announcement); no web UI
 page; `signer_activated` does not trigger a pass by itself.
