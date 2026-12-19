@@ -126,6 +126,24 @@ mod imp {
             "hoike_bundle_load_failures_total",
             "Bundle load/reload failures, by CA and reason"
         );
+        describe_counter!(
+            "hoike_bundle_pull_total",
+            "Attempts to fetch and install a generation another node announced, by CA \
+             and result (installed|rejected|error|refused_url|too_large|fork)"
+        );
+        describe_counter!(
+            "hoike_bundle_pull_bytes_total",
+            "Bytes of bundle downloaded from peers, by CA"
+        );
+        describe_histogram!(
+            "hoike_bundle_pull_duration_seconds",
+            "Time from starting a bundle fetch to its installation or refusal, by CA"
+        );
+        describe_counter!(
+            "hoike_bundle_publish_total",
+            "Requests to the bundle retrieval route, by result \
+             (ok|partial|not_modified|not_found|busy|bad_range)"
+        );
         describe_histogram!(
             "hoike_signer_generation_duration_seconds",
             "Signer bundle-generation latency in seconds, by CA"
@@ -270,6 +288,23 @@ mod imp {
         .increment(1);
     }
 
+    pub fn record_bundle_pull(ca: &str, result: &'static str, bytes: u64, seconds: f64) {
+        metrics::counter!("hoike_bundle_pull_total", "ca" => ca.to_string(), "result" => result)
+            .increment(1);
+        if bytes > 0 {
+            metrics::counter!("hoike_bundle_pull_bytes_total", "ca" => ca.to_string())
+                .increment(bytes);
+        }
+        if seconds > 0.0 {
+            metrics::histogram!("hoike_bundle_pull_duration_seconds", "ca" => ca.to_string())
+                .record(seconds);
+        }
+    }
+
+    pub fn record_bundle_publish(result: &'static str) {
+        metrics::counter!("hoike_bundle_publish_total", "result" => result).increment(1);
+    }
+
     pub fn record_bundle_load_failure(ca: &str, reason: &'static str) {
         metrics::counter!(
             "hoike_bundle_load_failures_total",
@@ -395,6 +430,10 @@ mod imp {
     pub fn record_completeness_downgrade(_ca: &str) {}
     #[inline]
     pub fn record_bundle_load_failure(_ca: &str, _reason: &'static str) {}
+    #[inline]
+    pub fn record_bundle_pull(_ca: &str, _result: &'static str, _bytes: u64, _seconds: f64) {}
+    #[inline]
+    pub fn record_bundle_publish(_result: &'static str) {}
     #[inline]
     pub fn record_signer_generation(_ca: &str, _seconds: f64) {}
 

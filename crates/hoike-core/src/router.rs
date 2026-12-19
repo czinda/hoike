@@ -151,6 +151,18 @@ pub struct ScopeDetail {
     pub window: ahu::Window,
 }
 
+/// One bundle being served, with the immutable file that holds its bytes.
+#[derive(Debug, Clone)]
+pub struct CommittedBundle {
+    pub label: String,
+    /// `state_db/generations/<sha256>.ahu`.
+    pub path: std::path::PathBuf,
+    pub producer_id: String,
+    pub manifest_digest: [u8; 32],
+    /// `(issuer_key_hash, epoch)` for each CA scope in the manifest.
+    pub scopes: Vec<(Vec<u8>, u64)>,
+}
+
 /// The responder's loaded state: bundles indexed by CA scope,
 /// with persistent anti-rollback state.
 pub struct ResponderState {
@@ -398,6 +410,62 @@ impl ResponderState {
             store.get_high_water(producer_id, issuer_key_hash_hex)?,
             store.get_manifest_digest(producer_id, issuer_key_hash_hex)?,
         ))
+    }
+
+    /// Install bundle bytes for `label` on this running node and serve them.
+    ///
+    /// The same installation `hoike import` performs — authentication under
+    /// the configured trust, serving profile, rollback and continuity checks,
+    /// snapshot, descriptor commit, publication of the configured path — run
+    /// against the state store this responder holds, under the writer lock it
+    /// already retains. The working set is then rebuilt from disk, so the
+    /// bundle is served as soon as this returns. A refusal changes nothing.
+    pub fn install(&self, label: &str, bytes: &[u8]) -> Result<crate::install::InstallResult> {
+        let mut store = self
+            .state_store
+            .lock()
+            .map_err(|e| CoreError::StateStore(format!("state store lock poisoned: {e}")))?;
+        let result = crate::install::install_into(&self.config, label, bytes, &mut store)?;
+        let scope_map = load_scope_map(&self.config, &mut store)?;
+        self.scope_map.store(Arc::new(scope_map));
+        info!(ca = label, "bundle installed on the running node");
+        Ok(result)
+    }
+
+    /// The committed snapshot of every bundle being served, by CA label:
+    /// the immutable file under `state_db/generations/`, never a configured
+    /// path that a writer may be replacing.
+    pub fn committed_bundles(&self) -> Vec<CommittedBundle> {
+        let Ok(store) = self.state_store.lock() else {
+            return Vec::new();
+        };
+        let map = self.scope_map.load();
+        let mut out: Vec<CommittedBundle> = Vec::new();
+        for entries in map.entries.values() {
+            for entry in entries {
+                if out.iter().any(|b| b.label == entry.ca_label) {
+                    continue;
+                }
+                let Some(path) = store.active_bundles().get(&entry.ca_label) else {
+                    continue;
+                };
+                let bundle = &map.bundles[entry.bundle_idx];
+                out.push(CommittedBundle {
+                    label: entry.ca_label.clone(),
+                    path: path.clone(),
+                    producer_id: bundle.manifest.producer_id.clone(),
+                    manifest_digest: ahu::manifest_digest(&bundle.manifest_bytes),
+                    scopes: bundle
+                        .manifest
+                        .ca_scopes
+                        .iter()
+                        .map(|s| (s.issuer_key_hash.clone(), s.epoch))
+                        .collect(),
+                });
+            }
+        }
+        out.sort_by(|a, b| a.label.cmp(&b.label));
+        out
     }
 
     /// Hot-reload all bundles from disk with anti-rollback checks.

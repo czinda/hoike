@@ -109,11 +109,10 @@ directory above all, must be writable by that uid or the first write fails with
 `Permission denied (os error 13)`. Only port 2560 is exposed; publish the admin
 and metrics listeners yourself, on a private interface.
 
-How a bundle gets from signer to edge is your choice and hoike does not do it
-for you: a shared read-only volume, `rsync`, an artifact store, or a USB stick.
-Automatic pull-on-announce over gossip is in the design document and is **not
-implemented** — receiving a generation announcement records it in the fleet
-table and nothing more.
+How a bundle gets from signer to edge is your choice: a shared read-only
+volume, `rsync`, an artifact store, a USB stick — or, since this release,
+hoike itself over gossip (§5, "Pulling bundles over gossip"). That is off by
+default, and a node's first bundle always arrives by one of the other means.
 
 ---
 
@@ -365,6 +364,74 @@ a bundle changes: entries are stored and signed under the NULL form, and a
 response carries the CertID as it was signed. A parameter that is neither
 absent nor NULL matches nothing.
 
+### Pulling bundles over gossip
+
+Instead of moving files, nodes can fetch each generation from one another.
+It needs authenticated gossip (README, rollout sequence) and two settings.
+
+On every node that should hand out bundles — the signer, and normally every
+edge, so the signer's link does not serve the whole fleet:
+
+```toml
+[server]
+publish_bundles = true
+
+[gossip]
+advertise_bundle_url = "https://ocsp-1.example"   # this node, as peers reach it
+```
+
+On every node that should fetch:
+
+```toml
+[gossip.pull]
+enabled = true
+allowed_hosts = ["signer-1.example", "ocsp-1.example", "ocsp-2.example"]
+max_bundle_bytes = 268435456
+```
+
+What happens: the signer announces each generation with its URL; a node that
+holds an older generation for that CA waits up to `jitter_secs`, fetches the
+bundle, checks it is the announced manifest, and installs it exactly as
+`hoike import` would. It then announces it too. Every node that publishes
+repeats its announcements every `reannounce_secs` (default 300), and every
+node that pulls re-reads what it has heard every `anti_entropy_secs`
+(default 300) — that is how a node that was down catches up. An urgent
+revocation notice skips the waits.
+
+Things to know before turning it on:
+
+- **The first bundle is still yours to deliver.** A node with no bundle does
+  not start. `hoike import` it once; pull keeps it current afterwards.
+- **`allowed_hosts` is the security boundary of the fetch.** List exactly the
+  `host` or `host:port` of each peer's `advertise_bundle_url`. An announcement
+  naming any other host, another path, or `http://` (without `insecure`) is
+  not requested at all (`result="refused_url"`). Do not widen it to a
+  wildcard proxy or a load balancer that reaches other services.
+- **The seal is the authentication; TLS protects the transfer.** A pulled
+  bundle passes the same seal, scope, rollback and continuity checks as a
+  file. Use `https` with `ca_cert` for a private CA. `insecure = true`
+  allows cleartext `http://` and is for a closed network.
+- **Give the pulling node a writable `bundle_dir`.** The installation is
+  committed to the state directory first and then written to
+  `<bundle_dir>/<label>.ahu`; on a read-only bundle volume the node still
+  serves the new generation, logs `bundle_install_publication_warning`, and
+  after a restart recovers it from the state directory.
+- **Stop the file delivery, or leave it — not half of it.** The directory
+  poll keeps running. A file job that delivers an *older* bundle after a
+  newer one was pulled is refused as a rollback and pages
+  `HoikeBundleRollbackRejected`.
+- **An active signer never pulls.** A standby signer does, so it stays level
+  for failover without a delivery job.
+- **Memory.** One download at a time, held in memory: budget
+  `max_bundle_bytes` on top of the serving footprint, and the same per
+  concurrent transfer (at most 8) on a node that publishes.
+
+`hoike check` prints `Publish:` and `Pull:` lines for the effective posture.
+Watch `hoike_bundle_pull_total{result}`; the audit events
+`bundle_pull_started`, `bundle_pull_installed`, `bundle_pull_rejected` and
+`bundle_pull_fork` name the peer and URL. Pull has run between processes on
+one host only (`docs/delivery-plans/C5-gossip-pull-on-announce.md`).
+
 ### A standby signer
 
 There is no election. One signer per CA is active because you made it so, and
@@ -479,7 +546,7 @@ than an epoch number, which only orders generations within a scope.
 
 ## 6. Monitoring
 
-`deploy/prometheus/hoike.rules.yml` ships 18 alerts with promtool unit tests
+`deploy/prometheus/hoike.rules.yml` ships 25 alerts with promtool unit tests
 (`deploy/prometheus/tests/`), and `deploy/grafana/hoike-dashboard.json` is a
 reference dashboard. The `for:` durations and thresholds are calibrated for a
 24-hour validity window with a 1-hour batch interval; retune them to your own
@@ -511,7 +578,9 @@ refused at startup rather than silently ignored.
 | `HoikeForeignSignerSeen` | critical | A signer received another node's generation for a CA it signs, ahead of or forked from its own. Two signers are producing. | Stop one of them before anything else. `foreign_signer_seen` audit events and `GET /api/admin/signer` name both nodes. §5 (Signer failover). |
 | `HoikeSignerStalled` | critical | A signer with `on_foreign_signer = "stall"` stopped signing after such a sighting. | Decide which signer is the active one, stop the other, then `POST /api/admin/signer/activate` on the one that stays. |
 | `HoikeNoActiveSigner` | warning | Every scraped signer has been in standby or stalled for 15 minutes. | If the active signer is down, fail over (§5). |
-| `HoikeGossipMembersDown` / `HoikeGossipNoPeers` | warning / info | Fleet membership shrank or is empty. | Informational only: gossip carries no serving dependency today. |
+| `HoikeBundlePullFailing` | warning | Every pull of an announced generation for a CA failed for 30 minutes. The node serves what it holds. | `bundle_pull_rejected` audit events name the peer, URL and reason: `refused_url` is an `allowed_hosts` mismatch, `too_large` is `max_bundle_bytes`, `rejected` is a wrong or inadmissible bundle (§7), `error` is the transfer. |
+| `HoikeBundlePullFork` | critical | A peer announced this node's epoch under a different manifest. Nothing was fetched. | Two signers produced the same epoch. Stop one; §5 (Signer failover). |
+| `HoikeGossipMembersDown` / `HoikeGossipNoPeers` | warning / info | Fleet membership shrank or is empty. | No serving dependency. With pull-on-announce, a node outside the mesh stops receiving generations: check `hoike_bundle_epoch` on it. |
 | `HoikeSha1CertIdsPersist` | info | Clients still sending SHA-1 CertIDs after 24 hours. | Plan the client migration before narrowing `certid_compat` from `dual`. |
 
 **Request status on a forwarding node.** `hoike_requests_total{status}` says
@@ -529,7 +598,9 @@ carries the operationally significant events: `bundle_admission`,
 `bundle_load_failed`, `bundle_install`, `bundle_install_committed`,
 `bundle_install_publication_warning`, `signer_generation`,
 `signer_generation_failed`, `signer_standby`, `signer_activated`,
-`foreign_signer_seen`, `signer_stalled`, `routing_collision`,
+`foreign_signer_seen`, `signer_stalled`, `bundle_pull_started`,
+`bundle_pull_installed`, `bundle_pull_rejected`, `bundle_pull_fork`,
+`routing_collision`,
 `completeness_downgraded`, `request_rejected` and `serials_query`. Route it to a longer-retention sink
 than ordinary diagnostics.
 
@@ -1180,8 +1251,11 @@ Collected from the sections above, for the person reading this at 3 a.m.:
   upgrade every edge before sealing with ML-DSA or RSA.
 - The edge poll re-verifies the entire bundle every 15 s; at large bundle sizes
   that is measurable CPU.
-- Gossip carries no serving dependency: a gossip alert is informational.
-  Pull-on-announce is not implemented.
+- Gossip carries no serving dependency: a node cut off from the mesh keeps
+  serving what it holds. With pull-on-announce on, it also stops receiving
+  new generations until it rejoins — the expiry alerts still cover that.
+- Pull-on-announce never delivers a node's first bundle, and a pulling node
+  wants a writable `bundle_dir` (§5).
 - The container image runs as uid 65532. Mounted state volumes must be
   writable by it; the bundle volume may stay read-only.
 

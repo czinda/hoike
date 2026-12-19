@@ -15,8 +15,9 @@
 > signer-side `[crypto]` policy
 > ([docs/crypto-inventory-2026-12-16.md](docs/crypto-inventory-2026-12-16.md)). Broadcast authentication for gossip is
 > implemented (Ed25519-signed, named-origin, explicit `auth_mode`); gossip
-> payload confidentiality, SWIM liveness authentication, and automatic bundle
-> pull-on-announce remain planned. Full PKIX seal chain validation and several
+> payload confidentiality and SWIM liveness authentication remain planned.
+> Bundle pull-on-announce is implemented for full bundles (§6.3), off by
+> default. Full PKIX seal chain validation and several
 > revocation source adapters also remain planned. The October 2026 audit
 > remediation closure is recorded in
 > [docs/audit-remediation-2026-10-23.md](docs/audit-remediation-2026-10-23.md).
@@ -428,9 +429,16 @@ and a fencing token that mirrors check, remain to be built.
 
 > **Implementation status after security remediation:** Membership and generation
 > announcements are implemented, with bounded generation storage and signed
-> broadcasts authorized through `peer_identities`. Automatic anti-entropy bundle
-> pull remains unimplemented. SWIM liveness is not authenticated and payloads are
-> not encrypted. See the [remediation ledger](docs/review-remediation.md) for
+> broadcasts authorized through `peer_identities`. Pull-on-announce is
+> implemented for full bundles and is off by default: a node that publishes
+> (`server.publish_bundles`, `gossip.advertise_bundle_url`) announces a
+> by-digest URL and repeats it; a node with `[gossip.pull]` fetches a newer
+> generation from an allow-listed host and installs it through ordinary
+> admission. Anti-entropy is that repeated announcement, not a catalog
+> exchange. A node's first bundle is not pulled, an urgent notice triggers a
+> fetch of the announced full bundle (there are no deltas), and pull has run
+> on loopback only. SWIM liveness is not authenticated and payloads are not
+> encrypted, which is why the fetch allow-list is mandatory configuration. See the [remediation ledger](docs/review-remediation.md) for
 > tested behavior and deployment qualifications.
 
 SWIM via `foca`, or Scuttlebutt via `chitchat`. Three uses, and nothing else:

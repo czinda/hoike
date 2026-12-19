@@ -67,6 +67,9 @@ pub struct GenRecord {
     pub issuer_key_hash: String,
     pub epoch: u64,
     pub manifest_digest: String,
+    /// Where the announcing node says the bundle can be fetched, if it
+    /// publishes bundles.
+    pub bundle_url: Option<String>,
     /// Wall-clock (Unix seconds) when this announcement was last observed.
     pub last_seen_unix: u64,
 }
@@ -356,7 +359,7 @@ impl GossipNode {
             epoch,
             manifest_digest,
             origin_node,
-            ..
+            bundle_url,
         } = msg
         else {
             return;
@@ -380,11 +383,13 @@ impl GossipNode {
             issuer_key_hash: ikh_hex,
             epoch: *epoch,
             manifest_digest: hex::encode(manifest_digest),
+            bundle_url: bundle_url.clone(),
             last_seen_unix: now,
         });
         if *epoch >= entry.epoch {
             entry.epoch = *epoch;
             entry.manifest_digest = hex::encode(manifest_digest);
+            entry.bundle_url = bundle_url.clone();
         }
         entry.last_seen_unix = now;
     }

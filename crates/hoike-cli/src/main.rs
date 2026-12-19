@@ -502,6 +502,27 @@ async fn run_server(config_path: PathBuf) {
             // compute per-node staleness.
             let consumer_node = gossip_node.clone();
             let consumer_state = app_state.clone();
+            // Pull-on-announce: fetch and admit the generations peers
+            // announce. Off unless `[gossip.pull] enabled = true`.
+            let puller = match hoike_server::pull::PullSettings::from_config(&config) {
+                Ok(Some(settings)) => {
+                    info!("gossip pull-on-announce enabled");
+                    Some(hoike_server::pull::spawn(app_state.clone(), settings))
+                }
+                Ok(None) => None,
+                Err(e) => {
+                    eprintln!("gossip pull startup failed: {e}");
+                    std::process::exit(1);
+                }
+            };
+            // A node that publishes its bundles says again, on an interval,
+            // what it holds: a late or recovering node catches up from that.
+            if gossip_cfg.advertise_bundle_url.is_some() {
+                hoike_server::pull::spawn_announcer(
+                    app_state.clone(),
+                    std::time::Duration::from_secs(gossip_cfg.reannounce_secs.max(1)),
+                );
+            }
             tokio::spawn(async move {
                 while let Some(msg) = msg_rx.recv().await {
                     match &msg {
@@ -523,9 +544,9 @@ async fn run_server(config_path: PathBuf) {
                             // On a signer: is this another signer producing
                             // for one of this node's own CAs?
                             hoike_server::weigh_generation_announcement(&consumer_state, &msg);
-                            // Bundle pull-on-announce is future work: fetch
-                            // from bundle_url, verify anti-rollback, then
-                            // swap into the router via responder.reload().
+                            if let Some(puller) = &puller {
+                                puller.notify(&msg);
+                            }
                         }
                         hoike_gossip::GossipMessage::UrgentRevocation {
                             producer_id,
@@ -537,8 +558,11 @@ async fn run_server(config_path: PathBuf) {
                                 origin = %origin_node,
                                 producer = %producer_id,
                                 epoch,
-                                "received urgent revocation notice — would pull delta"
+                                "received urgent revocation notice"
                             );
+                            if let Some(puller) = &puller {
+                                puller.notify(&msg);
+                            }
                         }
                     }
                 }
@@ -1100,10 +1124,8 @@ async fn run_signer_loop(
                         "signer loop: bundles produced and reloaded"
                     );
                     // Announce each new generation to the mesh (best-effort).
-                    if let Some(g) = gossip.as_ref() {
-                        for s in &signed {
-                            hoike_server::announce_bundle_scopes(g, &s.bytes).await;
-                        }
+                    for s in &signed {
+                        hoike_server::announce_bundle(&state, &s.bytes).await;
                     }
                 }
             }
@@ -1200,7 +1222,7 @@ async fn urgent_revocation_pass(
                 if let Err(e) = state.responder.reload() {
                     error!(ca = ca.label, error = %e, "urgent: reload failed after production");
                 } else if let Some(g) = gossip.as_ref() {
-                    hoike_server::announce_bundle_scopes(g, &signed.bytes).await;
+                    hoike_server::announce_bundle(state, &signed.bytes).await;
                     match hoike_sign::decode_issuer_key(ca) {
                         Ok(key_bytes) => {
                             use sha2::Digest as _;
@@ -2540,6 +2562,65 @@ fn check_trusted_channels(config: &hoike_core::Config) {
                 eprintln!("    FAIL: gossip authentication configuration: {e}");
                 hard_fail = true;
             }
+        }
+    }
+
+    // Bundle distribution: what this node serves to peers and what it will
+    // fetch from them.
+    if config.server.publish_bundles {
+        println!(
+            "    Publish:   bundles are served at /.well-known/ahu/ on the OCSP listener \
+             (unauthenticated; at most 8 transfers at once){}",
+            match config
+                .gossip
+                .as_ref()
+                .and_then(|g| g.advertise_bundle_url.as_deref())
+            {
+                Some(base) => format!("; announced as {base}"),
+                None => "; not announced (gossip.advertise_bundle_url is unset)".to_owned(),
+            }
+        );
+    }
+    match hoike_server::pull::PullSettings::from_config(config) {
+        Ok(Some(_)) => {
+            let pull = config.gossip.as_ref().and_then(|g| g.pull.as_ref());
+            if let Some(pull) = pull {
+                println!(
+                    "    Pull:      announced generations are fetched from {} and admitted like \
+                     an imported file (limit {} bytes){}",
+                    pull.allowed_hosts.join(", "),
+                    pull.max_bundle_bytes.unwrap_or(0),
+                    if pull.insecure {
+                        " — INSECURE: http:// allowed; the seal still authenticates the bundle, \
+                         the transfer is neither private nor protected from interference"
+                    } else {
+                        ""
+                    }
+                );
+                if config.needs_signing() && !config.signer.standby {
+                    println!(
+                        "               this node is an active signer and pulls nothing until \
+                         it is a standby"
+                    );
+                }
+                let no_seal_trust = config.storage.seal_signer_pins.is_empty()
+                    && config
+                        .storage
+                        .seal_trust_anchors
+                        .as_ref()
+                        .is_none_or(|anchors| anchors.is_empty());
+                if no_seal_trust {
+                    println!(
+                        "    WARNING:   no seal_signer_pins or seal_trust_anchors are configured; \
+                         every pulled bundle is refused"
+                    );
+                }
+            }
+        }
+        Ok(None) => {}
+        Err(e) => {
+            eprintln!("    FAIL: gossip pull configuration: {e}");
+            hard_fail = true;
         }
     }
 
