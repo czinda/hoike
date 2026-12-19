@@ -141,6 +141,7 @@ sets:
 | PKCS#11 with ML-DSA against Kryoptic (`pkcs11_kryoptic`) | the Kryoptic module (`HOIKE_KRYOPTIC_MODULE` or a standard path) | `HOIKE_REQUIRE_KRYOPTIC` |
 | ML-DSA against OpenSSL — responses, CRLs and bundle seals (`crypto_agility`) | `openssl` 3.5 or later | `HOIKE_REQUIRE_OPENSSL_MLDSA` |
 | PostgreSQL and MariaDB mirrors (`mirror::`, features `mirror-postgres,mirror-mariadb`) | servers reachable at `HOIKE_TEST_PG_DSN` and `HOIKE_TEST_MY_DSN` | `HOIKE_REQUIRE_SQL_MIRRORS` |
+| Signer lease (`mirror::lease` in `hoike-sign`; `--test signer_lease` in `hoike-cli`, both with the same features) | the same two DSNs | `HOIKE_REQUIRE_SQL_LEASE` |
 | Mirror TLS (`mirror::…::tls_live_*`, same features) | the lab `scripts/sql-mirror-tls-lab.sh up DIR` starts (Docker, OpenSSL); source `DIR/env` | `HOIKE_REQUIRE_SQL_MIRROR_TLS` |
 
 Supply-chain checks run the same way CI runs them:
@@ -367,6 +368,13 @@ max_request = 8192
 # standby = false               # true: sign nothing until POST /api/admin/signer/activate
 # on_foreign_signer = "alert"   # or "stall": stop signing when another signer is seen (needs gossip)
 # chain_generations = false     # true: each generation names its predecessor; upgrade every edge first
+#
+# [signer.lease]                # several active signers, one signs: docs/operations.md §5
+# backend = "postgres"          # or "mariadb"; needs --features mirror-postgres / mirror-mariadb
+# dsn_env = "HOIKE_LEASE_DSN"   # name of the environment variable holding the DSN
+# tls_ca = "/etc/hoike/lease-ca.pem"
+# holder = "signer-1"           # unique per signer host; default: gossip.node_name
+# ttl_secs = 60                 # takeover bound; margin_secs = 15
 
 [storage]
 bundle_dir = "/var/lib/hoike/bundles"
@@ -1055,7 +1063,7 @@ are in [`docs/delivery-plans/`](docs/delivery-plans/README.md).
 | Sources | SQL issuance mirror: MariaDB | 0.3.0 | **Partly** | Live servers in CI, cleartext and TLS. The client also trusts public web roots, not only the pinned CA. Evidence: CI: sql-mirrors (MariaDB 10.11, 11.4); `docs/qualification/sql-mirrors.md`. | [#25](https://github.com/czinda/hoike/issues/25) |
 | Fleet | Gossip membership, signed generation announcements, fleet view | 0.2.0 | **No** | Loopback tests. Channel not encrypted. Evidence: `crates/hoike-server/tests/gossip_announcements.rs`; `crates/hoike-cli/tests/gossip_startup.rs`. | [#21](https://github.com/czinda/hoike/issues/21) |
 | Fleet | Bundle pull-on-announce and the bundle retrieval route | main | **No** | Off by default. Full bundles; the first bundle is not pulled; in-memory download; no catalog. Four processes on loopback over http: no TLS fetch, no real network. Evidence: `crates/hoike-server/tests/bundle_pull.rs`; `crates/hoike-cli/tests/bundle_pull.rs`. | [#21](https://github.com/czinda/hoike/issues/21) |
-| Fleet | Signer exclusion and failover | 0.2.0 | **No** | No election, no lease, no fencing token. Manual active/standby with a written procedure: a standby that signs nothing until activated, a second signer reported (and optionally stalled) when seen over gossip, optional chained generations. Two-process loopback tests; no real outage, and gossip between two signer processes is not exercised. Evidence: `crates/hoike-core/tests/state_lock.rs`; `crates/hoike-cli/tests/signer_failover.rs`; `crates/hoike-server/tests/e2e.rs`. | [#20](https://github.com/czinda/hoike/issues/20) |
+| Fleet | Signer exclusion and failover | main | **No** | Off by default: without [signer.lease], manual active/standby with a written procedure, a second signer reported (and optionally stalled) when seen over gossip, optional chained generations. With it (builds with mirror-postgres / mirror-mariadb only), a PostgreSQL or MariaDB row per CA picks the signer, issues every epoch and clears every bundle before publication; takeover within the TTL, planned handover by release. The database is a signing dependency and must not lose acknowledged writes. Two signer processes on one host against single servers, with SIGSTOP as the outage; no clustered or managed database, no database failover, no network partition. Evidence: `crates/hoike-core/tests/state_lock.rs`; `crates/hoike-cli/tests/signer_failover.rs`; `crates/hoike-cli/tests/signer_lease.rs`; `crates/hoike-sign/tests/signer_lease.rs`; `crates/hoike-server/tests/e2e.rs`. | [#20](https://github.com/czinda/hoike/issues/20) |
 | Management | Admin API: status, on-demand signing, bundle tooling, serials queries | 0.3.0 | **No** | In-process tests only. No external tool has driven it in any gate. Evidence: `crates/hoike-server/tests/serials_api.rs`; `crates/hoike-server/tests/e2e.rs`. |  |
 | Management | Web UI | 0.3.0 | **Partly** | Unit tests for the API client, session and role gating and three pages; a Chromium smoke of login, every page, a signing pass and viewer refusal. No accessibility audit, no upload-page tests, one browser. Evidence: `webui/src/App.test.tsx`; `webui/e2e/smoke.mjs`; `crates/hoike-server/tests/admin_headers.rs`; CI: check; CI: webui. | [#32](https://github.com/czinda/hoike/issues/32) |
 | Management | Prometheus metrics, alert rules, audit log | 0.3.0 | **Partly** | Alert rules are unit-tested with promtool. No Prometheus has scraped a deployment in any gate. Evidence: `deploy/prometheus/tests/hoike.rules.test.yml`; CI: deploy-assets. |  |
@@ -1149,19 +1157,24 @@ changes, regression evidence, migration requirements, and remaining release gate
   (`RevocationSource::changes_since` has no caller), so a delta saves signing
   and transfer, not the directory or CRL read. Tested between processes on one
   host; no large bundle and no real network.
-- **No signer election** — one active signer per CA is an operational
-  convention. There is no lease, fencing token or automatic failover; the
-  `.writer.lock` below bounds writers on one host only. What exists is a
-  manual active/standby: `signer.standby = true` holds a second signer host
-  ready without signing, `POST /api/admin/signer/activate` (Administrator)
-  starts it, a signer that sees another signer's generation over gossip
-  reports it (`foreign_signer_seen`, `hoike_signer_foreign_generation_total`)
-  and with `signer.on_foreign_signer = "stall"` stops signing, and
-  `signer.chain_generations = true` lets edges refuse a forked next epoch.
-  Proving the old signer is stopped is the operator's step, nothing checks
-  it, and without gossip between the signers a second one is noticed only
-  when an edge refuses its bundle. The procedure is in
-  [`docs/operations.md`](docs/operations.md) §5.
+- **Signer lease: limits** — off by default, and without it one active signer
+  per CA is an operational convention (manual active/standby:
+  `signer.standby`, `POST /api/admin/signer/activate`, foreign-signer
+  detection over gossip, `signer.chain_generations`; the `.writer.lock` below
+  bounds writers on one host only). With `[signer.lease]` several signer
+  hosts are all active and a PostgreSQL or MariaDB database decides which one
+  signs: it hands out every epoch and clears every bundle for publication,
+  and a signer that lost the lease while signing discards what it signed.
+  Takeover is automatic within `ttl_secs` plus a renewal interval;
+  `POST /api/admin/signer/release` is the planned handover. Needs a build
+  with `--features mirror-postgres` or `mirror-mariadb`. The database becomes
+  a signing dependency: unreachable, no signer signs. It must not lose
+  acknowledged writes (synchronous replication) and its clock must not jump;
+  restored from an older backup it can repeat epochs, which edges refuse
+  until the signers are brought level. No etcd or Consul backend. Run against
+  single PostgreSQL and MariaDB servers and two signer processes on one host:
+  no clustered or managed database, no database failover, no real network
+  partition. The procedure is in [`docs/operations.md`](docs/operations.md) §5.
 - **CRL by URL: limits** — `[ca.source] type = "crl"` takes `path` or `url`.
   The fetcher ignores proxy environment variables and has no proxy setting,
   trusts the public web roots for `https://` unless `ca_cert` is set, follows

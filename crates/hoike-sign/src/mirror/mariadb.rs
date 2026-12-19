@@ -435,6 +435,24 @@ impl MariadbBackend {
     /// before the DSN reaches the client, which rejects unknown URL
     /// parameters.
     pub(super) fn open(dsn: &str, tls: &MirrorTls) -> Result<MariadbBackend> {
+        let mut conn = connect(dsn, tls, |opts| opts)?;
+        // Multi-statement DDL is safe as one text query: the client sets
+        // CLIENT_MULTI_STATEMENTS and drains pending result sets when the
+        // query result is dropped.
+        conn.query_drop(SCHEMA_SQL).map_err(db_err)?;
+        Ok(MariadbBackend { conn })
+    }
+}
+
+/// Connect to the database at `dsn` over the channel its `ssl-mode` asks
+/// for, in strict mode. `tune` adjusts the settings (timeouts) before
+/// connecting.
+pub(super) fn connect(
+    dsn: &str,
+    tls: &MirrorTls,
+    tune: impl FnOnce(OptsBuilder) -> OptsBuilder,
+) -> Result<Conn> {
+    {
         let (channel, url) = gate_tls(dsn, tls)?;
         // Parse the stripped URL so a malformed DSN is a config error, not
         // a connection error.
@@ -476,6 +494,7 @@ impl MariadbBackend {
                 )
             }
         };
+        let opts = Opts::from(tune(OptsBuilder::from_opts(opts)));
         let mut conn = Conn::new(opts)
             .map_err(|e| SignError::Config(format!("mirror store: mariadb connect: {e}")))?;
         if channel.is_tls() {
@@ -497,11 +516,7 @@ impl MariadbBackend {
         // values, so the connection is not usable until the session flag
         // is set. Idempotent on an already-strict server.
         conn.query_drop(STRICT_MODE_SQL).map_err(db_err)?;
-        // Multi-statement DDL is safe as one text query: the client sets
-        // CLIENT_MULTI_STATEMENTS and drains pending result sets when the
-        // query result is dropped.
-        conn.query_drop(SCHEMA_SQL).map_err(db_err)?;
-        Ok(MariadbBackend { conn })
+        Ok(conn)
     }
 }
 

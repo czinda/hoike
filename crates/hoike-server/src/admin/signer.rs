@@ -94,6 +94,93 @@ pub async fn get_signer(State(state): State<AppState>, auth: Authenticated) -> i
         "foreign_generation_total": ctx.control.foreign_total(),
         "foreign_generations": ctx.control.foreign_seen(),
         "behind_fleet": behind_the_fleet(&state).await,
+        "lease": lease_status(&state).await,
+    }))
+    .into_response()
+}
+
+/// The lease as this node and the store see it; `null` without
+/// `[signer.lease]`.
+async fn lease_status(state: &AppState) -> serde_json::Value {
+    let Some(keeper) = state
+        .signer
+        .as_ref()
+        .and_then(|ctx| ctx.control.lease().cloned())
+    else {
+        return serde_json::Value::Null;
+    };
+    let scopes = crate::signed_scopes(&state.admin.config);
+    let rows = {
+        let keeper = keeper.clone();
+        tokio::task::spawn_blocking(move || keeper.rows())
+            .await
+            .unwrap_or_default()
+    };
+    let rows: Vec<serde_json::Value> = rows
+        .into_iter()
+        .map(|(scope, row)| {
+            let ca = scopes
+                .iter()
+                .find(|(_, ikh)| scope.ends_with(&hex::encode(ikh)))
+                .map(|(label, _)| label.clone());
+            match row {
+                Ok(row) => serde_json::json!({"ca": ca, "scope": scope, "row": row}),
+                Err(e) => serde_json::json!({"ca": ca, "scope": scope, "error": e.to_string()}),
+            }
+        })
+        .collect();
+    serde_json::json!({
+        "holder": keeper.holder(),
+        "held": keeper.holds(),
+        "ttl_secs": keeper.ttl().as_secs(),
+        "store_error": keeper.last_error(),
+        "scopes": rows,
+    })
+}
+
+/// `POST /api/admin/signer/release`: a planned handover. This node gives the
+/// lease up and stops competing for it — it is a standby until it is
+/// activated again — so another signer takes over within one renewal round
+/// instead of after the lease runs out.
+pub async fn release(State(state): State<AppState>, auth: Authenticated) -> impl IntoResponse {
+    if let Err(e) = auth.require_role(OperatorRole::Administrator) {
+        return e;
+    }
+    let Some(ctx) = state.signer.as_ref() else {
+        return detail(
+            StatusCode::BAD_REQUEST,
+            "server mode does not sign (requires combined or signer mode)",
+        );
+    };
+    if ctx.control.lease().is_none() {
+        return detail(
+            StatusCode::BAD_REQUEST,
+            "this node has no [signer.lease]; there is nothing to release",
+        );
+    }
+    // Under the signing lock: a pass in progress finishes and is published
+    // before the lease goes.
+    let _sources = ctx.sources.lock().await;
+    let control = ctx.clone();
+    let held = tokio::task::spawn_blocking(move || control.control.stand_down())
+        .await
+        .unwrap_or(false);
+    crate::obs::audit!(
+        event = "signer_lease_released",
+        operator = %auth.operator_name,
+        held,
+        "signer lease released by an operator; this node is a standby"
+    );
+    tracing::warn!(
+        operator = %auth.operator_name,
+        held,
+        "signer lease released: this node is a standby until it is activated"
+    );
+    Json(serde_json::json!({
+        "status": "ok",
+        "state": "standby",
+        "held": held,
+        "next": "POST /api/admin/signer/activate lets this node compete for the lease again",
     }))
     .into_response()
 }
@@ -142,6 +229,14 @@ pub async fn activate(
         return Json(serde_json::json!({"status": "ok", "state": "active", "was": "active"}))
             .into_response();
     };
+    if hold == SignerHold::NoLease {
+        return detail(
+            StatusCode::CONFLICT,
+            "not activated: this node is not held back by an operator setting — it does not \
+             hold the signer lease. It signs as soon as it does. To move signing here, POST \
+             /api/admin/signer/release on the node that holds the lease",
+        );
+    }
 
     // Take in whatever was delivered to the bundle directory since the last
     // poll, so the first epoch this node signs follows the newest generation
@@ -159,7 +254,13 @@ pub async fn activate(
             );
         }
     }
-    let behind = behind_the_fleet(&state).await;
+    // Under a lease the epoch comes from the lease store, so a node that is
+    // behind the fleet cannot number a generation below it.
+    let behind = if ctx.control.lease().is_some() {
+        Vec::new()
+    } else {
+        behind_the_fleet(&state).await
+    };
     if !behind.is_empty() && !request.force {
         return (
             StatusCode::CONFLICT,

@@ -87,6 +87,26 @@ server versions.
 - The trust anchor is a CA bundle. Pinning one leaf certificate is not
   offered.
 
+## The signer lease
+
+`[signer.lease]` keeps its one table in the same kind of database over the
+same connection code, so it is run here too
+([czinda/hoike#20](https://github.com/czinda/hoike/issues/20)). In each of the
+two passes above (cleartext and verify-full) the store tests in
+`mirror::lease` run against both servers: the lease rules statement by
+statement, expiry by the database's clock, and six connections racing for one
+lease and then for sixty epochs. A last step starts two `hoike serve`
+processes on each database, stops the holder with `SIGSTOP`, and checks the
+takeover, the refusal when it resumes, and a planned handover
+(`hoike-cli/tests/signer_lease.rs`). `HOIKE_REQUIRE_SQL_LEASE` turns a missing
+DSN into a failure. Locally on 2026-12-19 these passed against PostgreSQL
+16.x and MariaDB 10.11.14 (distribution packages, x86-64 Linux), cleartext
+only.
+
+The lease depends on the database more than the mirror does: it must not lose
+an acknowledged write, and its clock judges expiry. Neither is tested here —
+both are properties of how the database is run (`docs/operations.md` §5).
+
 ## Not tested
 
 - Managed database services, connection poolers (PgBouncer, ProxySQL,

@@ -7,7 +7,8 @@
 
 ## Progress (2026-12-18)
 
-Decision 2 is "both, in order". **Phase A is built**; phase B is not started.
+Decision 2 is "both, in order". **Phase A is built. Phase B is built** (see
+the end of this section).
 
 - Runbook: `docs/operations.md` §5, "A standby signer", "Signer failover",
   "Chained generations". Both ways of bringing a standby level (following
@@ -30,10 +31,29 @@ Decision 2 is "both, in order". **Phase A is built**; phase B is not started.
   The reader now admits a full bundle more than one epoch ahead without the
   link, and the setting waits until every edge is upgraded.
 
-Phase B has a design note, **awaiting a decision**:
-[C4-signer-lease-design-note.md](C4-signer-lease-design-note.md). It proposes
-that the lease store issue the epoch, in place of both B4 proposals below, so
-that no edge, format or gossip change is needed.
+**Phase B (2026-12-19).** Built as
+[C4-signer-lease-design-note.md](C4-signer-lease-design-note.md) proposes: the
+lease store issues the epoch, in place of both B4 proposals below, so no edge,
+format or gossip change was needed.
+
+- `[signer.lease]` on PostgreSQL and MariaDB (`hoike-sign/src/mirror/lease.rs`),
+  over the SQL mirror's connector and TLS gate; `hoike_core::lease` holds the
+  rules and the node-side keeper.
+- A pass is issue → sign → confirm → publish; a refused confirm discards the
+  bundle. `SignerHold::NoLease`; a node without the lease follows like a
+  standby and signs at once when it gains it.
+- `POST /api/admin/signer/release`, the `lease` object in
+  `GET /api/admin/signer`, `hoike check [--online]`, two metrics, five audit
+  events, three alerts with promtool tests, runbook §5 "Signer lease".
+- Tests: the cases in the design note's test plan on a simulated clock through
+  the real signing path (`hoike-sign/tests/signer_lease.rs`); both SQL stores
+  against real servers, including six connections racing for one lease; two
+  `hoike serve` processes on one database with the holder stopped by SIGSTOP
+  (`hoike-cli/tests/signer_lease.rs`); all of it in CI job `sql-mirrors`.
+
+Not built: etcd and Consul (B1 named them as alternatives); the optional
+manifest term/holder extension (design note decision 4); any test against a
+clustered or managed database, a database failover, or a real partition.
 
 Not done in phase A: detection between two signer *processes* over real gossip
 is not in a test (the unit under test is fed the announcement); no web UI

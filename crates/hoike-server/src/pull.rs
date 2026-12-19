@@ -281,7 +281,7 @@ pub enum Need {
 pub fn may_pull(state: &AppState) -> bool {
     match state.signer.as_ref() {
         None => true,
-        Some(ctx) => ctx.control.is_standby(),
+        Some(ctx) => ctx.control.follows(),
     }
 }
 

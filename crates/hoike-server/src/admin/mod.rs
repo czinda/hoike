@@ -46,6 +46,7 @@ pub fn build_admin_router(state: AppState) -> Router {
         // Signer state (Viewer+) and activation (Administrator)
         .route("/signer", get(signer::get_signer))
         .route("/signer/activate", post(signer::activate))
+        .route("/signer/release", post(signer::release))
         // Serial query over the issuance mirror (Viewer+, read-only).
         // `/serials/changes` is a literal route so it wins over the
         // `/serials/{serial}` parameter route (axum matches literals
