@@ -690,6 +690,15 @@ async fn run_server(config_path: PathBuf) {
         });
     }
 
+    // Health probes on their own listener: plain HTTP, in every build.
+    if let Some(health_listen) = config.server.health_listen.clone() {
+        let health_state = app_state.clone();
+        tokio::spawn(async move {
+            let router = hoike_server::health::build_health_router(health_state);
+            serve_listener("health", &health_listen, router, None).await;
+        });
+    }
+
     // Dedicated admin/UI listener (NIAP PPCA FTP_TRP.1 trusted path). When
     // `admin_listen` is set, the management surface moves off the OCSP port and
     // TLS terminates here, leaving the OCSP data plane plaintext. When unset,
@@ -2607,6 +2616,10 @@ fn check_trusted_channels(config: &hoike_core::Config) {
             println!("    Metrics:   TLS on {addr}");
         }
         _ => {}
+    }
+
+    if let Some(addr) = &config.server.health_listen {
+        println!("    Health:    /healthz and /readyz on {addr} (plain HTTP, no authentication)");
     }
 
     // Forward proxy channel (FTP_ITC.1). The clients are built exactly as

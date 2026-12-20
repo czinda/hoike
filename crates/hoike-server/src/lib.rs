@@ -1,6 +1,7 @@
 mod admin;
 mod forwarding;
 mod handlers;
+pub mod health;
 pub mod lease;
 pub mod obs;
 pub mod publish;
@@ -270,6 +271,7 @@ pub fn install_metrics() -> bool {
 pub fn build_metrics_router(state: AppState) -> Router {
     Router::new()
         .route("/metrics", get(metrics_handler))
+        .merge(health::routes())
         .with_state(state)
 }
 

@@ -236,6 +236,11 @@ cargo run --bin hoike -- query --url http://localhost:2560 --serial 0A --issuer-
   goes into service; it records, per CA, the lag from that time when a later one
   arrives (`ScopeDetail::revocation_lag_secs`), exported as
   `hoike_revocation_propagation_seconds`. A new swap site must call `serve`.
+- **Health probes**: `server.health_listen` serves `GET /healthz` and `GET /readyz`
+  (`hoike-server/src/health.rs`; also merged into the metrics router, never the OCSP
+  router). Readiness is `ResponderState::readiness` — every configured CA has a bundle
+  loaded and inside its window, the serving path's own rule; a new readiness condition
+  goes there, not in the handler.
 - **Gossip fleet view (M4)**: SWIM membership (`GossipNode::members`) plus generation
   propagation. Signer passes and on-demand signing broadcast `GenerationAnnouncement`s
   (stamped with the announcing node via a `#[serde(default)]` `origin_node` field —
