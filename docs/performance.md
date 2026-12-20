@@ -65,7 +65,8 @@ certificate unless stated.
 What this shows:
 
 1. **Signing is the pass.** 93 % of a two-million-entry pass is signatures,
-   on one thread. `sign_and_add_entries` signs serially.
+   on one thread. (These rows are the single-thread baseline; see
+   "Parallel signing" below.)
 2. **The mirror read is 2–3 %** (2.1 s for two million rows from SQLite). A
    faster store in front of the signer cannot shorten the pass noticeably.
 3. **A full pass of two million certificates takes 88 s**, so a five-minute
@@ -76,6 +77,41 @@ What this shows:
 5. **Batching ten per response cuts the pass 5.7-fold** and the bundle by
    42 %, at the price of larger responses and of the batching caveats in
    [C6](delivery-plans/C6-response-batching.md).
+
+## Parallel signing (`[signer] sign_threads`)
+
+Signing ran on one thread. Each response is signed on its own, so
+`sign_and_add_entries` now splits the work across `sign_threads` threads
+(default 1) and adds the records in the order one thread would have: with a
+deterministic signature (ECDSA, RFC 6979) the index and data sections are
+byte-identical at any thread count, which a test asserts.
+
+Same machine (6 performance and 6 efficiency cores, other processes
+running, load average 4–7 during the runs); ECDSA P-256, one million
+entries unless stated:
+
+| Threads | Signing | Pass | Signatures/s | Speed-up of signing |
+|---|---|---|---|---|
+| 1 | 44.0 s | 47.2 s | 22,700 | 1.0 |
+| 2 | 23.3 s | 26.5 s | 43,000 | 1.9 |
+| 4 | 11.7 s | 14.9 s | 85,500 | 3.8 |
+| 6 | 8.1 s | 11.1 s | 122,800 | 5.4 |
+| 8 | 7.0 s | 10.0 s | 143,100 | 6.3 |
+| 12 | 5.8 s | 8.6 s | 171,100 | 7.5 |
+
+- **Two million entries, 8 threads: 20.3 s** (88.2 s on one thread). Signing
+  is 69 % of that pass; the mirror read, at 2.3 s, is now 11 %.
+- **ML-DSA-65, 100,000 entries, 8 threads: 5.0 s** (27.0 s on one thread),
+  23,000 signatures a second.
+- Peak memory is unchanged within noise (1.57 → 1.79 GiB at one million).
+- Scaling is near-linear over the six performance cores and flattens once
+  the efficiency cores are in use.
+- With a PKCS#11 key the token's session pool bounds the useful thread
+  count (`session_pool_size`); not measured here.
+
+What is left of a parallel pass is serial: the mirror read, building
+`SingleResponse`s, and assembling the bundle — about 3 s per million
+entries together.
 
 ## Edge, one million entries (343 MiB bundle)
 

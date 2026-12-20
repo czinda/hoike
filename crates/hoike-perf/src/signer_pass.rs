@@ -42,6 +42,9 @@ pub struct Args {
     /// Certificates per signed response (1 = one signature each).
     #[arg(long, default_value_t = 1)]
     bucket_size: usize,
+    /// Threads that sign.
+    #[arg(long, default_value_t = 1)]
+    sign_threads: usize,
     /// Revoked share of the population, in hundredths of a percent.
     #[arg(long, default_value_t = 200)]
     revoked_basis_points: u32,
@@ -137,6 +140,7 @@ pub fn run(args: Args) -> Result<(), String> {
         producer_id: "hoike-perf".into(),
         certid_compat: compat,
         bucket_size: args.bucket_size,
+        sign_threads: args.sign_threads,
         ..Default::default()
     };
     let seal_key = hoike_sign::demo_ephemeral_seal_key();
@@ -169,7 +173,7 @@ pub fn run(args: Args) -> Result<(), String> {
         pass_secs: pass.as_secs_f64(),
         signatures_per_sec: timings.signatures as f64 / timings.sign.as_secs_f64().max(1e-9),
         peak_rss_bytes: peak_rss_bytes(),
-        sign_threads: 1,
+        sign_threads: args.sign_threads.max(1) as u32,
     };
     print_report(&report);
     if let Some(path) = &args.json {
@@ -401,7 +405,7 @@ fn print_report(r: &Report) {
     }
     println!("  {:<26} {:>10.3} s", "pass total", r.pass_secs);
     println!(
-        "  {} signatures, {:.0} per second on {} thread",
+        "  {} signatures, {:.0} per second on {} thread(s)",
         r.signatures, r.signatures_per_sec, r.sign_threads
     );
     println!(

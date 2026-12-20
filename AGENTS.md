@@ -128,6 +128,10 @@ cargo run --bin hoike -- query --url http://localhost:2560 --serial 0A --issuer-
   call it — a new material check goes in `load_scope_material`, never in one caller.
   After the preflight, a failed first pass stops a `signer` but not a `combined` node,
   which serves the generation on disk (`hoike_signer_generation_failures_total`).
+- **Parallel signing**: `[signer] sign_threads` → `GenerationConfig::sign_threads`
+  (default 1). `generate::sign_and_add_entries` signs contiguous shares on scoped
+  threads and adds records in single-thread order, so the bundle does not depend on
+  the thread count; signer types passed to `produce_bundle*` must be `Sync`.
 - **Serials**: `source::canonical_serial` / `parse_hex_serial` give one byte form per
   serial number (no leading zeros); the CRL adapter and `--good-serials` use it.
   `generate::prepare_entries` and `ahu::BundleBuilder::build` refuse a repeated entry key.

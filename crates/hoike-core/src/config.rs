@@ -43,6 +43,13 @@ pub struct SignerConfig {
     /// upgraded before this is switched on.
     #[serde(default)]
     pub chain_generations: bool,
+    /// Threads that sign responses in a pass. Unset, 0 or 1 signs on one
+    /// thread. Signing is most of a pass and each response is signed on its
+    /// own, so a pass shortens almost in proportion until the cores (or,
+    /// with a PKCS#11 key, the token's sessions) run out. The bundle is the
+    /// same either way.
+    #[serde(default)]
+    pub sign_threads: usize,
 }
 
 /// What a signer does when it sees another signer's generation for one of its

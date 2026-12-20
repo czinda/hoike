@@ -2077,6 +2077,10 @@ fn check_signer_roles(config: &hoike_core::Config) {
     } else {
         println!("    Chain:     off — generations name no predecessor");
     }
+    println!(
+        "    Threads:   {} signing thread(s) per pass",
+        signer.sign_threads.max(1)
+    );
 }
 
 fn check_crl_urls(config: &hoike_core::Config, online: bool) {

@@ -478,6 +478,7 @@ a second signer host is safe to keep running only as a **standby**:
 standby = true                  # sign nothing until activated
 on_foreign_signer = "stall"     # or "alert" (default); "stall" needs gossip
 chain_generations = true        # see "Chained generations" below
+sign_threads = 8                # threads that sign in a pass (default 1); see docs/performance.md
 ```
 
 A standby runs the full preflight — keys, token, responder certificate, seal

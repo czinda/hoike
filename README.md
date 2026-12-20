@@ -367,6 +367,7 @@ max_request = 8192
 # standby = false               # true: sign nothing until POST /api/admin/signer/activate
 # on_foreign_signer = "alert"   # or "stall": stop signing when another signer is seen (needs gossip)
 # chain_generations = false     # true: each generation names its predecessor; upgrade every edge first
+# sign_threads = 1              # threads that sign in a pass; the bundle is the same, the pass is shorter
 
 [storage]
 bundle_dir = "/var/lib/hoike/bundles"
