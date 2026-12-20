@@ -11,11 +11,11 @@ Generated from `Cargo.lock` (by `cargo about`, for the shipped feature set
 from `webui/package-lock.json` (every non-dev package). Do not edit by hand:
 run `scripts/third-party-licenses.sh`, which CI also runs with `--check`.
 
-## Overview: 309 Rust crates, 24 npm packages
+## Overview: 311 Rust crates, 24 npm packages
 
 Rust crates:
 
-- Apache License 2.0: 226 packages
+- Apache License 2.0: 228 packages
 - MIT License: 55 packages
 - Unicode License v3: 19 packages
 - ISC License: 6 packages
@@ -708,6 +708,7 @@ Used by:
 - displaydoc 0.2.7
 - equivalent 1.0.3
 - errno 0.3.15
+- fastrand 2.5.0
 - flate2 1.1.11
 - fnv 1.0.7
 - form_urlencoded 1.2.3
@@ -750,6 +751,7 @@ Used by:
 - smallvec 1.16.6
 - socket2 0.6.7
 - stable_deref_trait 1.2.1
+- tempfile 3.27.0
 - thread_local 1.1.10
 - unicase 2.10.0
 - url 2.5.9
