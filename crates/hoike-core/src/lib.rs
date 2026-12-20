@@ -18,8 +18,8 @@ pub use request::{
 };
 pub use response::*;
 pub use router::{
-    CommittedBundle, DeltaFileResult, LookupResult, MissScope, Resolution, ResponderState,
-    ScopeDetail,
+    CaReadiness, CommittedBundle, DeltaFileResult, LookupResult, MissScope, ReadyState, Resolution,
+    ResponderState, ScopeDetail,
 };
 pub use state::StateStore;
 pub use storage::{StateDirectoryLock, WRITER_LOCK_FILE};

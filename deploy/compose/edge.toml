@@ -13,6 +13,8 @@ max_request = 8192
 # Uncomment with a metrics-enabled build to scrape this node. The container
 # image is built with the shipped feature set, so the feature is present.
 # metrics_listen = "0.0.0.0:2561"
+# Health probes (GET /healthz, GET /readyz) for a load balancer.
+# health_listen = "0.0.0.0:2563"
 
 [storage]
 bundle_dir = "/var/lib/hoike/bundles"

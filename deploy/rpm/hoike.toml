@@ -39,6 +39,10 @@ max_request = 8192
 # key  = "/etc/hoike/admin-key.pem"
 #
 # metrics_listen = "127.0.0.1:2561"
+#
+# Health probes for a load balancer: GET /healthz and GET /readyz. Plain HTTP,
+# in every build.
+# health_listen = "127.0.0.1:2563"
 
 [storage]
 # Bundles the responder serves. The signer writes here; the edge only reads.

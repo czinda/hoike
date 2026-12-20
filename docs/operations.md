@@ -715,6 +715,46 @@ Metrics require a build with the `metrics` feature and a configured
 `server.metrics_listen`. Configuring `metrics_listen` without the feature is
 refused at startup rather than silently ignored.
 
+### Health probes
+
+`server.health_listen` (for example `"0.0.0.0:2563"`) opens a plain-HTTP
+listener with two routes. It needs no build feature. The same routes are on
+`metrics_listen`. They are never on the OCSP port, where every path is an
+OCSP request.
+
+| Route | 200 means | Otherwise |
+|---|---|---|
+| `GET /healthz` | The process is serving HTTP. | No answer. |
+| `GET /readyz` | Every configured CA has a bundle loaded and the clock is inside its validity window. | 503, with the reason per CA. |
+
+A node past its bundle's `nextUpdate` keeps answering OCSP, with responses
+clients reject as stale. `/readyz` is what lets a load balancer route around
+it. The body names each CA:
+
+```json
+{"ready":false,"cas":[{"ca":"issuing-ca","state":"expired","valid_until":1797800000}]}
+```
+
+`state` is `ready`, `expired`, `not_yet_valid` (clock skew, or a post-dated
+generation) or `no_bundle`. Readiness says nothing about whether the bundle
+is the *newest* one: a node serving a valid generation that the fleet has
+moved past is ready. Watch `epochs_behind` on the gossip view for that.
+
+Kubernetes:
+
+```yaml
+livenessProbe:
+  httpGet: { path: /healthz, port: 2563 }
+  periodSeconds: 10
+readinessProbe:
+  httpGet: { path: /readyz, port: 2563 }
+  periodSeconds: 10
+  failureThreshold: 2
+```
+
+Do not point a liveness probe at `/readyz`: restarting a node does not give
+it a fresh bundle, and a fleet whose signer is down would restart in a loop.
+
 | Alert | Severity | What it means | First action |
 |---|---|---|---|
 | `HoikeResponderDown` | critical | The scrape target is gone. | Check the unit; relying parties are now failing open or closed depending on their policy. |

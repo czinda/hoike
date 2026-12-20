@@ -230,6 +230,11 @@ cargo run --bin hoike -- query --url http://localhost:2560 --serial 0A --issuer-
   freshness/epoch/load-failures, signer-generation latency, and gossip membership. Facade
   in `hoike-server/src/obs.rs` compiles to no-ops without the feature. Structured audit
   log on the `audit` tracing target (always on).
+- **Health probes**: `server.health_listen` serves `GET /healthz` and `GET /readyz`
+  (`hoike-server/src/health.rs`; also merged into the metrics router, never the OCSP
+  router). Readiness is `ResponderState::readiness` — every configured CA has a bundle
+  loaded and inside its window, the serving path's own rule; a new readiness condition
+  goes there, not in the handler.
 - **Gossip fleet view (M4)**: SWIM membership (`GossipNode::members`) plus generation
   propagation. Signer passes and on-demand signing broadcast `GenerationAnnouncement`s
   (stamped with the announcing node via a `#[serde(default)]` `origin_node` field —
