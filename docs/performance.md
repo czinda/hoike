@@ -93,10 +93,40 @@ Saturation on this machine is near 170,000 requests a second with the driver
 taking cores from the responder. At 160,000 the tail has gone; at 100,000 it
 holds.
 
-**Open finding — resident memory.** The responder's resident set was
-0.85–1.2 GiB after loading a 343 MiB bundle and stepped up to 1.6–1.9 GiB
-under load, without returning. Four further rounds moved it from 1.16 to
-1.73 GiB in steps, so this is not yet shown to be bounded. The request path
-copies each response twice (`router.rs`, `handlers.rs`, plan Part B), which
-may explain allocator retention but has not been profiled. Until it is, the
-memory-per-million-entries figure is "between 0.85 and 1.9 GiB, unexplained".
+## Finding: the reload poll, not the request path, drives edge memory
+
+An edge re-reads its bundle directory every 15 s
+(`HOIKE_RELOAD_INTERVAL_SECS`). Each poll runs a full reload whether or not
+the file changed (`ResponderState::reload` → `load_scope_map`):
+
+1. read the whole file into memory;
+2. copy its sections into a new `Bundle`;
+3. hash the sections and verify the seal;
+4. re-serialize the bundle (`StateStore::snapshot` → `to_bytes`), hash it,
+   read the committed snapshot back from disk and compare the two;
+5. swap the new bundle in and drop the old one.
+
+That is four or five bundle-sized buffers alive at once, about 0.6 s of one
+core per poll at one million entries, every 15 s, on an idle node.
+
+Measured on the 343 MiB bundle, **with no requests at all**, sampling the
+resident set every 5 s for 90 s: it moved between 348 MiB and 1,607 MiB, and
+the log shows seven loads. With the poll pushed out
+(`HOIKE_RELOAD_INTERVAL_SECS=3600`) and the same load as above:
+
+| | Default poll (15 s) | Poll pushed out |
+|---|---|---|
+| Resident set under load | 1.2–1.9 GiB, stepping | 351 MiB, flat over four rounds |
+| Closed-loop throughput, 16 connections | 168,000 req/s | 193,000 req/s |
+| POST 100,000 req/s, p99 (third round) | 629 µs | 132 µs |
+
+So the steady-state cost of serving is about one bundle of memory (351 MiB
+for 343 MiB), and the earlier guess here — allocator retention from the two
+per-request response copies — was wrong. Both costs of the poll grow with
+the bundle: at ten million entries a poll would hold on the order of
+15 GiB transiently and take several seconds, four times a minute.
+
+The remedy is not to reload a bundle that has not changed: compare the
+configured files' identity (size, modification time, inode; `write_atomic`
+publishes by rename, so a new generation is always a new inode) with what
+was loaded, and return early. Not built yet.
