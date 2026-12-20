@@ -1,0 +1,37 @@
+[package]
+name = "hoike-perf"
+version = "0.3.2"
+description = "Performance harness for hoike: signer-pass breakdown and an open-loop OCSP load driver"
+license = "GPL-3.0-or-later"
+edition.workspace = true
+rust-version.workspace = true
+# A measurement tool for this repository; never shipped and never published.
+publish = false
+
+[[bin]]
+name = "hoike-perf"
+path = "src/main.rs"
+
+[dependencies]
+hoike-sign = { path = "../hoike-sign" }
+clap = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+base64 = { workspace = true }
+percent-encoding = { workspace = true }
+tokio = { workspace = true }
+hyper = { workspace = true, features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+tempfile = "3"
+libc = "0.2"
+
+# der 0.7 line, matching x509-ocsp (see CLAUDE.md, key dependency notes).
+der = { version = "0.7", features = ["alloc", "derive", "std", "oid"] }
+x509-ocsp = { version = "0.2", features = ["std"] }
+x509-cert = { version = "0.2", features = ["std"] }
+const-oid = { version = "0.9", features = ["db"] }
+spki = { version = "0.7", features = ["alloc", "std"] }
+sha2 = { version = "0.10" }
+sha1 = { version = "0.10" }
+p256 = { version = "0.14", features = ["ecdsa"] }

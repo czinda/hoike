@@ -77,6 +77,23 @@ impl Default for GenerationConfig {
     }
 }
 
+/// Where the wall time of one [`produce_bundle`] call went.
+///
+/// Measurement only: nothing in the signer reads these. They exist so the
+/// performance harness (`hoike-perf signer-pass`) can say which phase a
+/// generation spends its time in without re-implementing the generation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GenerationTimings {
+    /// Building CertIDs, entry keys and `SingleResponse`s for every serial.
+    pub prepare: std::time::Duration,
+    /// Signing and DER-encoding every response.
+    pub sign: std::time::Duration,
+    /// Sorting the index, digesting the sections, sealing and serializing.
+    pub build: std::time::Duration,
+    /// Signed responses produced (one per bucket).
+    pub signatures: u64,
+}
+
 pub fn produce_bundle<S, Sig>(
     ca: &CaIdentity,
     snapshot: &StatusSnapshot,
@@ -89,6 +106,24 @@ where
     S: Signer<Sig> + DynSignatureAlgorithmIdentifier,
     Sig: SignatureBitStringEncoding,
 {
+    produce_bundle_timed(ca, snapshot, config, signer, seal_fn, responder_cert_der)
+        .map(|(bytes, _)| bytes)
+}
+
+/// [`produce_bundle`], also reporting where the time went.
+pub fn produce_bundle_timed<S, Sig>(
+    ca: &CaIdentity,
+    snapshot: &StatusSnapshot,
+    config: &GenerationConfig,
+    signer: &mut S,
+    seal_fn: impl FnOnce(&[u8]) -> Result<Vec<u8>>,
+    responder_cert_der: Option<&[u8]>,
+) -> Result<(Vec<u8>, GenerationTimings)>
+where
+    S: Signer<Sig> + DynSignatureAlgorithmIdentifier,
+    Sig: SignatureBitStringEncoding,
+{
+    let mut timings = GenerationTimings::default();
     let now = snapshot.this_update;
     let source_end = snapshot.validate_at(crate::source::unix_now()?)?;
     let next_update_base = now
@@ -198,6 +233,7 @@ where
     let mut builder = BundleBuilder::new(manifest);
     let this_update = ocsp_time(now)?;
 
+    let started = std::time::Instant::now();
     let prepared = prepare_entries(
         snapshot,
         config,
@@ -210,7 +246,10 @@ where
         this_update,
         next_update_base,
     )?;
+    timings.prepare = started.elapsed();
+    timings.signatures = prepared.len().div_ceil(config.bucket_size.max(1)) as u64;
 
+    let started = std::time::Instant::now();
     sign_and_add_entries(
         &mut builder,
         &prepared,
@@ -221,12 +260,16 @@ where
         produced_at,
         0,
     )?;
+    timings.sign = started.elapsed();
 
-    builder
+    let started = std::time::Instant::now();
+    let bytes = builder
         .build(|manifest_bytes| {
             seal_fn(manifest_bytes).map_err(|e| ahu::AhuError::Write(e.to_string()))
         })
-        .map_err(SignError::Bundle)
+        .map_err(SignError::Bundle)?;
+    timings.build = started.elapsed();
+    Ok((bytes, timings))
 }
 
 /// Produce a dual-algorithm bundle containing both classical and post-quantum

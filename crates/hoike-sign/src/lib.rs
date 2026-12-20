@@ -24,7 +24,10 @@ pub use dogtag_sync::{DogtagSyncConfig, DogtagSyncSource, FeedKind};
 pub use ecdsa_bridge::{ECDSA_WITH_SHA256_OID, EcdsaP256Signer, EcdsaSignatureBytes};
 pub use error::{Result, SignError};
 pub use generate::datetime_to_epoch;
-pub use generate::{CertIdCompat, GenerationConfig, produce_bundle, produce_dual_bundle};
+pub use generate::{
+    CertIdCompat, GenerationConfig, GenerationTimings, produce_bundle, produce_bundle_timed,
+    produce_dual_bundle,
+};
 pub use keyfile::{demo_ecdsa_p256_key, load_ecdsa_p256_key, load_ml_dsa_key};
 pub use live::{LiveCertStatus, extract_status_from_response, sign_live_response};
 pub use ml_dsa_bridge::{

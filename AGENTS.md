@@ -30,6 +30,7 @@ cargo run --bin hoike -- query --url http://localhost:2560 --serial 0A --issuer-
 | `hoike-sign` | CRL + syncrepl adapters, OCSP response generation, CMS seal creation, live nonce, PKCS#11, ML-DSA bridge, key rotation | GPL-3.0+ |
 | `hoike-gossip` | SWIM membership via foca, generation gossip | GPL-3.0+ |
 | `hoike-cli` | `hoike` and `ahu` binaries | GPL-3.0+ |
+| `hoike-perf` | Performance harness: signer-pass breakdown, open-loop load driver (`docs/performance.md`); never shipped | GPL-3.0+ |
 
 ## Key dependency notes
 
