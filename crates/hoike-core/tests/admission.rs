@@ -818,3 +818,54 @@ fn full_bundle_profile_is_explicit() {
         );
     }
 }
+
+/// The interval poll reloads a bundle file once and then leaves it alone
+/// until it changes; a file that fails to load is tried again every poll.
+#[test]
+fn poll_reloads_only_when_a_bundle_file_changed() {
+    for explicit_ca in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let now = current_time();
+        let key = signing_key(7);
+        let cert = issued_certificate(&key, &key, false, now);
+        let bytes = signed_bundle(&key, &cert, now, CertIdCompat::Sha256Only)
+            .to_bytes()
+            .unwrap();
+        let path = dir.path().join("test.ahu");
+        std::fs::write(&path, &bytes).unwrap();
+        let mut config = responder_config(dir.path(), explicit_ca);
+        config.storage = pinned_storage(dir.path(), &cert);
+        let responder = init_and_load(&config).unwrap();
+        let state_path = config.storage.state_db.join("state.json");
+
+        // Startup loaded these files; a poll has nothing to do.
+        let committed = std::fs::read(&state_path).unwrap();
+        for _ in 0..3 {
+            assert!(!responder.reload_if_changed().unwrap());
+        }
+        assert_eq!(std::fs::read(&state_path).unwrap(), committed);
+
+        // Published the way the signer publishes: a new file renamed into
+        // place. Same bytes, same size — a new inode.
+        let staged = dir.path().join("staged");
+        std::fs::write(&staged, &bytes).unwrap();
+        std::fs::rename(&staged, &path).unwrap();
+        assert!(responder.reload_if_changed().unwrap());
+        assert!(!responder.reload_if_changed().unwrap());
+
+        // A file that does not load is reported on every poll, and the
+        // node keeps serving what it had.
+        std::fs::write(&path, b"interrupted write").unwrap();
+        assert!(responder.reload_if_changed().is_err());
+        assert!(responder.reload_if_changed().is_err());
+        assert_eq!(responder.total_entries(), 1);
+
+        std::fs::write(&staged, &bytes).unwrap();
+        std::fs::rename(&staged, &path).unwrap();
+        assert!(responder.reload_if_changed().unwrap());
+        assert!(!responder.reload_if_changed().unwrap());
+
+        // An explicit reload is never skipped.
+        responder.reload().unwrap();
+    }
+}

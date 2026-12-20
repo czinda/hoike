@@ -36,6 +36,12 @@ pub struct GenerationConfig {
     /// `continuity.prev_manifest_digest`. `None` leaves the generation
     /// unchained.
     pub prev_manifest_digest: Option<[u8; 32]>,
+    /// Threads that sign responses. 1 (the default) signs on the calling
+    /// thread. Responses are independent of each other, so more threads
+    /// change how long a pass takes and nothing about the bundle: records
+    /// are added in the same order either way. With a PKCS#11 key the
+    /// token's session pool is the real limit.
+    pub sign_threads: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,8 +79,26 @@ impl Default for GenerationConfig {
             archive_cutoff_secs: 0,
             bucket_size: 1,
             prev_manifest_digest: None,
+            sign_threads: 1,
         }
     }
+}
+
+/// Where the wall time of one [`produce_bundle`] call went.
+///
+/// Measurement only: nothing in the signer reads these. They exist so the
+/// performance harness (`hoike-perf signer-pass`) can say which phase a
+/// generation spends its time in without re-implementing the generation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GenerationTimings {
+    /// Building CertIDs, entry keys and `SingleResponse`s for every serial.
+    pub prepare: std::time::Duration,
+    /// Signing and DER-encoding every response.
+    pub sign: std::time::Duration,
+    /// Sorting the index, digesting the sections, sealing and serializing.
+    pub build: std::time::Duration,
+    /// Signed responses produced (one per bucket).
+    pub signatures: u64,
 }
 
 pub fn produce_bundle<S, Sig>(
@@ -86,9 +110,27 @@ pub fn produce_bundle<S, Sig>(
     responder_cert_der: Option<&[u8]>,
 ) -> Result<Vec<u8>>
 where
-    S: Signer<Sig> + DynSignatureAlgorithmIdentifier,
+    S: Signer<Sig> + DynSignatureAlgorithmIdentifier + Sync,
     Sig: SignatureBitStringEncoding,
 {
+    produce_bundle_timed(ca, snapshot, config, signer, seal_fn, responder_cert_der)
+        .map(|(bytes, _)| bytes)
+}
+
+/// [`produce_bundle`], also reporting where the time went.
+pub fn produce_bundle_timed<S, Sig>(
+    ca: &CaIdentity,
+    snapshot: &StatusSnapshot,
+    config: &GenerationConfig,
+    signer: &mut S,
+    seal_fn: impl FnOnce(&[u8]) -> Result<Vec<u8>>,
+    responder_cert_der: Option<&[u8]>,
+) -> Result<(Vec<u8>, GenerationTimings)>
+where
+    S: Signer<Sig> + DynSignatureAlgorithmIdentifier + Sync,
+    Sig: SignatureBitStringEncoding,
+{
+    let mut timings = GenerationTimings::default();
     let now = snapshot.this_update;
     let source_end = snapshot.validate_at(crate::source::unix_now()?)?;
     let next_update_base = now
@@ -198,6 +240,7 @@ where
     let mut builder = BundleBuilder::new(manifest);
     let this_update = ocsp_time(now)?;
 
+    let started = std::time::Instant::now();
     let prepared = prepare_entries(
         snapshot,
         config,
@@ -210,23 +253,31 @@ where
         this_update,
         next_update_base,
     )?;
+    timings.prepare = started.elapsed();
+    timings.signatures = prepared.len().div_ceil(config.bucket_size.max(1)) as u64;
 
+    let started = std::time::Instant::now();
     sign_and_add_entries(
         &mut builder,
         &prepared,
         config.bucket_size,
+        config.sign_threads,
         signer,
         &responder_id,
         responder_cert_der,
         produced_at,
         0,
     )?;
+    timings.sign = started.elapsed();
 
-    builder
+    let started = std::time::Instant::now();
+    let bytes = builder
         .build(|manifest_bytes| {
             seal_fn(manifest_bytes).map_err(|e| ahu::AhuError::Write(e.to_string()))
         })
-        .map_err(SignError::Bundle)
+        .map_err(SignError::Bundle)?;
+    timings.build = started.elapsed();
+    Ok((bytes, timings))
 }
 
 /// Produce a dual-algorithm bundle containing both classical and post-quantum
@@ -245,9 +296,9 @@ pub fn produce_dual_bundle<S1, Sig1, S2, Sig2>(
     responder_cert_pq: Option<&[u8]>,
 ) -> Result<Vec<u8>>
 where
-    S1: Signer<Sig1> + DynSignatureAlgorithmIdentifier,
+    S1: Signer<Sig1> + DynSignatureAlgorithmIdentifier + Sync,
     Sig1: SignatureBitStringEncoding,
-    S2: Signer<Sig2> + DynSignatureAlgorithmIdentifier,
+    S2: Signer<Sig2> + DynSignatureAlgorithmIdentifier + Sync,
     Sig2: SignatureBitStringEncoding,
 {
     let now = snapshot.this_update;
@@ -406,6 +457,7 @@ where
         &mut builder,
         &prepared,
         config.bucket_size,
+        config.sign_threads,
         signer_classical,
         &responder_id_classical,
         responder_cert_classical,
@@ -416,6 +468,7 @@ where
         &mut builder,
         &prepared,
         config.bucket_size,
+        config.sign_threads,
         signer_pq,
         &responder_id_pq,
         responder_cert_pq,
@@ -641,14 +694,15 @@ fn sign_and_add_entries<S, Sig>(
     builder: &mut BundleBuilder,
     prepared: &[PreparedEntry],
     bucket_size: usize,
-    signer: &mut S,
+    sign_threads: usize,
+    signer: &S,
     responder_id: &ResponderId,
     responder_cert_der: Option<&[u8]>,
     produced_at: OcspGeneralizedTime,
     discriminator: u16,
 ) -> Result<()>
 where
-    S: Signer<Sig> + DynSignatureAlgorithmIdentifier,
+    S: Signer<Sig> + DynSignatureAlgorithmIdentifier + Sync,
     Sig: SignatureBitStringEncoding,
 {
     let bucket_size = bucket_size.max(1);
@@ -659,26 +713,82 @@ where
         .map(|c| x509_cert::Certificate::from_der(c).map_err(SignError::Der))
         .transpose()?;
 
-    for bucket in prepared.chunks(bucket_size) {
-        let mut response_builder = OcspResponseBuilder::new(responder_id.clone());
-        let mut all_keys: Vec<[u8; 32]> = Vec::new();
-
-        for entry in bucket {
-            for single in &entry.single_responses {
-                response_builder = response_builder.with_single_response(single.clone());
+    let buckets: Vec<&[PreparedEntry]> = prepared.chunks(bucket_size).collect();
+    // One signed response per bucket: its entry keys and its DER.
+    let sign_buckets = |buckets: &[&[PreparedEntry]]| -> Result<Vec<SignedBucket>> {
+        let mut shared = SharedSigner(signer);
+        let mut signed = Vec::with_capacity(buckets.len());
+        for bucket in buckets {
+            let mut response_builder = OcspResponseBuilder::new(responder_id.clone());
+            let mut all_keys: Vec<[u8; 32]> = Vec::new();
+            for entry in *bucket {
+                for single in &entry.single_responses {
+                    response_builder = response_builder.with_single_response(single.clone());
+                }
+                all_keys.extend_from_slice(&entry.entry_keys);
             }
-            all_keys.extend_from_slice(&entry.entry_keys);
+            let certs = parsed_cert.as_ref().map(|c| vec![c.clone()]);
+            let ocsp_response = response_builder
+                .sign(&mut shared, certs, produced_at)
+                .map_err(SignError::from)?;
+            signed.push((all_keys, ocsp_response.to_der().map_err(SignError::Der)?));
         }
+        Ok(signed)
+    };
 
-        let certs = parsed_cert.as_ref().map(|c| vec![c.clone()]);
-        let ocsp_response = response_builder
-            .sign(signer, certs, produced_at)
-            .map_err(SignError::from)?;
-        let response_der = ocsp_response.to_der().map_err(SignError::Der)?;
+    let threads = sign_threads.clamp(1, buckets.len().max(1));
+    let signed: Vec<Vec<SignedBucket>> = if threads == 1 {
+        vec![sign_buckets(&buckets)?]
+    } else {
+        // Contiguous shares, joined in order: the records reach the builder
+        // in the order one thread would have produced them.
+        let share = buckets.len().div_ceil(threads);
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = buckets
+                .chunks(share)
+                .map(|part| scope.spawn(|| sign_buckets(part)))
+                .collect();
+            workers
+                .into_iter()
+                .map(|worker| {
+                    worker
+                        .join()
+                        .map_err(|_| SignError::Config("a signing thread panicked".into()))?
+                })
+                .collect::<Result<Vec<_>>>()
+        })?
+    };
 
+    for (all_keys, response_der) in signed.into_iter().flatten() {
         add_shared_entries(builder, &all_keys, response_der, discriminator);
     }
     Ok(())
+}
+
+/// The entry keys one signed response answers, and the response.
+type SignedBucket = (Vec<[u8; 32]>, Vec<u8>);
+
+/// Lends one signer to several threads. The OCSP builder asks for a
+/// `&mut` signer although signing takes `&self`; each thread wraps the
+/// shared reference in its own `SharedSigner` and hands out `&mut` to that.
+struct SharedSigner<'a, S>(&'a S);
+
+impl<S, Sig> Signer<Sig> for SharedSigner<'_, S>
+where
+    S: Signer<Sig>,
+{
+    fn try_sign(&self, msg: &[u8]) -> std::result::Result<Sig, signature::Error> {
+        self.0.try_sign(msg)
+    }
+}
+
+impl<S> DynSignatureAlgorithmIdentifier for SharedSigner<'_, S>
+where
+    S: DynSignatureAlgorithmIdentifier,
+{
+    fn signature_algorithm_identifier(&self) -> spki::Result<AlgorithmIdentifierOwned> {
+        self.0.signature_algorithm_identifier()
+    }
 }
 
 /// Extract SHA-1 hash of the subject public key from a DER-encoded certificate.
@@ -1141,6 +1251,89 @@ mod tests {
                 ocsp_resp.response_status,
                 x509_ocsp::OcspResponseStatus::Successful
             );
+        }
+    }
+
+    /// Several signing threads produce the bundle one thread produces:
+    /// the same records in the same order. ECDSA here is deterministic
+    /// (RFC 6979), so the index and data sections must match byte for byte.
+    #[test]
+    fn signing_threads_do_not_change_the_bundle() {
+        let ca = test_ca();
+        let snapshot = large_snapshot(53);
+        let key = crate::EcdsaP256Signer::new(test_signing_key());
+        let sha256_oid = const_oid::ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.2.1");
+        let sha1_oid = const_oid::ObjectIdentifier::new_unwrap("1.3.14.3.2.26");
+        let responder_id = ResponderId::ByKey(
+            OctetString::new(Sha1::digest(&ca.issuer_key_bytes).to_vec()).unwrap(),
+        );
+        let produced_at = ocsp_time(snapshot.this_update).unwrap();
+
+        for (compat, bucket_size) in [
+            (CertIdCompat::Sha256Only, 1),
+            (CertIdCompat::Dual, 1),
+            (CertIdCompat::Sha256Only, 7),
+        ] {
+            let config = GenerationConfig {
+                certid_compat: compat,
+                bucket_size,
+                ..Default::default()
+            };
+            let prepared = prepare_entries(
+                &snapshot,
+                &config,
+                &sha256_oid,
+                &sha1_oid,
+                &Sha256::digest(&ca.issuer_name_der),
+                &Sha256::digest(&ca.issuer_key_bytes),
+                &Sha1::digest(&ca.issuer_name_der),
+                &Sha1::digest(&ca.issuer_key_bytes),
+                ocsp_time(snapshot.this_update).unwrap(),
+                snapshot.this_update + 3600,
+            )
+            .unwrap();
+            let build = |threads: usize| {
+                let mut manifest = ahu::Bundle::from_bytes(
+                    &produce_bundle::<_, crate::EcdsaSignatureBytes>(
+                        &ca,
+                        &snapshot,
+                        &config,
+                        &mut crate::EcdsaP256Signer::new(test_signing_key()),
+                        |m| Ok(Sha256::digest(m).to_vec()),
+                        None,
+                    )
+                    .unwrap(),
+                )
+                .unwrap()
+                .manifest;
+                manifest.bundle_id = uuid::Uuid::nil();
+                let mut builder = BundleBuilder::new(manifest);
+                sign_and_add_entries(
+                    &mut builder,
+                    &prepared,
+                    bucket_size,
+                    threads,
+                    &key,
+                    &responder_id,
+                    None,
+                    produced_at,
+                    0,
+                )
+                .unwrap();
+                let bundle = ahu::Bundle::from_bytes(
+                    &builder.build(|m| Ok(Sha256::digest(m).to_vec())).unwrap(),
+                )
+                .unwrap();
+                (bundle.index, bundle.data)
+            };
+            let one = build(1);
+            assert!(!one.0.is_empty());
+            for threads in [2, 3, 8, 200] {
+                assert!(
+                    build(threads) == one,
+                    "{compat:?} bucket {bucket_size} threads {threads}"
+                );
+            }
         }
     }
 

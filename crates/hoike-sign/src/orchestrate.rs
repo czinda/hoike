@@ -620,6 +620,7 @@ fn sign_ca_scope_under(
         completeness,
         archive_cutoff_secs: ca_config.archive_cutoff_secs,
         prev_manifest_digest,
+        sign_threads: config.signer.sign_threads,
         ..Default::default()
     };
 
@@ -771,6 +772,7 @@ fn sign_ca_scope_delta_under(
         completeness,
         archive_cutoff_secs: 0,
         prev_manifest_digest,
+        sign_threads: config.signer.sign_threads,
         ..Default::default()
     };
     let signed_serials = snapshot.entries.len();

@@ -290,6 +290,7 @@ mod tests {
             standby,
             on_foreign_signer: policy,
             chain_generations: false,
+            sign_threads: 1,
             lease: None,
         })
     }

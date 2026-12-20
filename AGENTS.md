@@ -30,6 +30,7 @@ cargo run --bin hoike -- query --url http://localhost:2560 --serial 0A --issuer-
 | `hoike-sign` | CRL + syncrepl adapters, OCSP response generation, CMS seal creation, live nonce, PKCS#11, ML-DSA bridge, key rotation | GPL-3.0+ |
 | `hoike-gossip` | SWIM membership via foca, generation gossip | GPL-3.0+ |
 | `hoike-cli` | `hoike` and `ahu` binaries | GPL-3.0+ |
+| `hoike-perf` | Performance harness: signer-pass breakdown, open-loop load driver (`docs/performance.md`); never shipped | GPL-3.0+ |
 
 ## Key dependency notes
 
@@ -127,6 +128,10 @@ cargo run --bin hoike -- query --url http://localhost:2560 --serial 0A --issuer-
   call it — a new material check goes in `load_scope_material`, never in one caller.
   After the preflight, a failed first pass stops a `signer` but not a `combined` node,
   which serves the generation on disk (`hoike_signer_generation_failures_total`).
+- **Parallel signing**: `[signer] sign_threads` → `GenerationConfig::sign_threads`
+  (default 1). `generate::sign_and_add_entries` signs contiguous shares on scoped
+  threads and adds records in single-thread order, so the bundle does not depend on
+  the thread count; signer types passed to `produce_bundle*` must be `Sync`.
 - **Serials**: `source::canonical_serial` / `parse_hex_serial` give one byte form per
   serial number (no leading zeros); the CRL adapter and `--good-serials` use it.
   `generate::prepare_entries` and `ahu::BundleBuilder::build` refuse a repeated entry key.

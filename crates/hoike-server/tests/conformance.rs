@@ -77,6 +77,7 @@ fn build_conformance_bundle() -> (Vec<u8>, Vec<u8>) {
         archive_cutoff_secs: 0,
         bucket_size: 1,
         prev_manifest_digest: None,
+        sign_threads: 1,
     };
 
     let key = signing_key();
