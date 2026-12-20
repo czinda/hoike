@@ -126,7 +126,26 @@ per-request response copies — was wrong. Both costs of the poll grow with
 the bundle: at ten million entries a poll would hold on the order of
 15 GiB transiently and take several seconds, four times a minute.
 
-The remedy is not to reload a bundle that has not changed: compare the
-configured files' identity (size, modification time, inode; `write_atomic`
-publishes by rename, so a new generation is always a new inode) with what
-was loaded, and return early. Not built yet.
+### Fixed on this branch
+
+The interval polls (edge, standby signer) now call
+`ResponderState::reload_if_changed`, which compares each bundle file's size,
+modification time, device and inode with what startup or the last poll
+loaded and returns early when they match. `write_atomic` publishes by
+rename, so a new generation is always a new inode. A reload that fails is
+not remembered and is retried on every poll, as before; `reload` itself
+(admin reload, signing paths) stays unconditional. A file rewritten in place
+with the same size inside one timestamp tick would go unnoticed.
+
+Measured after the change, default 15 s poll, same bundle:
+
+- **Loads:** one at startup and none in the following minutes, where the
+  old build logged seven in 90 s; a bundle republished by rename was loaded
+  at the next poll.
+- **Resident set:** 353–399 MiB after load, flat across rounds. Straight
+  after startup it reads about 1.17 GiB until the allocator hands back the
+  startup load's buffers (file read, bundle, snapshot serialization) — the
+  startup peak of roughly three bundle sizes is unchanged.
+- **Latency:** not compared. The machine was busy with other processes
+  during these runs (load average 8–10) and the rounds disagreed with each
+  other by more than the effect being measured.

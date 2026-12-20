@@ -179,6 +179,67 @@ pub struct ResponderState {
     /// The delta file last examined for each CA, by size and modification
     /// time, so that a poll does not parse the same file again.
     delta_files_seen: Mutex<HashMap<String, (u64, std::time::SystemTime)>>,
+    /// The bundle files as they were when startup or a poll last loaded
+    /// them. `None` after a start that recovered from committed snapshots
+    /// and after any reload that failed.
+    polled_files: Mutex<Option<Vec<FileStamp>>>,
+}
+
+/// What identifies one bundle file on disk without reading it.
+///
+/// A bundle is published by rename (`storage::write_atomic`), so a new
+/// generation is a new inode even when its size and timestamp match the old
+/// one. A file rewritten in place changes its modification time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileStamp {
+    path: std::path::PathBuf,
+    /// `None` when the file cannot be examined (absent, unreadable).
+    identity: Option<(u64, std::time::SystemTime, u64, u64)>,
+}
+
+impl FileStamp {
+    fn of(path: std::path::PathBuf) -> Self {
+        let identity = std::fs::metadata(&path).ok().and_then(|meta| {
+            #[cfg(unix)]
+            let (device, inode) = {
+                use std::os::unix::fs::MetadataExt;
+                (meta.dev(), meta.ino())
+            };
+            #[cfg(not(unix))]
+            let (device, inode) = (0, 0);
+            Some((meta.len(), meta.modified().ok()?, device, inode))
+        });
+        FileStamp { path, identity }
+    }
+}
+
+/// Stamps of every file a reload would read: each CA's bundle file, or,
+/// without `[[ca]]` blocks, every `.ahu` file in the bundle directory (the
+/// newest is chosen by reading them all, so any of them changing matters).
+fn bundle_file_stamps(config: &Config) -> Vec<FileStamp> {
+    let mut paths: Vec<std::path::PathBuf> = if config.ca.is_empty() {
+        std::fs::read_dir(&config.storage.bundle_dir)
+            .map(|dir| {
+                dir.filter_map(|e| e.ok())
+                    .map(|e| e.path())
+                    .filter(|p| p.extension().is_some_and(|ext| ext == "ahu"))
+                    .collect()
+            })
+            .unwrap_or_default()
+    } else {
+        config
+            .ca
+            .iter()
+            .map(|ca| {
+                ca.bundle_file
+                    .clone()
+                    .unwrap_or_else(|| config.storage.bundle_dir.join(format!("{}.ahu", ca.label)))
+            })
+            .collect()
+    };
+    paths.sort();
+    paths.dedup();
+    paths.into_iter().map(FileStamp::of).collect()
 }
 
 /// A delta file found beside a CA's bundle, and what was done with it.
@@ -222,9 +283,15 @@ impl ResponderState {
         }
         let state_db_path = config.storage.state_db.join("state.json");
         let mut state_store = StateStore::open(&state_db_path)?;
+        // Stamped before the load, so the first poll does not repeat it. A
+        // start that had to recover from committed snapshots did not load
+        // the configured files and remembers nothing.
+        let mut polled_files = Some(bundle_file_stamps(&config))
+            .filter(|stamps| stamps.iter().all(|stamp| stamp.identity.is_some()));
         let scope_map = match load_scope_map(&config, &mut state_store) {
             Ok(map) => map,
             Err(original) if !state_store.active_bundles().is_empty() => {
+                polled_files = None;
                 warn!(error = %original, "configured bundle load failed; recovering committed generation");
                 let mut recovery = config.clone();
                 if recovery.ca.is_empty() {
@@ -261,6 +328,7 @@ impl ResponderState {
                         state_store: Mutex::new(state_store),
                         writer_guard: guard,
                         delta_files_seen: Mutex::new(HashMap::new()),
+                        polled_files: Mutex::new(None),
                     });
                 }
                 for ca in &mut recovery.ca {
@@ -284,6 +352,7 @@ impl ResponderState {
             state_store: Mutex::new(state_store),
             writer_guard: guard,
             delta_files_seen: Mutex::new(HashMap::new()),
+            polled_files: Mutex::new(polled_files),
         })
     }
 
@@ -541,6 +610,37 @@ impl ResponderState {
         }
         out.sort_by(|a, b| a.label.cmp(&b.label));
         out
+    }
+
+    /// [`reload`](Self::reload), unless the bundle files are the ones the last
+    /// poll loaded. Returns whether a reload ran.
+    ///
+    /// For the interval polls of a node that does not sign. A reload reads,
+    /// copies, digests and re-snapshots every bundle, which on an unchanged
+    /// file is several bundle-sizes of memory and seconds of processor time
+    /// spent to arrive where the node already was (`docs/performance.md`).
+    ///
+    /// A reload that fails is not remembered,
+    /// so a bad file is reported on every poll as before. A file rewritten
+    /// in place with the same size inside one timestamp tick would go
+    /// unnoticed; publication by rename never does, and `reload` itself
+    /// (admin reload, signing paths) is unconditional.
+    pub fn reload_if_changed(&self) -> Result<bool> {
+        // Stamp before loading: a file replaced during the reload differs
+        // from this stamp at the next poll and is loaded then.
+        let stamps = bundle_file_stamps(&self.config);
+        let mut polled = self
+            .polled_files
+            .lock()
+            .map_err(|e| CoreError::StateStore(format!("poll stamp lock poisoned: {e}")))?;
+        let examined = stamps.iter().all(|stamp| stamp.identity.is_some());
+        if examined && !stamps.is_empty() && polled.as_ref() == Some(&stamps) {
+            return Ok(false);
+        }
+        *polled = None;
+        self.reload()?;
+        *polled = Some(stamps);
+        Ok(true)
     }
 
     /// Hot-reload all bundles from disk with anti-rollback checks.

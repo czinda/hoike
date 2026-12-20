@@ -594,9 +594,9 @@ async fn run_server(config_path: PathBuf) {
         // Serving-only modes (edge/enclave) never run the signer loop, but
         // their bundle directory is still live — the signer publishes each
         // new generation to it (shared transfer volume). Pull-on-announce
-        // over gossip is future work, so poll: hot-reload the router on an
-        // interval. `reload()` re-reads the bundle dir with anti-rollback
-        // checks and is a no-op-safe swap when nothing changed.
+        // is off by default, so poll: on an interval, hot-reload the router
+        // when a bundle file has changed. A reload re-reads the bundle dir
+        // with anti-rollback checks.
         let edge_state = app_state.responder.clone();
         let edge_app = app_state.clone();
         tokio::spawn(async move {
@@ -606,7 +606,7 @@ async fn run_server(config_path: PathBuf) {
                 // A delta delivered beside the bundle first: it leaves the
                 // full bundle it stands for at the configured path.
                 hoike_server::follow_delta_files(&edge_app);
-                if let Err(e) = edge_state.reload() {
+                if let Err(e) = edge_state.reload_if_changed() {
                     hoike_server::obs::record_bundle_load_failure(
                         "all",
                         hoike_server::obs::load_failure_reason(&e),
@@ -985,7 +985,7 @@ async fn follow_bundles_in_standby(
             return;
         }
         hoike_server::follow_delta_files(&state);
-        if let Err(e) = state.responder.reload() {
+        if let Err(e) = state.responder.reload_if_changed() {
             hoike_server::obs::record_bundle_load_failure(
                 "all",
                 hoike_server::obs::load_failure_reason(&e),
