@@ -16,8 +16,8 @@ pub use index::{
     IndexRecord, compute_entry_key,
 };
 pub use manifest::{
-    BundleType, CaScope, Completeness, Compression, CompressionAlgorithm, Continuity, Integrity,
-    Manifest, ResponderId, ResponderIdType, Shard, Window,
+    BundleType, CaScope, Completeness, Compression, CompressionAlgorithm, Continuity,
+    EXT_NEWEST_REVOCATION, Integrity, Manifest, ResponderId, ResponderIdType, Shard, Window,
 };
 pub use mmap_bundle::MmapBundle;
 pub use ops::{

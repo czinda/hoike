@@ -149,6 +149,57 @@ pub struct ScopeDetail {
     pub configured_completeness: String,
     pub entry_count: u64,
     pub window: ahu::Window,
+    /// The latest revocation time in the generation, when the signer wrote
+    /// one (`ahu::EXT_NEWEST_REVOCATION`).
+    pub newest_revocation: Option<u64>,
+    /// Seconds from that revocation time to this node starting to serve a
+    /// generation that holds it. Set when a generation with a later
+    /// revocation time replaces the one in service, and kept until the next;
+    /// `None` until that has happened once in this process.
+    pub revocation_lag_secs: Option<u64>,
+}
+
+/// What a node has seen of one CA's revocations (see
+/// [`ScopeDetail::revocation_lag_secs`]).
+#[derive(Debug, Clone, Copy)]
+struct Propagation {
+    newest_revocation: u64,
+    lag_secs: Option<u64>,
+}
+
+/// Fold the working set about to be served into `seen`. The first
+/// generation seen for a CA sets the mark and measures nothing: the node may
+/// have been off for a week. After that, a later revocation time is one
+/// measurement.
+fn note_propagation(seen: &mut HashMap<String, Propagation>, map: &ScopeMap, now: u64) {
+    for entry in map.entries.values().flatten() {
+        let Some(stamp) = map.bundles[entry.bundle_idx].manifest.newest_revocation() else {
+            continue;
+        };
+        match seen.get_mut(&entry.ca_label) {
+            Some(mark) if stamp > mark.newest_revocation => {
+                mark.newest_revocation = stamp;
+                mark.lag_secs = Some(now.saturating_sub(stamp));
+            }
+            Some(_) => {}
+            None => {
+                seen.insert(
+                    entry.ca_label.clone(),
+                    Propagation {
+                        newest_revocation: stamp,
+                        lag_secs: None,
+                    },
+                );
+            }
+        }
+    }
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
 }
 
 /// One bundle being served, with the immutable file that holds its bytes.
@@ -176,6 +227,8 @@ pub struct ResponderState {
     /// entire purpose.
     #[allow(dead_code)]
     writer_guard: Arc<StateDirectoryLock>,
+    /// Per CA label, the newest revocation served and the last measured lag.
+    propagation: Mutex<HashMap<String, Propagation>>,
     /// The delta file last examined for each CA, by size and modification
     /// time, so that a poll does not parse the same file again.
     delta_files_seen: Mutex<HashMap<String, (u64, std::time::SystemTime)>>,
@@ -367,6 +420,7 @@ impl ResponderState {
                         config,
                         state_store: Mutex::new(state_store),
                         writer_guard: guard,
+                        propagation: Mutex::new(HashMap::new()),
                         delta_files_seen: Mutex::new(HashMap::new()),
                         polled_files: Mutex::new(None),
                     });
@@ -386,11 +440,14 @@ impl ResponderState {
             }
             Err(err) => return Err(err),
         };
+        let mut propagation = HashMap::new();
+        note_propagation(&mut propagation, &scope_map, unix_now());
         Ok(ResponderState {
             scope_map: ArcSwap::from_pointee(scope_map),
             config,
             state_store: Mutex::new(state_store),
             writer_guard: guard,
+            propagation: Mutex::new(propagation),
             delta_files_seen: Mutex::new(HashMap::new()),
             polled_files: Mutex::new(polled_files),
         })
@@ -496,11 +553,25 @@ impl ResponderState {
         info
     }
 
+    /// Put a working set into service, noting what it says about how long
+    /// revocations take to arrive. Every swap goes through here.
+    fn serve(&self, map: ScopeMap) {
+        if let Ok(mut seen) = self.propagation.lock() {
+            note_propagation(&mut seen, &map, unix_now());
+        }
+        self.scope_map.store(Arc::new(map));
+    }
+
     /// Per-bundle scope details (label, epoch, completeness, entry count, and
     /// the bundle's own validity window). Prefer this over `scope_info` +
     /// `default_window` when reporting per-bundle data for multi-CA setups.
     pub fn bundle_scopes(&self) -> Vec<ScopeDetail> {
         let map = self.scope_map.load();
+        let seen = self
+            .propagation
+            .lock()
+            .map(|seen| seen.clone())
+            .unwrap_or_default();
         let mut out = Vec::new();
         for entries in map.entries.values() {
             for entry in entries {
@@ -514,6 +585,8 @@ impl ResponderState {
                     configured_completeness: entry.configured_completeness.clone(),
                     entry_count: bundle.manifest.entry_count,
                     window: bundle.manifest.window.clone(),
+                    newest_revocation: bundle.manifest.newest_revocation(),
+                    revocation_lag_secs: seen.get(&entry.ca_label).and_then(|p| p.lag_secs),
                 });
             }
         }
@@ -589,7 +662,7 @@ impl ResponderState {
             .map_err(|e| CoreError::StateStore(format!("state store lock poisoned: {e}")))?;
         let result = crate::install::install_into(&self.config, label, bytes, &mut store)?;
         let scope_map = load_scope_map(&self.config, &mut store)?;
-        self.scope_map.store(Arc::new(scope_map));
+        self.serve(scope_map);
         info!(ca = label, "bundle installed on the running node");
         Ok(result)
     }
@@ -611,7 +684,7 @@ impl ResponderState {
             crate::install::install_delta_into(&self.config, label, delta_bytes, &mut store)?;
         if matches!(outcome, crate::install::DeltaOutcome::Installed(_)) {
             let scope_map = load_scope_map(&self.config, &mut store)?;
-            self.scope_map.store(Arc::new(scope_map));
+            self.serve(scope_map);
             info!(
                 ca = label,
                 "delta applied and installed on the running node"
@@ -735,7 +808,7 @@ impl ResponderState {
             .iter()
             .map(|b| b.manifest.entry_count)
             .sum();
-        self.scope_map.store(Arc::new(scope_map));
+        self.serve(scope_map);
         info!(total_entries = total, "all bundles reloaded");
         Ok(())
     }

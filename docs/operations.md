@@ -716,6 +716,40 @@ Metrics require a build with the `metrics` feature and a configured
 `server.metrics_listen`. Configuring `metrics_listen` without the feature is
 refused at startup rather than silently ignored.
 
+### How long a revocation takes to arrive
+
+The signer writes the latest revocation time among a generation's entries
+into its manifest. Each node exports two gauges from it, per CA:
+
+| Metric | Meaning |
+|---|---|
+| `hoike_bundle_newest_revocation_timestamp_seconds` | The latest revocation time in the generation being served. |
+| `hoike_revocation_propagation_seconds` | Seconds from that time to this node starting to serve the generation, for the last generation that brought a later revocation. |
+
+The slowest node in the fleet, and an alert on it:
+
+```promql
+max by (ca) (hoike_revocation_propagation_seconds)
+max by (ca) (hoike_revocation_propagation_seconds) > 2 * 3600
+```
+
+Set the threshold from your own `batch_interval` and distribution method;
+no alert for it ships in `hoike.rules.yml`. `/api/admin/bundles` carries the
+same two numbers as `newest_revocation` and `revocation_lag_secs`.
+
+What the number is and is not:
+
+- It starts at the CA's revocation time, so it includes the time the CA took
+  to publish (a CRL's issuing interval, for a CRL source) and any clock
+  difference between the CA and the node.
+- It is absent until a node, since it started, has received a generation
+  with a later revocation time than the one it held. The generation a node
+  starts with is not measured.
+- A revocation whose time is earlier than one already served is not
+  measured, and neither is a certificate coming off hold.
+- A generation signed by an earlier release carries no time. The gauge keeps
+  its last value.
+
 ### Health probes
 
 `server.health_listen` (for example `"0.0.0.0:2563"`) opens a plain-HTTP
