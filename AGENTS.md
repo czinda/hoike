@@ -230,6 +230,12 @@ cargo run --bin hoike -- query --url http://localhost:2560 --serial 0A --issuer-
   freshness/epoch/load-failures, signer-generation latency, and gossip membership. Facade
   in `hoike-server/src/obs.rs` compiles to no-ops without the feature. Structured audit
   log on the `audit` tracing target (always on).
+- **Revocation propagation**: `generate.rs` writes the latest revocation time of a
+  generation into the manifest extension `ahu::EXT_NEWEST_REVOCATION` (advisory; no
+  admission rule may read it). `ResponderState::serve` is the one place a working set
+  goes into service; it records, per CA, the lag from that time when a later one
+  arrives (`ScopeDetail::revocation_lag_secs`), exported as
+  `hoike_revocation_propagation_seconds`. A new swap site must call `serve`.
 - **Gossip fleet view (M4)**: SWIM membership (`GossipNode::members`) plus generation
   propagation. Signer passes and on-demand signing broadcast `GenerationAnnouncement`s
   (stamped with the announcing node via a `#[serde(default)]` `origin_node` field —

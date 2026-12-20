@@ -38,6 +38,20 @@ pub struct GenerationConfig {
     pub prev_manifest_digest: Option<[u8; 32]>,
 }
 
+/// The latest revocation time among a snapshot's entries.
+fn newest_revocation(snapshot: &StatusSnapshot) -> Option<u64> {
+    snapshot
+        .entries
+        .values()
+        .filter_map(|status| match status {
+            crate::source::CertificateStatus::Revoked {
+                revocation_time, ..
+            } => Some(*revocation_time),
+            crate::source::CertificateStatus::Good => None,
+        })
+        .max()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CertIdCompat {
     Sha256Only,
@@ -161,7 +175,7 @@ where
     // For Sha256Only, remove the SHA-256 scope if only SHA-1 is wanted —
     // but Sha256Only should keep just the SHA-256 scope (already the default).
 
-    let manifest = Manifest {
+    let mut manifest = Manifest {
         format_version: 1,
         // UUIDv7: time-ordered, so a directory of bundles sorts by production
         // time on identity alone, and an operator correlating a served
@@ -194,6 +208,11 @@ where
         compression: None,
         extensions: None,
     };
+    // The newest revocation the source reported, for the edges to measure
+    // how long a revocation takes to reach them.
+    if let Some(newest) = newest_revocation(snapshot) {
+        manifest.set_newest_revocation(newest);
+    }
 
     let mut builder = BundleBuilder::new(manifest);
     let this_update = ocsp_time(now)?;
@@ -347,7 +366,7 @@ where
         });
     }
 
-    let manifest = Manifest {
+    let mut manifest = Manifest {
         format_version: 1,
         // UUIDv7: time-ordered, so a directory of bundles sorts by production
         // time on identity alone, and an operator correlating a served
@@ -380,6 +399,11 @@ where
         compression: None,
         extensions: None,
     };
+    // The newest revocation the source reported, for the edges to measure
+    // how long a revocation takes to reach them.
+    if let Some(newest) = newest_revocation(snapshot) {
+        manifest.set_newest_revocation(newest);
+    }
 
     let mut builder = BundleBuilder::new(manifest);
     let this_update = ocsp_time(now)?;

@@ -109,6 +109,33 @@ pub struct Manifest {
     pub extensions: Option<Vec<(String, ciborium::Value)>>,
 }
 
+/// Manifest extension (key 13): the latest revocation time among the
+/// generation's entries, unix seconds, as an unsigned integer. Advisory —
+/// a reader measures with it and decides nothing by it (spec §2.2.1).
+pub const EXT_NEWEST_REVOCATION: &str = "ahu.source.newest-revocation";
+
+impl Manifest {
+    /// The value of [`EXT_NEWEST_REVOCATION`], when the producer wrote one.
+    pub fn newest_revocation(&self) -> Option<u64> {
+        let (_, value) = self
+            .extensions
+            .as_ref()?
+            .iter()
+            .find(|(key, _)| key == EXT_NEWEST_REVOCATION)?;
+        u64::try_from(value.as_integer()?).ok()
+    }
+
+    /// Write [`EXT_NEWEST_REVOCATION`], replacing a value already there.
+    pub fn set_newest_revocation(&mut self, unix_secs: u64) {
+        let extensions = self.extensions.get_or_insert_with(Vec::new);
+        extensions.retain(|(key, _)| key != EXT_NEWEST_REVOCATION);
+        extensions.push((
+            EXT_NEWEST_REVOCATION.to_owned(),
+            ciborium::Value::Integer(unix_secs.into()),
+        ));
+    }
+}
+
 // ── Deterministic CBOR encoding ────────────────────────────────────
 //
 // We encode manually rather than deriving serde for CBOR because

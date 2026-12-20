@@ -48,6 +48,12 @@ struct BundleInfo {
     configured_completeness: String,
     entry_count: u64,
     window: Option<WindowInfo>,
+    /// Latest revocation time in the generation (unix seconds), when the
+    /// signer recorded one.
+    newest_revocation: Option<u64>,
+    /// Seconds from that time to this node serving it; `null` until a
+    /// generation with a later revocation has arrived in this process.
+    revocation_lag_secs: Option<u64>,
 }
 
 #[derive(Serialize, Clone)]
@@ -86,6 +92,8 @@ pub async fn get_bundles(State(state): State<AppState>, auth: Authenticated) -> 
                 next_update_min: s.window.next_update_min,
                 next_update_max: s.window.next_update_max,
             }),
+            newest_revocation: s.newest_revocation,
+            revocation_lag_secs: s.revocation_lag_secs,
         })
         .collect();
 

@@ -293,6 +293,78 @@ struct Node {
 }
 
 /// What a CA block adds to the common configuration.
+/// The signer stamps a generation with its latest revocation time, and a
+/// node measures from that time to serving it — once per later stamp, and
+/// not for the generation it started with.
+#[tokio::test]
+async fn revocation_lag_is_measured_when_a_later_revocation_arrives() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = base_bundle();
+
+    // The signer side: the one revoked entry was revoked an hour ago.
+    let stamped = ahu::Bundle::from_bytes(&base)
+        .unwrap()
+        .manifest
+        .newest_revocation()
+        .expect("the signer stamps a generation that holds a revocation");
+    assert!(
+        (now() - 3605..=now() - 3600).contains(&stamped),
+        "{stamped}"
+    );
+
+    write_bundle(dir.path(), &base);
+    write_config(dir.path(), &Role::PlainEdge, None);
+    let node = start(dir.path(), false);
+    let lag = || {
+        let scopes = node.responder.bundle_scopes();
+        assert!(
+            scopes
+                .iter()
+                .all(|s| s.revocation_lag_secs == scopes[0].revocation_lag_secs)
+        );
+        (scopes[0].newest_revocation, scopes[0].revocation_lag_secs)
+    };
+    // What the node started with says nothing about how fast it arrived.
+    assert_eq!(lag(), (Some(stamped), None));
+
+    // Epoch 2, same revocations: nothing to measure.
+    write_bundle(
+        dir.path(),
+        &generation_at(&base, 2, Completeness::AuthoritativeComplete),
+    );
+    node.responder.reload().unwrap();
+    assert_eq!(lag(), (Some(stamped), None));
+
+    // Epoch 3 holds a revocation made 30 seconds ago.
+    let fresh = now() - 30;
+    let third = generation(&base, |m| {
+        m.ca_scopes.iter_mut().for_each(|s| s.epoch = 3);
+        m.set_newest_revocation(fresh);
+    });
+    write_bundle(dir.path(), &third);
+    node.responder.reload().unwrap();
+    let (newest, measured) = lag();
+    assert_eq!(newest, Some(fresh));
+    assert!((30..=35).contains(&measured.unwrap()), "{measured:?}");
+
+    // Epoch 4 with an earlier stamp, and a generation with none: the
+    // measurement stands.
+    let fourth = generation(&base, |m| {
+        m.ca_scopes.iter_mut().for_each(|s| s.epoch = 4);
+        m.set_newest_revocation(fresh - 500);
+    });
+    write_bundle(dir.path(), &fourth);
+    node.responder.reload().unwrap();
+    assert_eq!(lag(), (Some(fresh - 500), measured));
+    let fifth = generation(&base, |m| {
+        m.ca_scopes.iter_mut().for_each(|s| s.epoch = 5);
+        m.extensions = None;
+    });
+    write_bundle(dir.path(), &fifth);
+    node.responder.reload().unwrap();
+    assert_eq!(lag(), (None, measured));
+}
+
 enum Role<'a> {
     /// Combined node with `nonce_policy = "live"` and a live signer.
     Live,

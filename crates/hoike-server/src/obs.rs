@@ -115,6 +115,14 @@ mod imp {
         describe_gauge!("hoike_bundle_epoch", "Current epoch per CA scope");
         describe_gauge!("hoike_bundle_entries", "Entry count per CA scope");
         describe_gauge!(
+            "hoike_bundle_newest_revocation_timestamp_seconds",
+            "Latest revocation time in the generation being served (unix seconds)"
+        );
+        describe_gauge!(
+            "hoike_revocation_propagation_seconds",
+            "Seconds from the latest revocation time in a generation to this node starting to serve it, for the last generation that brought a later revocation"
+        );
+        describe_gauge!(
             "hoike_bundle_age_seconds",
             "Seconds since the serving bundle was produced, per CA scope"
         );
@@ -419,6 +427,13 @@ mod imp {
             metrics::gauge!("hoike_bundle_age_seconds", &labels).set(age as f64);
             let ttl = s.window.next_update_min.saturating_sub(now);
             metrics::gauge!("hoike_bundle_next_update_seconds", &labels).set(ttl as f64);
+            if let Some(newest) = s.newest_revocation {
+                metrics::gauge!("hoike_bundle_newest_revocation_timestamp_seconds", &labels)
+                    .set(newest as f64);
+            }
+            if let Some(lag) = s.revocation_lag_secs {
+                metrics::gauge!("hoike_revocation_propagation_seconds", &labels).set(lag as f64);
+            }
         }
     }
 }
@@ -574,8 +589,13 @@ mod tests {
                 next_update_min: 5000,
                 next_update_max: 5000,
             },
+            newest_revocation: Some(900),
+            revocation_lag_secs: Some(42),
         }];
         update_bundle_gauges(&scopes, 2000);
+        let rendered = render().expect("recorder installed");
+        assert!(rendered.contains("hoike_revocation_propagation_seconds"));
+        assert!(rendered.contains("hoike_bundle_newest_revocation_timestamp_seconds"));
 
         let body = render().expect("recorder installed, render must succeed");
         for series in [

@@ -235,6 +235,13 @@ miss, and it is the most important semantic in the format:
 **`ca_scope.epoch`** is per-CA, not per-bundle, because one bundle can carry
 several CAs whose generations advance at different rates.
 
+**`ahu.source.newest-revocation`** (producer extension, key 13; unsigned
+integer, unix seconds) is the latest revocation time among the bundle's
+entries. A producer MAY write it and omits it for a bundle with no revoked
+entry. It is advisory, as every extension is: a reader MAY use it to measure
+how long a revocation took to arrive and MUST NOT accept, refuse or order a
+bundle by it. The time is the CA's, as the source reported it.
+
 **`window.next_update_min`** lets a mirror decide at load time whether a bundle
 is already worthless, without walking every entry.
 
