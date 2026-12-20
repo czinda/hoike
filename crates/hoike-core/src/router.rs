@@ -181,6 +181,46 @@ pub struct ResponderState {
     delta_files_seen: Mutex<HashMap<String, (u64, std::time::SystemTime)>>,
 }
 
+/// Whether one configured CA can be answered for (see
+/// [`ResponderState::readiness`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CaReadiness {
+    pub label: String,
+    pub state: ReadyState,
+    /// When the loaded bundle's validity window ends (`next_update_min`,
+    /// unix seconds). `None` without a bundle.
+    pub valid_until: Option<u64>,
+}
+
+/// A closed set: why a CA is, or is not, ready.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadyState {
+    /// A bundle is loaded and the clock is inside its validity window.
+    Ready,
+    /// No bundle is loaded for the CA.
+    NoBundle,
+    /// The loaded bundle's window has not started (clock skew, or a
+    /// post-dated generation).
+    NotYetValid,
+    /// The loaded bundle's window has ended.
+    Expired,
+}
+
+impl ReadyState {
+    pub fn is_ready(self) -> bool {
+        self == ReadyState::Ready
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ReadyState::Ready => "ready",
+            ReadyState::NoBundle => "no_bundle",
+            ReadyState::NotYetValid => "not_yet_valid",
+            ReadyState::Expired => "expired",
+        }
+    }
+}
+
 /// A delta file found beside a CA's bundle, and what was done with it.
 #[derive(Debug)]
 pub struct DeltaFileResult {
@@ -409,6 +449,46 @@ impl ResponderState {
             }
         }
         out
+    }
+
+    /// Whether this node can answer for each CA it is configured to serve,
+    /// at `now`: one entry per `[[ca]]` label (or `default` without any), in
+    /// configuration order.
+    ///
+    /// The rule is the serving path's own ([`MissScope::window_is_active`]):
+    /// a CA is ready when a bundle is loaded for it and `now` is inside that
+    /// bundle's validity window. Outside the window the node still answers,
+    /// with responses a client will reject as stale — which is the case a
+    /// load balancer needs to route around.
+    pub fn readiness(&self, now: u64) -> Vec<CaReadiness> {
+        let scopes = self.bundle_scopes();
+        let labels: Vec<String> = if self.config.ca.is_empty() {
+            vec!["default".into()]
+        } else {
+            self.config.ca.iter().map(|ca| ca.label.clone()).collect()
+        };
+        labels
+            .into_iter()
+            .map(|label| {
+                let mine: Vec<&ScopeDetail> =
+                    scopes.iter().filter(|s| s.ca_label == label).collect();
+                // The earliest end and the latest start among the label's
+                // scopes: ready means every one of them is inside its window.
+                let valid_from = mine.iter().map(|s| s.window.this_update_min).max();
+                let valid_until = mine.iter().map(|s| s.window.next_update_min).min();
+                let state = match (valid_from, valid_until) {
+                    (Some(from), Some(_)) if now < from => ReadyState::NotYetValid,
+                    (Some(_), Some(until)) if now >= until => ReadyState::Expired,
+                    (Some(_), Some(_)) => ReadyState::Ready,
+                    _ => ReadyState::NoBundle,
+                };
+                CaReadiness {
+                    label,
+                    state,
+                    valid_until,
+                }
+            })
+            .collect()
     }
 
     /// The generation recorded for one scope: its epoch and manifest digest.

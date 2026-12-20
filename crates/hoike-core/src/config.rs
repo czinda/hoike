@@ -566,6 +566,13 @@ pub struct ServerConfig {
     /// "127.0.0.1:9184". Kept off the public OCSP port. Requires a build with
     /// the `metrics` feature to expose data; otherwise `/metrics` returns 503.
     pub metrics_listen: Option<String>,
+    /// Optional dedicated listener for the health probes, e.g.
+    /// "127.0.0.1:2563": `GET /healthz` (the process is up) and
+    /// `GET /readyz` (every configured CA has a bundle loaded and inside its
+    /// validity window; 503 otherwise). Plain HTTP, no feature needed, no
+    /// authentication: it says nothing a client of the OCSP port could not
+    /// work out. The same two routes are also on `metrics_listen`.
+    pub health_listen: Option<String>,
     /// Optional dedicated listener for the admin API + web UI, e.g.
     /// "127.0.0.1:2561". When set, the management surface binds here instead of
     /// riding the public OCSP port — required to give it a trusted path

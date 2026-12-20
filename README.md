@@ -363,6 +363,7 @@ listen = "0.0.0.0:2560"
 max_request = 8192
 # multi_certid = "first"   # or "reject": malformedRequest for more than one CertID
 # publish_bundles = false  # true: serve this node's bundles at /.well-known/ahu/ for peers to pull
+# health_listen = "0.0.0.0:2563"  # GET /healthz and /readyz for a load balancer (docs/operations.md §6)
 
 # [signer]                      # signer and combined nodes only
 # standby = false               # true: sign nothing until POST /api/admin/signer/activate

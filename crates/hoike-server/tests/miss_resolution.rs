@@ -293,6 +293,75 @@ struct Node {
 }
 
 /// What a CA block adds to the common configuration.
+/// The probes: `/healthz` is always 200; `/readyz` follows the loaded
+/// bundle's validity window, the rule the serving path applies.
+#[tokio::test]
+async fn readiness_follows_the_bundle_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = base_bundle();
+    std::fs::write(dir.path().join("ca.ahu"), &base).unwrap();
+    write_config(dir.path(), &Role::PlainEdge, None);
+    let config = hoike_core::Config::from_file(&dir.path().join("hoike.toml")).unwrap();
+    hoike_core::StateStore::initialize(&config.storage.state_db.join("state.json")).unwrap();
+    let guard =
+        Arc::new(hoike_core::StateDirectoryLock::acquire(&config.storage.state_db).unwrap());
+    let responder = hoike_core::ResponderState::load(config.clone(), guard).unwrap();
+    let state = hoike_server::AppState::new(responder, config).unwrap();
+    let window = ahu::Bundle::from_bytes(&base).unwrap().manifest.window;
+
+    // The core rule, at four instants.
+    use hoike_core::ReadyState;
+    let at = |now: u64| state.responder.readiness(now);
+    assert_eq!(at(now()).len(), 1);
+    assert_eq!(at(now())[0].label, "ca");
+    assert_eq!(at(now())[0].state, ReadyState::Ready);
+    assert_eq!(at(now())[0].valid_until, Some(window.next_update_min));
+    assert_eq!(
+        at(window.this_update_min - 1)[0].state,
+        ReadyState::NotYetValid
+    );
+    assert_eq!(at(window.next_update_min - 1)[0].state, ReadyState::Ready);
+    assert_eq!(at(window.next_update_min)[0].state, ReadyState::Expired);
+
+    // The answer a probe gets.
+    let (status, body) = hoike_server::health::readiness_at(&state, now());
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("\"ready\":true"), "{body}");
+    let (status, body) = hoike_server::health::readiness_at(&state, window.next_update_min);
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(body.contains("\"state\":\"expired\""), "{body}");
+    assert!(body.contains("\"ready\":false"), "{body}");
+
+    // The routes, on the health router and on the metrics router; and not
+    // on the OCSP router, where every path is a request.
+    let get = |app: axum::Router, path: &'static str| async move {
+        app.oneshot(Request::get(path).body(axum::body::Body::empty()).unwrap())
+            .await
+            .unwrap()
+            .status()
+    };
+    for app in [
+        hoike_server::health::build_health_router(state.clone()),
+        hoike_server::build_metrics_router(state.clone()),
+    ] {
+        assert_eq!(get(app.clone(), "/healthz").await, StatusCode::OK);
+        assert_eq!(get(app, "/readyz").await, StatusCode::OK);
+    }
+    let ocsp = hoike_server::build_router(state.clone());
+    let response = ocsp
+        .oneshot(
+            Request::get("/readyz")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let body = axum::body::to_bytes(response.into_body(), 1024)
+        .await
+        .unwrap();
+    assert!(!body.starts_with(b"{"), "the OCSP port answered a probe");
+}
+
 enum Role<'a> {
     /// Combined node with `nonce_policy = "live"` and a live signer.
     Live,
