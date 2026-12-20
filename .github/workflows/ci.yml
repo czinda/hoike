@@ -366,6 +366,11 @@ jobs:
   # certificate authenticates; the store suite then runs again over
   # verify-full / VERIFY_IDENTITY. HOIKE_REQUIRE_SQL_MIRROR_TLS turns a
   # missing lab into a failure.
+  #
+  # The signer lease (`[signer.lease]`) lives in the same databases over the
+  # same connections, so its store tests (`mirror::lease`) run in both of
+  # those passes, and a last step runs two signer processes against each
+  # database. HOIKE_REQUIRE_SQL_LEASE turns a missing DSN into a failure.
   sql-mirrors:
     name: SQL mirrors (PostgreSQL ${{ matrix.postgres }}, MariaDB ${{ matrix.mariadb }})
     runs-on: ubuntu-latest
@@ -423,6 +428,7 @@ jobs:
         env:
           HOIKE_REQUIRE_SQL_MIRRORS: "1"
           HOIKE_REQUIRE_SQL_MIRROR_TLS: "1"
+          HOIKE_REQUIRE_SQL_LEASE: "1"
           HOIKE_TEST_PG_DSN: postgres://hoike:hoike-ci@127.0.0.1:5432/hoike_mirror?sslmode=disable
           HOIKE_TEST_MY_DSN: mysql://hoike:hoike-ci@127.0.0.1:3306/hoike_mirror?ssl-mode=DISABLED
           # Plain output: the checks below match test result lines.
@@ -434,11 +440,14 @@ jobs:
           test "$(grep -cE '^test mirror::(postgres|mariadb)::tests::live_.* \.\.\. ok$' sql-mirrors.txt)" -eq 10
           # Ten TLS lab tests, five per backend.
           test "$(grep -cE '^test mirror::(postgres|mariadb)::tests::tls_live_.* \.\.\. ok$' sql-mirrors.txt)" -eq 10
+          # Four signer-lease store tests, two per backend.
+          test "$(grep -cE '^test mirror::lease::tests::sql_lease_.* \.\.\. ok$' sql-mirrors.txt)" -eq 4
           if grep -q 'SKIPPED' sql-mirrors.txt; then exit 1; fi
       - name: Store suite again over TLS (verify-full / VERIFY_IDENTITY)
         env:
           HOIKE_REQUIRE_SQL_MIRRORS: "1"
           HOIKE_REQUIRE_SQL_MIRROR_TLS: "1"
+          HOIKE_REQUIRE_SQL_LEASE: "1"
           CARGO_TERM_COLOR: never
         run: |
           export HOIKE_TEST_PG_TLS_CA="$HOIKE_TEST_MIRROR_TLS_DIR/ca.crt"
@@ -448,7 +457,23 @@ jobs:
           cargo test -p hoike-sign --locked --features mirror-postgres,mirror-mariadb mirror:: -- --color never 2>&1 | tee sql-mirrors-tls.txt
           test "${PIPESTATUS[0]}" -eq 0
           test "$(grep -cE '^test mirror::(postgres|mariadb)::tests::live_.* \.\.\. ok$' sql-mirrors-tls.txt)" -eq 10
+          test "$(grep -cE '^test mirror::lease::tests::sql_lease_.* \.\.\. ok$' sql-mirrors-tls.txt)" -eq 4
           if grep -q 'SKIPPED' sql-mirrors-tls.txt; then exit 1; fi
+      # C4 phase B: two `hoike serve` processes, both configured to sign the
+      # same CA, with each database in turn as the lease store. The holder is
+      # stopped with SIGSTOP and resumed; the other must take over within the
+      # lease and the first must refuse to sign when it comes back.
+      - name: Signer lease, two signer processes on one database
+        env:
+          HOIKE_REQUIRE_SQL_LEASE: "1"
+          HOIKE_TEST_PG_DSN: postgres://hoike:hoike-ci@127.0.0.1:5432/hoike_mirror?sslmode=disable
+          HOIKE_TEST_MY_DSN: mysql://hoike:hoike-ci@127.0.0.1:3306/hoike_mirror?ssl-mode=DISABLED
+          CARGO_TERM_COLOR: never
+        run: |
+          cargo test -p hoike-cli --locked --features mirror-postgres,mirror-mariadb --test signer_lease -- --color never --test-threads=1 2>&1 | tee signer-lease.txt
+          test "${PIPESTATUS[0]}" -eq 0
+          test "$(grep -cE '^test sql_lease_two_signers_(postgres|mariadb) \.\.\. ok$' signer-lease.txt)" -eq 2
+          if grep -q 'SKIPPED' signer-lease.txt; then exit 1; fi
       - name: Stop the TLS lab
         if: always()
         run: scripts/sql-mirror-tls-lab.sh down "$RUNNER_TEMP/mirror-tls"

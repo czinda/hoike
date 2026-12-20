@@ -55,9 +55,13 @@ impl SignerContext {
         sources: hoike_sign::PersistentSources,
         signer: &hoike_core::config::SignerConfig,
     ) -> Self {
+        let mut control = crate::signer_control::SignerControl::new(signer);
+        if let Some(lease) = sources.lease() {
+            control = control.with_lease(lease.clone());
+        }
         SignerContext {
             sources: Mutex::new(sources),
-            control: crate::signer_control::SignerControl::new(signer),
+            control,
         }
     }
 }

@@ -415,15 +415,27 @@ recorded generation (same manifest digest), which the identical-generation
 restart exception accepts as a legitimate same-epoch reload. Prefer a stall
 over a fork; make the lease conservative.
 
-*What is built.* No lease and no election. A second signer host runs as a
+*What is built.* Without `[signer.lease]`, no lease and no election: a second signer host runs as a
 standby (`signer.standby`): it loads and checks its signing material, follows
 the bundles delivered to it, and signs nothing until an administrator
 activates it. A signer that receives another node's generation announcement
 for one of its own CAs, ahead of or forked from its own, reports it and — with
 `signer.on_foreign_signer = "stall"` — stops signing until activated again.
 With `signer.chain_generations` each generation names its predecessor, so a
-mirror refuses a next-epoch generation built on a different one. The lease,
-and a fencing token that mirrors check, remain to be built.
+mirror refuses a next-epoch generation built on a different one.
+
+With `[signer.lease]` (PostgreSQL or MariaDB; off by default) every signer
+host is active and one row per CA in a shared database picks the signer. The
+fencing token is the epoch itself: the lease store issues it at the start of
+a pass and clears the sealed bundle for publication at the end, to the
+current holder only, and a signer refused at that point discards the bundle.
+One epoch therefore has at most one published generation, which is the check
+a mirror already makes — no token field, no mirror change. A node stops
+relying on its lease a margin before its own monotonic deadline; the
+database's clock alone judges expiry. The database is a signing dependency
+and must not lose acknowledged writes. Design and the cases it was tested
+against: `docs/delivery-plans/C4-signer-lease-design-note.md`. etcd and
+Consul backends are not built.
 
 ### 6.3 Gossip
 

@@ -25,6 +25,9 @@ pub enum SignerHold {
     Standby,
     /// Another node's generation was seen and the policy is `stall`.
     Stalled(ForeignGeneration),
+    /// `[signer.lease]` is configured and this node does not hold the lease:
+    /// another signer does, or the lease store cannot be reached.
+    NoLease,
 }
 
 impl SignerHold {
@@ -33,6 +36,7 @@ impl SignerHold {
         match self {
             SignerHold::Standby => "standby",
             SignerHold::Stalled(_) => "stalled",
+            SignerHold::NoLease => "no_lease",
         }
     }
 }
@@ -48,6 +52,10 @@ impl std::fmt::Display for SignerHold {
                 "this signer is stalled: node '{}' announced epoch {} for CA '{}'; \
                  confirm which signer should be active, then POST /api/admin/signer/activate",
                 seen.origin_node, seen.epoch, seen.ca
+            ),
+            SignerHold::NoLease => f.write_str(
+                "this signer does not hold the signer lease: another signer holds it, or the \
+                 lease store cannot be reached (GET /api/admin/signer shows which)",
             ),
         }
     }
@@ -100,6 +108,10 @@ pub struct Announced<'a> {
 pub struct SignerControl {
     policy: OnForeignSigner,
     inner: Mutex<Inner>,
+    /// The signer lease, when `[signer.lease]` is configured. Whether it is
+    /// held is asked of the keeper each time, never remembered here: a lease
+    /// runs out on its own.
+    lease: Option<std::sync::Arc<hoike_core::lease::LeaseKeeper>>,
 }
 
 impl SignerControl {
@@ -110,7 +122,33 @@ impl SignerControl {
                 standby: config.standby,
                 ..Inner::default()
             }),
+            lease: None,
         }
+    }
+
+    /// Sign only while `lease` is held.
+    pub fn with_lease(mut self, lease: std::sync::Arc<hoike_core::lease::LeaseKeeper>) -> Self {
+        self.lease = Some(lease);
+        self
+    }
+
+    pub fn lease(&self) -> Option<&std::sync::Arc<hoike_core::lease::LeaseKeeper>> {
+        self.lease.as_ref()
+    }
+
+    /// Whether this node takes its generations from another signer for now:
+    /// a standby, or a lease node that does not hold the lease. Such a node
+    /// follows its bundle directory, may pull, and does not treat the active
+    /// signer's announcements as a second signer.
+    pub fn follows(&self) -> bool {
+        self.lock().standby || self.lease.as_ref().is_some_and(|lease| !lease.holds())
+    }
+
+    /// Stop competing for the lease and give it up: a planned handover.
+    /// Returns whether the lease was held. The node is a standby afterwards.
+    pub fn stand_down(&self) -> bool {
+        self.lock().standby = true;
+        self.lease.as_ref().is_some_and(|lease| lease.release())
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
@@ -124,7 +162,13 @@ impl SignerControl {
         if let Some(seen) = &inner.stalled {
             return Some(SignerHold::Stalled(seen.clone()));
         }
-        inner.standby.then_some(SignerHold::Standby)
+        if inner.standby {
+            return Some(SignerHold::Standby);
+        }
+        self.lease
+            .as_ref()
+            .is_some_and(|lease| !lease.holds())
+            .then_some(SignerHold::NoLease)
     }
 
     pub fn is_standby(&self) -> bool {
@@ -182,10 +226,10 @@ impl SignerControl {
         if !ahead {
             return ForeignVerdict::Ignored;
         }
-        let mut inner = self.lock();
-        if inner.standby {
+        if self.follows() {
             return ForeignVerdict::Ignored;
         }
+        let mut inner = self.lock();
         let digest_hex = hex::encode(manifest_digest);
         let key = (ca.to_owned(), origin_node.to_owned());
         if inner
@@ -230,7 +274,7 @@ impl SignerControl {
         self.lock().foreign_total
     }
 
-    /// The state name: `active`, `standby` or `stalled`.
+    /// The state name: `active`, `standby`, `stalled` or `no_lease`.
     pub fn state_name(&self) -> &'static str {
         self.hold().map_or("active", |h| h.as_str())
     }
@@ -239,6 +283,7 @@ impl SignerControl {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hoike_core::lease::LeaseStore as _;
 
     fn control(standby: bool, policy: OnForeignSigner) -> SignerControl {
         SignerControl::new(&SignerConfig {
@@ -246,6 +291,7 @@ mod tests {
             on_foreign_signer: policy,
             chain_generations: false,
             sign_threads: 1,
+            lease: None,
         })
     }
 
@@ -349,5 +395,95 @@ mod tests {
             c.observe(ann("signer-a", "p", 6, &THEIRS), Some((5, OURS)), 0),
             ForeignVerdict::Stalled(_)
         ));
+    }
+
+    /// A control with a lease on a clock the test moves, and the store.
+    fn leased(
+        standby: bool,
+        holder: &str,
+        store: &hoike_core::lease::MemoryLease,
+        hands: &std::sync::Arc<std::sync::atomic::AtomicU64>,
+    ) -> SignerControl {
+        let clock = clock_of(hands);
+        let keeper = hoike_core::lease::LeaseKeeper::new(
+            std::sync::Arc::new(store.clone()),
+            holder.to_string(),
+            vec!["scope".to_string()],
+            std::time::Duration::from_secs(60),
+            std::time::Duration::from_secs(15),
+            clock,
+        );
+        control(standby, OnForeignSigner::Stall).with_lease(std::sync::Arc::new(keeper))
+    }
+
+    fn clock_of(hands: &std::sync::Arc<std::sync::atomic::AtomicU64>) -> hoike_core::lease::Clock {
+        let hands = hands.clone();
+        std::sync::Arc::new(move || {
+            std::time::Duration::from_secs(hands.load(std::sync::atomic::Ordering::SeqCst))
+        })
+    }
+
+    #[test]
+    fn a_node_without_the_lease_does_not_sign_and_follows_the_holder() {
+        let hands = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let store = hoike_core::lease::MemoryLease::new(clock_of(&hands));
+        let a = leased(false, "a", &store, &hands);
+        let b = leased(false, "b", &store, &hands);
+
+        // Configured, never asked for: no lease, no signing.
+        assert_eq!(a.hold(), Some(SignerHold::NoLease));
+        assert_eq!(a.state_name(), "no_lease");
+        assert!(a.follows());
+
+        a.lease().unwrap().tick();
+        b.lease().unwrap().tick();
+        assert_eq!(a.hold(), None);
+        assert!(!a.follows());
+        assert_eq!(b.hold(), Some(SignerHold::NoLease));
+        assert!(b.follows());
+
+        // The holder's announcements are what b expects to hear, not a
+        // second signer; b's would be one to a.
+        assert_eq!(
+            b.observe(ann("a", "p", 6, &THEIRS), Some((5, OURS)), 0),
+            ForeignVerdict::Ignored
+        );
+        assert_eq!(b.foreign_total(), 0);
+        assert!(matches!(
+            a.observe(ann("b", "p", 6, &THEIRS), Some((5, OURS)), 0),
+            ForeignVerdict::Stalled(_)
+        ));
+        // Stalled outranks the lease: holding it does not lift a stall.
+        assert!(matches!(a.hold(), Some(SignerHold::Stalled(_))));
+        a.activate();
+        assert_eq!(a.hold(), None);
+
+        // Fifteen seconds before its own deadline a stops relying on it,
+        // without hearing from anyone.
+        hands.store(46, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(a.hold(), Some(SignerHold::NoLease));
+    }
+
+    #[test]
+    fn standing_down_releases_the_lease_and_stays_out() {
+        let hands = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let store = hoike_core::lease::MemoryLease::new(clock_of(&hands));
+        let a = leased(false, "a", &store, &hands);
+        let b = leased(true, "b", &store, &hands);
+        a.lease().unwrap().tick();
+
+        // A standby is a standby first: it is activated, not handed a lease.
+        assert_eq!(b.hold(), Some(SignerHold::Standby));
+        assert_eq!(b.activate(), Some(SignerHold::Standby));
+        assert_eq!(b.hold(), Some(SignerHold::NoLease));
+        assert_eq!(b.activate(), None, "activation does not grant a lease");
+
+        assert!(a.stand_down(), "a held it");
+        assert_eq!(a.hold(), Some(SignerHold::Standby));
+        assert!(!a.stand_down(), "and holds nothing now");
+        // No waiting for the TTL: the next round is b's.
+        b.lease().unwrap().tick();
+        assert_eq!(b.hold(), None);
+        assert_eq!(store.peek("scope").unwrap().unwrap().term, 2);
     }
 }

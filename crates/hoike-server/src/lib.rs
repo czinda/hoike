@@ -1,6 +1,7 @@
 mod admin;
 mod forwarding;
 mod handlers;
+pub mod lease;
 pub mod obs;
 pub mod publish;
 pub mod pull;
@@ -287,6 +288,9 @@ async fn metrics_handler(State(state): State<AppState>) -> Response {
             .map(|(label, _)| label)
             .collect();
         obs::update_signer_state(ctx.control.state_name(), &cas);
+        if let Some(lease) = ctx.control.lease() {
+            obs::update_signer_lease(lease.holds());
+        }
     }
 
     // Census the gossip fleet on scrape, if a node is attached.

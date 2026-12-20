@@ -397,10 +397,25 @@ impl PostgresBackend {
     /// The channel is decided from the DSN before any connection attempt
     /// (see the module doc).
     pub(super) fn open(dsn: &str, tls: &MirrorTls) -> Result<PostgresBackend> {
-        let (channel, config) = gate_tls(dsn, tls)?;
+        let mut client = connect(dsn, tls, |_| {})?;
+        client.batch_execute(SCHEMA_SQL).map_err(db_err)?;
+        Ok(PostgresBackend { client })
+    }
+}
+
+/// Connect to the database at `dsn` over the channel its `sslmode` asks
+/// for. `tune` adjusts the parsed settings (timeouts) before connecting.
+pub(super) fn connect(
+    dsn: &str,
+    tls: &MirrorTls,
+    tune: impl FnOnce(&mut Config),
+) -> Result<Client> {
+    {
+        let (channel, mut config) = gate_tls(dsn, tls)?;
+        tune(&mut config);
         let connect_err =
             |e: postgres::Error| SignError::Config(format!("mirror store: postgres connect: {e}"));
-        let mut client = match channel {
+        let client = match channel {
             Channel::Cleartext => {
                 tls::warn_cleartext("PostgreSQL", "sslmode=disable");
                 config.connect(NoTls).map_err(connect_err)?
@@ -417,8 +432,7 @@ impl PostgresBackend {
                     .map_err(connect_err)?
             }
         };
-        client.batch_execute(SCHEMA_SQL).map_err(db_err)?;
-        Ok(PostgresBackend { client })
+        Ok(client)
     }
 }
 

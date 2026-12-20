@@ -144,6 +144,35 @@ delete the lines; `hoike check` names them.
 
 ### Added
 
+- **Signer lease: automatic failover between signer hosts**
+  ([#20](https://github.com/czinda/hoike/issues/20)). Off by default.
+  `[signer.lease]` (`backend = "postgres"` or `"mariadb"`, `dsn_env`,
+  `tls_ca`, `holder`, `ttl_secs`, `margin_secs`) lets several signer hosts
+  for a CA all run as active signers; one row per CA in the shared database
+  decides which one signs. The database hands out every epoch and clears
+  every sealed bundle for publication, to the current holder only, so a
+  signer that was paused or partitioned past its lease **discards the bundle
+  it signed** instead of publishing it — one epoch has at most one published
+  generation, which is what every edge already checks. Nothing changes on an
+  edge, in the bundle format or in gossip. A node without the lease behaves
+  like a standby (`state: "no_lease"`), and signs a whole generation the
+  moment it gains it; an unplanned takeover takes up to `ttl_secs` plus a
+  renewal interval (80 s by default). `POST /api/admin/signer/release`
+  (Administrator) hands the lease over on purpose. `GET /api/admin/signer`
+  gains a `lease` object, `hoike check` a lease section (`--online` prints
+  each CA's row), and there are `hoike_signer_lease_held`,
+  `hoike_signer_lease_renew_failures_total`, five `signer_lease_*` audit
+  events and three alerts (`HoikeSignerLeaseStoreUnreachable`,
+  `HoikeSignerLeaseNotHeld`, `HoikeSignerLeaseFlapping`). **The lease
+  database becomes a signing dependency**: while it is unreachable no signer
+  signs, and it must not lose acknowledged writes (runbook §5, "Signer
+  lease"). Tested with two signer processes against PostgreSQL and MariaDB
+  on one host; no clustered or managed database and no real partition.
+- **`mirror-postgres` and `mirror-mariadb` are features of the `hoike`
+  binary.** They existed on `hoike-sign` only, so a release build could not
+  be given a PostgreSQL or MariaDB issuance mirror without naming the
+  dependency's feature. `cargo build --features mirror-postgres` now works,
+  for the mirror and for the signer lease.
 - **Delta generations for urgent revocation**
   ([#17](https://github.com/czinda/hoike/issues/17)). Off by default.
   `urgent_revocation = "delta"` on a `[[ca]]` makes the off-cycle pass sign

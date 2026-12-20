@@ -53,6 +53,10 @@ pkcs11 = ["hoike-sign/pkcs11", "dep:cryptoki"]
 dogtag-sync = ["hoike-sign/dogtag-sync"]
 metrics = ["hoike-server/metrics"]
 tls = ["hoike-server/tls"]
+# SQL backends: the issuance mirror (`mirror_backend`) and the signer lease
+# (`[signer.lease]`). Neither is in a default build.
+mirror-postgres = ["hoike-sign/mirror-postgres"]
+mirror-mariadb = ["hoike-sign/mirror-mariadb"]
 # Test-only: builds the crash points the crash-recovery tests abort at.
 crash-points = ["hoike-core/crash-points"]
 

@@ -324,7 +324,8 @@ groups:
             active one first.
 
       - alert: HoikeNoActiveSigner
-        # Every signer that is scraped is in standby or stalled. Responses
+        # Every signer that is scraped is in standby, stalled or without the
+        # lease. Responses
         # stay valid for `validity_secs`; nothing new is being signed.
         expr: >-
           count(hoike_signer_state{state="active"}) > 0
@@ -336,9 +337,64 @@ groups:
         annotations:
           summary: "no hoike signer is active"
           description: >-
-            Every signer Prometheus scrapes is in standby or stalled, so no new
-            generation is being produced. If the active signer is down, follow
-            the runbook section "Signer failover" and activate the standby.
+            Every signer Prometheus scrapes is in standby, stalled or without
+            the signer lease, so no new generation is being produced. If the
+            active signer is down, follow the runbook section "Signer
+            failover" and activate the standby.
+
+      - alert: HoikeSignerLeaseStoreUnreachable
+        # A renewal runs every third of the lease TTL (20 s by default); a
+        # handful of failures in five minutes is an outage, not a blip.
+        expr: increase(hoike_signer_lease_renew_failures_total[5m]) > 3
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "a hoike signer cannot reach the lease database"
+          description: >-
+            This signer has `[signer.lease]` and its renewals are failing. A
+            signer that cannot renew stops signing before its lease runs out,
+            and no other signer can take the lease from a database it cannot
+            reach either: while this lasts nothing new is signed. Responses
+            stay valid for `validity_secs`. Check the database, then the
+            `signer_lease_unavailable` audit event and `GET /api/admin/signer`
+            (`lease.store_error`) on this node.
+
+      - alert: HoikeSignerLeaseNotHeld
+        # Takeover is bounded by the lease TTL. Five minutes with no holder
+        # means it did not happen: every node is a standby, or none can
+        # reach the database.
+        expr: >-
+          count(hoike_signer_lease_held) > 0
+          and
+          sum(hoike_signer_lease_held) == 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "no hoike signer holds the signer lease"
+          description: >-
+            Signers with `[signer.lease]` are running and none of them holds
+            the lease, so nothing new is being signed. A node that was
+            released (`POST /api/admin/signer/release`) or started with
+            `signer.standby` does not compete until it is activated; a node
+            that cannot reach the lease database cannot take it. See
+            `GET /api/admin/signer` on each signer and the runbook section
+            "Signer lease".
+
+      - alert: HoikeSignerLeaseFlapping
+        expr: changes(hoike_signer_lease_held[30m]) > 4
+        labels:
+          severity: warning
+        annotations:
+          summary: "the signer lease keeps changing hands on {{ $labels.instance }}"
+          description: >-
+            This signer gained or lost the lease more than four times in 30
+            minutes. Every change of holder is a whole generation, and a
+            holder that keeps losing the lease is not renewing in time: look
+            for a slow or overloaded lease database, a paused or starved
+            signer process, or `ttl_secs` too short for the path to the
+            database.
 
       - alert: HoikeSignerGenerationSlow
         expr: >-

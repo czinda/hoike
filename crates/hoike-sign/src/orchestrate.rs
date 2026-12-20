@@ -40,6 +40,10 @@ pub const COMBINED_PRODUCER_ID: &str = "hoike-combined";
 pub struct PersistentSources {
     sources: HashMap<String, Box<dyn RevocationSource>>,
     mirrors: HashMap<String, Arc<mirror::Store>>,
+    /// The signer lease this node keeps, when `[signer.lease]` is
+    /// configured. With one, every pass takes its epoch from the lease and
+    /// is published only once the lease has cleared it.
+    lease: Option<Arc<hoike_core::lease::LeaseKeeper>>,
 }
 
 impl PersistentSources {
@@ -69,10 +73,91 @@ impl PersistentSources {
         &self.mirrors
     }
 
+    /// Sign under `lease` from now on.
+    pub fn set_lease(&mut self, lease: Arc<hoike_core::lease::LeaseKeeper>) {
+        self.lease = Some(lease);
+    }
+
+    /// The signer lease this node keeps, if it is configured with one.
+    pub fn lease(&self) -> Option<&Arc<hoike_core::lease::LeaseKeeper>> {
+        self.lease.as_ref()
+    }
+
     /// Register the issuance mirror for `label` (map semantics).
     pub fn insert_mirror(&mut self, label: String, store: Arc<mirror::Store>) {
         self.mirrors.insert(label, store);
     }
+}
+
+/// The lease scope of a CA: the key an edge's anti-rollback mark uses.
+pub fn lease_scope(issuer_key_hash: &[u8]) -> String {
+    format!("{COMBINED_PRODUCER_ID}:{}", hex::encode(issuer_key_hash))
+}
+
+/// The lease scope of a configured CA.
+pub fn lease_scope_of(ca_config: &CaConfig) -> std::result::Result<String, String> {
+    Ok(lease_scope(&sha2::Sha256::digest(decode_issuer_key(
+        ca_config,
+    )?)))
+}
+
+/// The lease this node keeps for the CAs it signs, over `store`: one scope
+/// per CA with a source. `clock` is the node's own monotonic clock.
+pub fn lease_keeper(
+    config: &hoike_core::Config,
+    store: Arc<dyn hoike_core::lease::LeaseStore>,
+    clock: hoike_core::lease::Clock,
+) -> std::result::Result<Option<Arc<hoike_core::lease::LeaseKeeper>>, String> {
+    let Some(lease) = config.signer.lease.as_ref() else {
+        return Ok(None);
+    };
+    let holder = lease
+        .holder_name(config.gossip.as_ref())
+        .ok_or("[signer.lease] needs holder, or gossip.node_name, to name this node")?;
+    let mut scopes = Vec::new();
+    for ca in config.ca.iter().filter(|ca| ca.source.is_some()) {
+        scopes.push(lease_scope_of(ca).map_err(|e| format!("CA {}: {e}", ca.label))?);
+    }
+    Ok(Some(Arc::new(hoike_core::lease::LeaseKeeper::new(
+        store,
+        holder,
+        scopes,
+        std::time::Duration::from_secs(lease.ttl_secs),
+        std::time::Duration::from_secs(lease.margin_secs),
+        clock,
+    ))))
+}
+
+/// Clear a sealed bundle for publication under the lease, if there is one.
+/// An error means the bundle must be discarded: nothing has been written.
+fn confirm_with_lease(
+    lease: Option<&hoike_core::lease::LeaseKeeper>,
+    ca_config: &CaConfig,
+    signed: &SignedScope,
+) -> std::result::Result<(), String> {
+    let Some(lease) = lease else {
+        return Ok(());
+    };
+    let bundle = ahu::Bundle::from_bytes(&signed.bytes)
+        .map_err(|e| format!("CA '{}': produced bundle: {e}", signed.label))?;
+    let digest = ahu::manifest_digest(&bundle.manifest_bytes);
+    let scope = lease_scope_of(ca_config)?;
+    lease
+        .confirm(&scope, signed.epoch, &digest)
+        .map_err(|refusal| {
+            tracing::warn!(
+                target: "audit",
+                event = "signer_lease_discarded",
+                ca = %signed.label,
+                epoch = signed.epoch,
+                reason = %refusal,
+                "a signed generation was discarded: the lease did not clear it for publication"
+            );
+            format!(
+                "CA '{}': epoch {} was signed but not published: {refusal}",
+                signed.label, signed.epoch
+            )
+        })
 }
 
 /// Outcome of signing one CA scope.
@@ -459,6 +544,52 @@ pub fn sign_ca_scope(
     ca_config: &CaConfig,
     source: &dyn RevocationSource,
 ) -> std::result::Result<SignedScope, String> {
+    sign_ca_scope_under(config, ca_config, source, None)
+}
+
+/// The epoch of the next generation and the digest it follows: from the
+/// lease when there is one, else from this node's own high-water mark.
+fn next_epoch(
+    config: &Config,
+    issuer_key_bytes: &[u8],
+    lease: Option<&hoike_core::lease::LeaseKeeper>,
+) -> std::result::Result<(u64, Option<[u8; 32]>), String> {
+    let state_db_path = config.storage.state_db.join("state.json");
+    let store =
+        hoike_core::StateStore::open(&state_db_path).map_err(|e| format!("state store: {e}"))?;
+    let issuer_key_hash = sha2::Sha256::digest(issuer_key_bytes);
+    let issuer_key_hash_hex = hex::encode(issuer_key_hash);
+    let high_water = store
+        .get_high_water(COMBINED_PRODUCER_ID, &issuer_key_hash_hex)
+        .unwrap_or(0);
+    // The generation this one follows is the one recorded at the high-water
+    // mark the epoch was derived from — the two are written as a pair.
+    // Chained, an edge holding that generation sees a second signer as a
+    // break in the chain, not only as a same-epoch clash.
+    let local = store.get_manifest_digest(COMBINED_PRODUCER_ID, &issuer_key_hash_hex);
+    let (epoch, follows) = match lease {
+        None => (high_water.saturating_add(1), local),
+        Some(lease) => {
+            // Under a lease the store's counter is the epoch, and what it
+            // last cleared is what this generation follows — which this node
+            // may never have held. Until the store has cleared anything, the
+            // local record stands in.
+            let issued = lease
+                .issue(&lease_scope(&issuer_key_hash), high_water)
+                .map_err(|refusal| format!("no epoch was issued: {refusal}"))?;
+            (issued.epoch, issued.follows.or(local))
+        }
+    };
+    Ok((epoch, follows))
+}
+
+/// [`sign_ca_scope`] with the epoch taken from `lease`.
+fn sign_ca_scope_under(
+    config: &Config,
+    ca_config: &CaConfig,
+    source: &dyn RevocationSource,
+    lease: Option<&hoike_core::lease::LeaseKeeper>,
+) -> std::result::Result<SignedScope, String> {
     // Everything that does not depend on the revocation source is loaded and
     // checked first, through the same function `hoike check` and the startup
     // preflight call (C18): cryptographic policy, the CertID digests, the
@@ -472,29 +603,11 @@ pub fn sign_ca_scope(
         .snapshot(&ca)
         .map_err(|e| format!("snapshot failed for {}: {e}", ca_config.label))?;
 
-    // Derive epoch from the persisted high-water mark — never from wall-clock
-    // time, which can step backward (NTP correction, VM restore) and permanently
-    // lock out mirrors.
-    let (epoch, prev_manifest_digest) = {
-        let state_db_path = config.storage.state_db.join("state.json");
-        let store = hoike_core::StateStore::open(&state_db_path)
-            .map_err(|e| format!("state store: {e}"))?;
-        let issuer_key_hash_hex = hex::encode(sha2::Sha256::digest(&ca.issuer_key_bytes));
-        let epoch = store
-            .get_high_water(COMBINED_PRODUCER_ID, &issuer_key_hash_hex)
-            .unwrap_or(0)
-            .saturating_add(1);
-        // The generation this one follows is the one recorded at the
-        // high-water mark the epoch was derived from — the two are written
-        // as a pair. Chained, an edge holding that generation sees a second
-        // signer as a break in the chain, not only as a same-epoch clash.
-        let prev = config
-            .signer
-            .chain_generations
-            .then(|| store.get_manifest_digest(COMBINED_PRODUCER_ID, &issuer_key_hash_hex))
-            .flatten();
-        (epoch, prev)
-    };
+    // Derive epoch from the persisted high-water mark or the lease — never
+    // from wall-clock time, which can step backward (NTP correction, VM
+    // restore) and permanently lock out mirrors.
+    let (epoch, follows) = next_epoch(config, &ca.issuer_key_bytes, lease)?;
+    let prev_manifest_digest = config.signer.chain_generations.then_some(follows).flatten();
 
     let (completeness, completeness_downgrade) = prove_completeness(ca_config, source)?;
 
@@ -560,29 +673,40 @@ pub fn sign_ca_scope_delta(
     source: &dyn RevocationSource,
     changed: &std::collections::BTreeSet<crate::source::SerialBytes>,
 ) -> std::result::Result<Option<SignedDelta>, String> {
+    sign_ca_scope_delta_under(config, ca_config, source, changed, None)
+}
+
+/// [`sign_ca_scope_delta`] with the epoch taken from `lease`.
+fn sign_ca_scope_delta_under(
+    config: &Config,
+    ca_config: &CaConfig,
+    source: &dyn RevocationSource,
+    changed: &std::collections::BTreeSet<crate::source::SerialBytes>,
+    lease: Option<&hoike_core::lease::LeaseKeeper>,
+) -> std::result::Result<Option<SignedDelta>, String> {
     let label = &ca_config.label;
     let material = load_scope_material(&config.crypto, ca_config)?;
     let ca = material.ca.clone();
     let (seal_key, seal_cert) = (material.seal_key.clone(), material.seal_cert_der.clone());
 
-    let (epoch, prev_manifest_digest, base_path) = {
+    // A new holder's first generation is a whole one: it reads the source
+    // afresh rather than building on what the last holder left.
+    if let Some(lease) = lease {
+        if lease.is_fresh(&lease_scope(&sha2::Sha256::digest(&ca.issuer_key_bytes))) {
+            return Ok(None);
+        }
+    }
+    let base_path = {
         let store = hoike_core::StateStore::open(&config.storage.state_db.join("state.json"))
             .map_err(|e| format!("state store: {e}"))?;
         let issuer_key_hash_hex = hex::encode(sha2::Sha256::digest(&ca.issuer_key_bytes));
-        let Some(high_water) = store.get_high_water(COMBINED_PRODUCER_ID, &issuer_key_hash_hex)
-        else {
+        if store
+            .get_high_water(COMBINED_PRODUCER_ID, &issuer_key_hash_hex)
+            .is_none()
+        {
             return Ok(None);
-        };
-        let prev = config
-            .signer
-            .chain_generations
-            .then(|| store.get_manifest_digest(COMBINED_PRODUCER_ID, &issuer_key_hash_hex))
-            .flatten();
-        (
-            high_water.saturating_add(1),
-            prev,
-            store.active_bundle_path(label).map(PathBuf::from),
-        )
+        }
+        store.active_bundle_path(label).map(PathBuf::from)
     };
     let Some(base_path) = base_path else {
         return Ok(None);
@@ -630,6 +754,14 @@ pub fn sign_ca_scope_delta(
     {
         completeness = ahu::Completeness::Partial;
     }
+
+    // Last of all, so that none of the ways out above uses up an epoch.
+    let (epoch, follows) = next_epoch(config, &ca.issuer_key_bytes, lease)?;
+    if lease.is_some() && follows != Some(ahu::manifest_digest(&base.manifest_bytes)) {
+        // The lease last cleared a generation this node does not hold.
+        return Ok(None);
+    }
+    let prev_manifest_digest = config.signer.chain_generations.then_some(follows).flatten();
 
     let gen_config = GenerationConfig {
         producer_id: COMBINED_PRODUCER_ID.into(),
@@ -683,9 +815,11 @@ pub fn sign_and_write_scope_delta(
 ) -> std::result::Result<Option<SignedDelta>, String> {
     let mut fresh_holder: Option<Box<dyn RevocationSource>> = None;
     let source = resolve_source(ca_config, persistent_sources, &mut fresh_holder)?;
-    let Some(signed) = sign_ca_scope_delta(config, ca_config, source, changed)? else {
+    let lease = persistent_sources.lease().map(Arc::as_ref);
+    let Some(signed) = sign_ca_scope_delta_under(config, ca_config, source, changed, lease)? else {
         return Ok(None);
     };
+    confirm_with_lease(lease, ca_config, &signed.scope)?;
     let path = write_bundle(config, &signed.scope.label, &signed.scope.bytes)?;
     let delta_path = config
         .delta_destination(&signed.scope.label)
@@ -742,7 +876,9 @@ pub fn sign_and_write_scope(
 ) -> std::result::Result<SignedScope, String> {
     let mut fresh_holder: Option<Box<dyn RevocationSource>> = None;
     let source = resolve_source(ca_config, persistent_sources, &mut fresh_holder)?;
-    let signed = sign_ca_scope(config, ca_config, source)?;
+    let lease = persistent_sources.lease().map(Arc::as_ref);
+    let signed = sign_ca_scope_under(config, ca_config, source, lease)?;
+    confirm_with_lease(lease, ca_config, &signed)?;
     let path = write_bundle(config, &signed.label, &signed.bytes)?;
     info!(
         ca = signed.label,

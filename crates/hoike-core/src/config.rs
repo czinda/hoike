@@ -50,6 +50,107 @@ pub struct SignerConfig {
     /// same either way.
     #[serde(default)]
     pub sign_threads: usize,
+    /// `[signer.lease]`: hold a lease in a shared database before signing,
+    /// and take every epoch from it. Without it, this node signs whenever it
+    /// is not in standby.
+    #[serde(default)]
+    pub lease: Option<LeaseConfig>,
+}
+
+/// `[signer.lease]`: the shared row that makes one signer per CA active and
+/// hands out epochs (`hoike_core::lease`).
+#[derive(Debug, Deserialize, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct LeaseConfig {
+    /// `"postgres"` or `"mariadb"`. SQLite cannot be shared between hosts.
+    pub backend: String,
+    /// Name of the environment variable holding the DSN. The DSN itself
+    /// never appears in configuration.
+    pub dsn_env: String,
+    /// PEM bundle the database server's certificate must chain to.
+    #[serde(default)]
+    pub tls_ca: Option<PathBuf>,
+    /// PEM client certificate, with `tls_key`.
+    #[serde(default)]
+    pub tls_cert: Option<PathBuf>,
+    #[serde(default)]
+    pub tls_key: Option<PathBuf>,
+    /// How long a grant lasts without being renewed. A node renews every
+    /// third of this.
+    #[serde(default = "default_lease_ttl_secs")]
+    pub ttl_secs: u64,
+    /// How long before its own deadline a node stops relying on the lease.
+    #[serde(default = "default_lease_margin_secs")]
+    pub margin_secs: u64,
+    /// This node's name in the lease. Defaults to `gossip.node_name`.
+    #[serde(default)]
+    pub holder: Option<String>,
+}
+
+fn default_lease_ttl_secs() -> u64 {
+    60
+}
+
+fn default_lease_margin_secs() -> u64 {
+    15
+}
+
+/// The lease backends, as `signer.lease.backend` spells them.
+pub const LEASE_BACKENDS: &[&str] = &["postgres", "mariadb"];
+
+impl LeaseConfig {
+    /// The name this node holds the lease under.
+    pub fn holder_name(&self, gossip: Option<&GossipConfigSection>) -> Option<String> {
+        self.holder
+            .clone()
+            .or_else(|| gossip.map(|g| g.node_name.clone()))
+            .filter(|name| !name.is_empty())
+    }
+
+    fn validate(&self, gossip: Option<&GossipConfigSection>) -> Result<(), String> {
+        if !LEASE_BACKENDS.contains(&self.backend.as_str()) {
+            return Err(format!(
+                "signer.lease.backend \"{}\" — expected one of: {} (a lease is shared between \
+                 hosts, so sqlite is not one of them)",
+                self.backend,
+                LEASE_BACKENDS.join(", ")
+            ));
+        }
+        if self.dsn_env.is_empty() {
+            return Err(
+                "signer.lease.dsn_env must name the environment variable holding the DSN".into(),
+            );
+        }
+        if self.tls_cert.is_some() != self.tls_key.is_some() {
+            return Err("signer.lease.tls_cert and tls_key are set together".into());
+        }
+        if !(15..=3600).contains(&self.ttl_secs) {
+            return Err(format!(
+                "signer.lease.ttl_secs = {} — expected 15 to 3600",
+                self.ttl_secs
+            ));
+        }
+        // A renewal every ttl/3 has to land while the lease is still relied
+        // on, with one missed round to spare.
+        if self.margin_secs == 0 || self.margin_secs * 3 > self.ttl_secs {
+            return Err(format!(
+                "signer.lease.margin_secs = {} — expected 1 to {} (a third of ttl_secs)",
+                self.margin_secs,
+                self.ttl_secs / 3
+            ));
+        }
+        match self.holder_name(gossip) {
+            None => Err(
+                "signer.lease.holder is not set and there is no gossip.node_name to use: every \
+                 signer needs its own name in the lease"
+                    .into(),
+            ),
+            Some(name) if name.len() > 128 => {
+                Err("signer.lease.holder is longer than 128 bytes".into())
+            }
+            Some(_) => Ok(()),
+        }
+    }
 }
 
 /// What a signer does when it sees another signer's generation for one of its
@@ -1249,6 +1350,11 @@ impl Config {
                 "[signer] settings apply to signer and combined nodes only (server.mode is \"{}\")",
                 self.server.mode
             )));
+        }
+        if let Some(lease) = &self.signer.lease {
+            lease
+                .validate(self.gossip.as_ref())
+                .map_err(crate::error::CoreError::Config)?;
         }
         if self.signer.on_foreign_signer == OnForeignSigner::Stall
             && !self.gossip.as_ref().is_some_and(|g| g.enabled)

@@ -3,7 +3,10 @@
 - **Tracking:** [czinda/hoike#20](https://github.com/czinda/hoike/issues/20)
 - **Plan:** [C4-signer-election.md](C4-signer-election.md), item B4 — "settle
   this in a short design note before coding"
-- **Status:** proposal, 2026-12-19. Nothing here is built.
+- **Status:** accepted and built, 2026-12-19, with decisions 1 to 3 as
+  recommended. Decision 4 (the advisory manifest extension) was not built.
+  One correction found while building is recorded under "A restored store"
+  at the end.
 - **Verified at:** `dc5dec4`
 
 ## The question
@@ -235,3 +238,17 @@ is set.
 4. Metrics (`hoike_signer_lease_held`, `_term`, `_renew_failures_total`),
    alerts with promtool tests, `/api/admin/status`, runbook §5.
 5. Two-process tests against real databases; CI job.
+
+## A restored store (found while building)
+
+The note says a store restored to an older state produces a repeated epoch
+that "every edge refuses" and that the next pass clears. With
+`chain_generations = true` it takes one pass more: the generation after the
+repeat names the repeat as its predecessor, the edge never took the repeat,
+and a chained generation exactly one epoch ahead with the wrong predecessor is
+refused as a fork. The pass after that is more than one epoch ahead, needs no
+link, and is admitted. `a_store_restored_to_an_older_state` in
+`hoike-sign/tests/signer_lease.rs` runs it. It only arises when the new holder
+was not level with the fleet, because the holder's own high-water mark is the
+floor of every epoch it is issued; the runbook makes "bring every signer level"
+the step after a restore.
