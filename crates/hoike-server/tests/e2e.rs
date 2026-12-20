@@ -2344,6 +2344,7 @@ async fn a_second_signer_seen_over_gossip_stalls_this_one() {
             manifest_digest: digest,
             bundle_url: None,
             origin_node: origin.into(),
+            announced_at: 0,
         };
 
     // An edge re-announcing the generation this node produced.

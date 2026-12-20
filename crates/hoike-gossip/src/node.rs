@@ -123,6 +123,9 @@ pub struct GossipNode {
     /// Ed25519 signer for outbound broadcasts (FPT_ITT.1). `None` when no
     /// `identity_key` is configured — broadcasts go out unsigned, as before.
     signer: Option<GossipSigner>,
+    /// The date on this node's last announcement, so that each is later
+    /// than the one before even within a second or across a clock step back.
+    last_announced_at: std::sync::atomic::AtomicU64,
 }
 
 impl GossipNode {
@@ -198,6 +201,7 @@ impl GossipNode {
             identity: self_identity,
             generations: Arc::new(RwLock::new(HashMap::new())),
             signer,
+            last_announced_at: std::sync::atomic::AtomicU64::new(0),
         };
 
         // Spawn the receive loop
@@ -256,6 +260,24 @@ impl GossipNode {
         }
     }
 
+    fn next_announced_at(&self) -> u64 {
+        use std::sync::atomic::Ordering;
+        let now = now_unix();
+        let mut last = self.last_announced_at.load(Ordering::Relaxed);
+        loop {
+            let next = now.max(last + 1);
+            match self.last_announced_at.compare_exchange_weak(
+                last,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return next,
+                Err(seen) => last = seen,
+            }
+        }
+    }
+
     /// Broadcast a generation announcement to the gossip mesh.
     pub async fn announce_generation(
         &self,
@@ -272,6 +294,7 @@ impl GossipNode {
             manifest_digest,
             bundle_url,
             origin_node: self.identity.name.clone(),
+            announced_at: self.next_announced_at(),
         };
 
         let data = self.frame_broadcast(serde_json::to_vec(&msg)?);
@@ -360,6 +383,7 @@ impl GossipNode {
             manifest_digest,
             origin_node,
             bundle_url,
+            ..
         } = msg
         else {
             return;
@@ -565,6 +589,7 @@ mod tests {
                 manifest_digest: [0; 32],
                 bundle_url: None,
                 origin_node: "peer".into(),
+                announced_at: 0,
             })
             .await;
         }
@@ -653,6 +678,7 @@ mod tests {
             manifest_digest: [epoch as u8; 32],
             bundle_url: None,
             origin_node: "peer-a".into(),
+            announced_at: 0,
         };
 
         node.record_generation(&announce(5)).await;
@@ -680,6 +706,7 @@ mod tests {
             manifest_digest: [0; 32],
             bundle_url: None,
             origin_node: "node-a".into(),
+            announced_at: 0,
         })
         .await;
         node.record_generation(&GossipMessage::GenerationAnnouncement {
@@ -689,6 +716,7 @@ mod tests {
             manifest_digest: [0; 32],
             bundle_url: None,
             origin_node: "node-b".into(),
+            announced_at: 0,
         })
         .await;
         assert_eq!(node.generations().await.len(), 2, "two distinct nodes");

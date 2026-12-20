@@ -563,9 +563,10 @@ async fn run_server(config_path: PathBuf) {
                     std::process::exit(1);
                 }
             };
-            // A node that publishes its bundles says again, on an interval,
-            // what it holds: a late or recovering node catches up from that.
-            if gossip_cfg.advertise_bundle_url.is_some() {
+            // Every node says, on an interval, what it holds. The fleet view
+            // is built from that, and where the node publishes its bundles a
+            // late or recovering node catches up from it.
+            {
                 hoike_server::pull::spawn_announcer(
                     app_state.clone(),
                     std::time::Duration::from_secs(gossip_cfg.reannounce_secs.max(1)),

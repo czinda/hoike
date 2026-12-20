@@ -246,6 +246,17 @@ cargo run --bin hoike -- query --url http://localhost:2560 --serial 0A --issuer-
   router). Readiness is `ResponderState::readiness` — every configured CA has a bundle
   loaded and inside its window, the serving path's own rule; a new readiness condition
   goes there, not in the handler.
+- **Fleet freshness**: every gossip node re-announces what it holds every
+  `gossip.reannounce_secs` (`pull::announce_held`, with a URL only when it publishes).
+  `hoike_server::fleet::node_freshness` is the one reduction of the generation table to
+  a line per node, used by the scrape (`hoike_fleet_node_epochs_behind`,
+  `hoike_fleet_node_last_heard_seconds`) and by `/api/admin/gossip` (`nodes`).
+  A `GenerationAnnouncement` carries `announced_at` (`#[serde(default)]`, omitted
+  when 0, so older nodes interoperate). `broadcast.rs::receive_item` admits a dated
+  statement once per (origin, scope) — an echo, an earlier one or one outside
+  −1 h/+5 min is dropped and not relayed — and `BroadcastKey::invalidates` lets a
+  node's statement replace only its own earlier one. Do not make one node's
+  announcement invalidate another's: the stale node is the one that must be heard.
 - **Gossip fleet view (M4)**: SWIM membership (`GossipNode::members`) plus generation
   propagation. Signer passes and on-demand signing broadcast `GenerationAnnouncement`s
   (stamped with the announcing node via a `#[serde(default)]` `origin_node` field —

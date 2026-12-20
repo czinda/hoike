@@ -324,10 +324,9 @@ pub struct GossipConfigSection {
     /// carries `<base>/.well-known/ahu/by-digest/<manifest digest>`. Needs
     /// `server.publish_bundles = true`.
     pub advertise_bundle_url: Option<String>,
-    /// With `advertise_bundle_url`: how often this node announces the
-    /// generations it holds again. Announcements are best-effort and a node
-    /// that was down heard none of them; the repeat is what it catches up
-    /// from. Default 300.
+    /// How often this node announces the generations it holds. The fleet
+    /// view is built from these, and with `advertise_bundle_url` a node that
+    /// was down catches up from them. Default 300.
     #[serde(default = "default_reannounce_secs")]
     pub reannounce_secs: u64,
     /// Fetch and install the generations other nodes announce.
