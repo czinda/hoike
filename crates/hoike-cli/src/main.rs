@@ -147,19 +147,50 @@ enum Commands {
         #[arg(long, default_value = "hoike.toml")]
         config: PathBuf,
     },
+    /// Work with the audit file written under `[audit] path`
+    Audit {
+        #[command(subcommand)]
+        command: AuditCommand,
+    },
+}
+
+#[derive(clap::Subcommand)]
+enum AuditCommand {
+    /// Check the chain through one or more audit files. Exits 1 if a record
+    /// was changed or removed.
+    Verify {
+        /// The files, oldest first (a rotated log: `audit.jsonl.1 audit.jsonl`)
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+        /// The sequence number and digest of the last record, as an earlier
+        /// run printed them (`SEQ:DIGEST`), held somewhere the file's
+        /// writers cannot reach. The files must contain that record.
+        #[arg(long, value_name = "SEQ:DIGEST")]
+        expect_head: Option<String>,
+    },
 }
 
 fn main() {
     let cli = Cli::parse();
 
-    tracing_subscriber::fmt()
-        .with_env_filter(
+    {
+        use tracing_subscriber::prelude::*;
+        // The diagnostic stream obeys RUST_LOG. The audit layer does not: an
+        // audit record is written whatever the diagnostic level is.
+        let diagnostics = tracing_subscriber::fmt::layer().with_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| "info,tower_http=debug".parse().unwrap()),
-        )
-        .init();
+        );
+        tracing_subscriber::registry()
+            .with(diagnostics)
+            .with(hoike_server::audit_log::layer())
+            .init();
+    }
 
     match cli.command {
+        Commands::Audit {
+            command: AuditCommand::Verify { files, expect_head },
+        } => run_audit_verify(files, expect_head),
         Commands::Serve { config } => {
             let rt = tokio::runtime::Runtime::new().expect("failed to create tokio runtime");
             rt.block_on(run_server(config));
@@ -236,6 +267,75 @@ fn main() {
     }
 }
 
+/// `hoike audit verify`: report every place the chain does not hold, and the
+/// head to keep. Exit 1 on any fault.
+fn run_audit_verify(files: Vec<PathBuf>, expect_head: Option<String>) {
+    let report = hoike_core::audit_log::verify(&files).unwrap_or_else(|e| {
+        eprintln!("cannot read the audit file: {e}");
+        std::process::exit(2);
+    });
+    let mut faults = report.issues.len();
+    for issue in &report.issues {
+        println!("{}:{}: {}", issue.file.display(), issue.line, issue.what);
+    }
+    match (&report.head, report.first_seq) {
+        (Some((seq, digest)), Some(first)) => {
+            println!("records:  {} (sequence {first} to {seq})", report.records);
+            if report.starts_mid_chain {
+                println!(
+                    "note:     the first record continues an earlier file that was not given; \
+                     records before sequence {first} were not checked"
+                );
+            }
+            println!("head:     {seq}:{digest}");
+        }
+        _ => println!("records:  0"),
+    }
+    if let Some(expected) = expect_head {
+        let found = expected.split_once(':').and_then(|(seq, digest)| {
+            let seq: u64 = seq.parse().ok()?;
+            Some(head_is_present(&files, seq, digest))
+        });
+        match found {
+            Some(true) => println!("expected: the record {expected} is present"),
+            Some(false) => {
+                faults += 1;
+                println!(
+                    "expected: the record {expected} is NOT in these files: they were cut short \
+                     or written again"
+                );
+            }
+            None => {
+                eprintln!("--expect-head takes SEQ:DIGEST, as `head:` prints it");
+                std::process::exit(2);
+            }
+        }
+    }
+    if faults == 0 {
+        println!("result:   the chain holds");
+    } else {
+        println!("result:   {faults} fault(s)");
+        std::process::exit(1);
+    }
+}
+
+/// Whether some line of `files` is record `seq` with digest `digest`.
+fn head_is_present(files: &[PathBuf], seq: u64, digest: &str) -> bool {
+    use std::io::BufRead;
+    files.iter().any(|path| {
+        std::fs::File::open(path).is_ok_and(|file| {
+            std::io::BufReader::new(file)
+                .split(b'\n')
+                .map_while(Result::ok)
+                .any(|line| {
+                    hoike_core::audit_log::line_digest(&line) == digest
+                        && serde_json::from_slice::<serde_json::Value>(&line)
+                            .is_ok_and(|v| v["seq"] == seq)
+                })
+        })
+    })
+}
+
 async fn run_server(config_path: PathBuf) {
     let config = hoike_core::Config::from_file(&config_path).unwrap_or_else(|e| {
         eprintln!("Failed to load config from {}: {e}", config_path.display());
@@ -245,6 +345,21 @@ async fn run_server(config_path: PathBuf) {
     if let Err(e) = config.validate_transport(cfg!(feature = "tls"), cfg!(feature = "metrics")) {
         eprintln!("Configuration error: {e}");
         std::process::exit(1);
+    }
+
+    // The audit file, before anything worth recording happens. A node told
+    // to keep one and unable to does not start.
+    if let Some(audit) = config.audit.as_ref() {
+        if let Err(e) = hoike_server::audit_log::open(&audit.path) {
+            eprintln!("Failed to open audit file {}: {e}", audit.path.display());
+            std::process::exit(1);
+        }
+        hoike_server::obs::audit!(
+            event = "audit_log_opened",
+            path = %audit.path.display(),
+            version = env!("CARGO_PKG_VERSION"),
+            "audit file opened"
+        );
     }
 
     // F04: hold the exclusive writer lock on the state directory for the
@@ -2623,6 +2738,15 @@ fn check_trusted_channels(config: &hoike_core::Config) {
         _ => {}
     }
 
+    match &config.audit {
+        Some(audit) => println!(
+            "    Audit:     chained records in {} (check with `hoike audit verify`)",
+            audit.path.display()
+        ),
+        None => println!(
+            "    Audit:     on the diagnostic stream only; no [audit] file, nothing to verify"
+        ),
+    }
     if let Some(addr) = &config.server.health_listen {
         println!("    Health:    /healthz and /readyz on {addr} (plain HTTP, no authentication)");
     }

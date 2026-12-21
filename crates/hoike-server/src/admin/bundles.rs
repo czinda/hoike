@@ -41,17 +41,27 @@ pub async fn reload_bundles(
         return e;
     }
     match state.responder.reload() {
-        Ok(()) => Json(serde_json::json!({
+        Ok(()) => {
+            crate::obs::audit!(
+                event = "bundle_reload",
+                trigger = "admin_reload",
+                operator = %auth.operator_name,
+                bundle_count = state.responder.bundle_count(),
+                "operator reloaded the bundles"
+            );
+            Json(serde_json::json!({
             "status": "ok",
             "bundle_count": state.responder.bundle_count(),
-            "total_entries": state.responder.total_entries(),
-        }))
-        .into_response(),
+                "total_entries": state.responder.total_entries(),
+            }))
+            .into_response()
+        }
         Err(e) => {
             crate::obs::record_bundle_load_failure("all", crate::obs::load_failure_reason(&e));
             crate::obs::audit!(
                 event = "bundle_load_failed",
                 trigger = "admin_reload",
+                operator = %auth.operator_name,
                 reason = crate::obs::load_failure_reason(&e),
                 error = %e,
                 "operator-triggered bundle reload failed"

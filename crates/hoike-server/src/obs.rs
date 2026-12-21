@@ -397,6 +397,17 @@ mod imp {
     /// was heard. Called on each scrape. A node that drops out of the table
     /// (silent for an hour) keeps its series: the last-heard age goes on
     /// growing from when it was last seen, which is the point.
+    /// The audit file's counters, when `[audit]` names one. Called on each
+    /// scrape; both series exist from the first scrape, at zero.
+    pub fn update_audit_log() {
+        if !crate::audit_log::is_open() {
+            return;
+        }
+        let (records, failures) = crate::audit_log::counts();
+        metrics::counter!("hoike_audit_log_records_total").absolute(records);
+        metrics::counter!("hoike_audit_log_write_failures_total").absolute(failures);
+    }
+
     pub fn update_fleet(nodes: &[crate::fleet::NodeFreshness], now: u64) {
         static LAST_SEEN: std::sync::Mutex<Option<std::collections::HashMap<String, u64>>> =
             std::sync::Mutex::new(None);
@@ -527,6 +538,8 @@ mod imp {
     pub fn update_bundle_gauges(_scopes: &[ScopeDetail], _now: u64) {}
     #[inline]
     pub fn update_fleet(_nodes: &[crate::fleet::NodeFreshness], _now: u64) {}
+    #[inline]
+    pub fn update_audit_log() {}
 
     pub fn update_crl_fetch(
         _statuses: &[(String, hoike_sign::crl_fetch::CrlFetchStatus)],

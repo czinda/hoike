@@ -36,6 +36,9 @@ RestartSec=5s
 # closed, and the reverse replays a rolled-back generation.
 StateDirectory=hoike
 StateDirectoryMode=0700
+# For `[audit] path = "/var/log/hoike/audit.jsonl"`.
+LogsDirectory=hoike
+LogsDirectoryMode=0750
 ConfigurationDirectory=hoike
 WorkingDirectory=/var/lib/hoike
 UMask=0077

@@ -914,8 +914,76 @@ carries the operationally significant events: `bundle_admission`,
 `bundle_pull_installed`, `bundle_pull_rejected`, `bundle_pull_fork`,
 `bundle_delta_materialized`, `bundle_delta_applied`, `bundle_delta_rejected`,
 `routing_collision`,
-`completeness_downgraded`, `request_rejected` and `serials_query`. Route it to a longer-retention sink
+`completeness_downgraded`, `request_rejected`, `serials_query`,
+`operator_login`, `operator_login_failed`, `operator_logout`, `bundle_reload`
+and `audit_log_opened`. Route it to a longer-retention sink
 than ordinary diagnostics.
+
+### The audit file
+
+```toml
+[audit]
+path = "/var/log/hoike/audit.jsonl"
+```
+
+With this, every audit event is also appended to a file of its own, one JSON
+record per line, whatever `RUST_LOG` says. The shipped units create
+`/var/log/hoike`. A node that cannot open the file does not start. Each
+start writes an `audit_log_opened` record.
+
+```json
+{"event":"bundle_install","fields":{"ca":"issuing-ca","epoch":7,"message":"..."},"prev":"9f2c…","seq":42,"time_unix_ms":1797800000000}
+```
+
+`prev` is the SHA-256 of the line before, and `seq` counts up by one, across
+restarts. So:
+
+```bash
+hoike audit verify /var/log/hoike/audit.jsonl
+```
+
+reports the line after any record that was changed, removed or inserted, and
+exits 1. It ends with the last record's number and digest:
+
+```
+records:  1841 (sequence 1 to 1841)
+head:     1841:5b0e…c41a
+result:   the chain holds
+```
+
+**The chain does not protect the end of the file.** Someone who can write
+the file can cut records off the end, or write the whole file again with a
+new chain, and `verify` alone will pass it. What shows that is a head kept
+where they cannot reach. Copy the `head:` line off the host on a schedule,
+and check a later capture against it:
+
+```bash
+hoike audit verify --expect-head 1841:5b0e…c41a /var/log/hoike/audit.jsonl
+```
+
+That fails if record 1841, exactly as it was, is no longer in the file.
+Nothing in hoike ships the head for you yet, and nothing signs it: both are
+open parts of the audit work.
+
+Operating it:
+
+- **Rotation.** Rename the file (logrotate `create`, not `copytruncate`). The
+  node notices on its next record and starts a new file at the same path,
+  whose first record names the last one of the old file. Verify a rotated
+  set oldest first: `hoike audit verify audit.jsonl.1 audit.jsonl`. A newer
+  file alone verifies with a note that it starts mid-chain.
+  `copytruncate` breaks the chain.
+- **A write that fails** (disk full, directory gone) loses that record from
+  the file. The node keeps serving, says so on stderr, and counts it in
+  `hoike_audit_log_write_failures_total`; the event is still on the
+  diagnostic stream. Alert on that counter if the file is your record.
+  `hoike_audit_log_records_total` counts what was written.
+- **Durability.** A record is handed to the operating system when the event
+  happens and is not forced to disk, so a power loss can lose the last few.
+  A record cut short by a crash stays in the file; the next start writes
+  past it and `verify` reports that one line.
+- **One writer.** The file belongs to one node. Two processes appending to
+  it produce two chains interleaved, which `verify` reports as broken.
 
 ---
 

@@ -246,6 +246,14 @@ cargo run --bin hoike -- query --url http://localhost:2560 --serial 0A --issuer-
   router). Readiness is `ResponderState::readiness` — every configured CA has a bundle
   loaded and inside its window, the serving path's own rule; a new readiness condition
   goes there, not in the handler.
+- **Audit file**: `[audit] path` (`hoike_core::config::AuditConfig`) adds a chained copy
+  of every `audit`-target event: `hoike_core::audit_log` (`ChainWriter`, `verify`; each
+  record names the SHA-256 of the previous line, `seq` continues across restarts and
+  rotation) written by the layer in `hoike-server/src/audit_log.rs`, which `main`
+  installs beside the diagnostic layer and which ignores `RUST_LOG`. `hoike audit
+  verify [--expect-head SEQ:DIGEST]` checks it. The chain does not protect the end of
+  the file; no checkpoint is signed and nothing ships the head off the host yet (#75).
+  A new audit event needs nothing but the `audit` target.
 - **Fleet freshness**: every gossip node re-announces what it holds every
   `gossip.reannounce_secs` (`pull::announce_held`, with a URL only when it publishes).
   `hoike_server::fleet::node_freshness` is the one reduction of the generation table to

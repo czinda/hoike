@@ -136,6 +136,13 @@ pub async fn login(
     let operator = match operator {
         Some(op) if password_ok => op,
         _ => {
+            // The name is what the caller typed: written with `?` so that it
+            // cannot put a line break into the diagnostic stream.
+            crate::obs::audit!(
+                event = "operator_login_failed",
+                operator = ?req.name,
+                "operator login refused"
+            );
             return (
                 StatusCode::UNAUTHORIZED,
                 Json(serde_json::json!({"detail": "invalid credentials"})),
@@ -170,6 +177,13 @@ pub async fn login(
         }
         sessions.insert(token.clone(), session);
     }
+    crate::obs::audit!(
+        event = "operator_login",
+        operator = %operator.name,
+        role = ?role,
+        session_ttl_secs = ttl,
+        "operator logged in"
+    );
 
     Json(LoginResponse {
         session_token: token,
@@ -185,7 +199,13 @@ pub async fn logout(
     req: axum::http::Request<axum::body::Body>,
 ) -> impl IntoResponse {
     if let Some(token) = extract_bearer_token(&req) {
-        state.admin.sessions.lock().await.remove(token);
+        if let Some(session) = state.admin.sessions.lock().await.remove(token) {
+            crate::obs::audit!(
+                event = "operator_logout",
+                operator = %session.operator_name,
+                "operator logged out"
+            );
+        }
     }
     StatusCode::NO_CONTENT
 }
