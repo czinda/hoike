@@ -21,6 +21,14 @@ pub enum GossipMessage {
         /// empty origin (the JSON payload simply omits the field).
         #[serde(default)]
         origin_node: String,
+        /// When the origin said this (unix seconds), strictly increasing for
+        /// one origin and scope. A receiver keeps the latest statement of
+        /// each origin and scope and drops anything not later than it: an
+        /// echo, a replay, a statement that arrives out of order. `0`, and
+        /// absent from the JSON, from a sender older than this field; such a
+        /// message is handled as it always was.
+        #[serde(default, skip_serializing_if = "is_zero")]
+        announced_at: u64,
     },
     UrgentRevocation {
         producer_id: String,
@@ -32,7 +40,34 @@ pub enum GossipMessage {
     },
 }
 
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
+/// A statement dated further back than this is dropped: nothing still wants
+/// it, and it bounds how long a recorded one can be replayed.
+pub(crate) const STATEMENT_MAX_AGE_SECS: u64 = 3600;
+/// A statement dated further ahead than this is dropped, so that a sender
+/// with a wrong clock cannot shut out its own later statements for long.
+pub(crate) const STATEMENT_MAX_AHEAD_SECS: u64 = 300;
+
+fn now_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
 impl GossipMessage {
+    /// See `GenerationAnnouncement::announced_at`. 0 for a message that
+    /// carries none.
+    pub fn announced_at(&self) -> u64 {
+        match self {
+            GossipMessage::GenerationAnnouncement { announced_at, .. } => *announced_at,
+            GossipMessage::UrgentRevocation { .. } => 0,
+        }
+    }
+
     pub(crate) fn valid_bounds(&self) -> bool {
         let (producer, hash) = self.scope_key();
         !producer.is_empty()
@@ -111,21 +146,34 @@ impl fmt::Display for GossipMessage {
     }
 }
 
-/// Broadcast key for foca's deduplication. Two broadcasts with the same
-/// (producer_id, issuer_key_hash) scope where the newer one has a higher
-/// epoch invalidate the older one.
+/// Broadcast key for foca's deduplication. A broadcast says what one node
+/// holds for one scope, so a node's newer statement replaces its own older
+/// one and nobody else's: a node still on an old epoch has to be heard
+/// saying so, and that is the statement a fleet view exists to show. A
+/// broadcast that names no node (a sender older than `origin_node`) is
+/// replaced by any newer one for the scope, as it always was.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BroadcastKey {
+    pub origin_node: String,
     pub producer_id: String,
     pub issuer_key_hash: Vec<u8>,
     pub epoch: u64,
+    /// `GenerationAnnouncement::announced_at`; 0 when the message has none.
+    pub announced_at: u64,
 }
 
 impl foca::Invalidates for BroadcastKey {
     fn invalidates(&self, other: &Self) -> bool {
-        self.producer_id == other.producer_id
-            && self.issuer_key_hash == other.issuer_key_hash
-            && self.epoch > other.epoch
+        if self.producer_id != other.producer_id || self.issuer_key_hash != other.issuer_key_hash {
+            return false;
+        }
+        let same_node = self.origin_node == other.origin_node;
+        if same_node && self.announced_at > 0 && other.announced_at > 0 {
+            // A node's later statement replaces its earlier one, whatever
+            // the epochs: there is one current statement per node and scope.
+            return self.announced_at > other.announced_at;
+        }
+        self.epoch > other.epoch && (other.origin_node.is_empty() || same_node)
     }
 }
 
@@ -138,6 +186,9 @@ pub struct HoikeBroadcastHandler {
     /// stance — it still rejects signed frames from unprovisioned keys.
     verifier: crate::crypto::GossipVerifier,
     admitted: std::collections::HashMap<(String, Vec<u8>), std::time::Instant>,
+    /// The latest dated statement admitted from each node for each scope:
+    /// (origin, producer, issuer key hash) → `announced_at`.
+    said: std::collections::HashMap<(String, String, Vec<u8>), u64>,
 }
 
 impl HoikeBroadcastHandler {
@@ -149,6 +200,7 @@ impl HoikeBroadcastHandler {
             tx,
             verifier,
             admitted: Default::default(),
+            said: Default::default(),
         }
     }
 }
@@ -201,10 +253,39 @@ impl<T> foca::BroadcastHandler<T> for HoikeBroadcastHandler {
             return Ok(None);
         }
         self.admitted.insert(scope, std::time::Instant::now());
+
+        // A dated statement is admitted once. Without this every copy heard
+        // would be queued for relay again, and the copies crowd out what a
+        // quiet node has to say.
+        let announced_at = msg.announced_at();
+        if announced_at > 0 {
+            let now = now_unix();
+            if announced_at.saturating_add(STATEMENT_MAX_AGE_SECS) < now
+                || announced_at > now.saturating_add(STATEMENT_MAX_AHEAD_SECS)
+            {
+                return Ok(None);
+            }
+            // Anything this old is refused above, so it need not be kept.
+            self.said
+                .retain(|_, at| at.saturating_add(STATEMENT_MAX_AGE_SECS) >= now);
+            let who = (
+                msg.origin_node().to_string(),
+                msg.scope_key().0.to_string(),
+                msg.scope_key().1.to_vec(),
+            );
+            match self.said.get(&who) {
+                Some(latest) if announced_at <= *latest => return Ok(None),
+                None if self.said.len() >= 4096 => return Ok(None),
+                _ => {}
+            }
+            self.said.insert(who, announced_at);
+        }
         let key = BroadcastKey {
+            origin_node: msg.origin_node().to_string(),
             producer_id: msg.scope_key().0.to_string(),
             issuer_key_hash: msg.scope_key().1.to_vec(),
             epoch: msg.epoch(),
+            announced_at,
         };
 
         if let Err(e) = self.tx.try_send(msg) {
@@ -262,6 +343,7 @@ mod tests {
             manifest_digest: [0xBB; 32],
             bundle_url: Some("https://signer-a.example/ahu/latest.ahu".into()),
             origin_node: "edge-1".into(),
+            announced_at: 0,
         };
 
         let json = serde_json::to_vec(&msg).unwrap();
@@ -324,6 +406,7 @@ mod tests {
             manifest_digest: [0u8; 32],
             bundle_url: None,
             origin_node: "node-a".into(),
+            announced_at: 0,
         };
         let payload = serde_json::to_vec(&msg).unwrap();
 
@@ -387,6 +470,7 @@ mod tests {
             manifest_digest: [0u8; 32],
             bundle_url: None,
             origin_node: "node-a".into(),
+            announced_at: 0,
         };
         let payload = serde_json::to_vec(&msg).unwrap();
 
@@ -419,16 +503,22 @@ mod tests {
     #[test]
     fn broadcast_key_invalidation() {
         let old = BroadcastKey {
+            announced_at: 0,
+            origin_node: "signer".into(),
             producer_id: "prod-1".into(),
             issuer_key_hash: vec![0x01; 32],
             epoch: 5,
         };
         let new = BroadcastKey {
+            announced_at: 0,
+            origin_node: "signer".into(),
             producer_id: "prod-1".into(),
             issuer_key_hash: vec![0x01; 32],
             epoch: 10,
         };
         let other_producer = BroadcastKey {
+            announced_at: 0,
+            origin_node: "signer".into(),
             producer_id: "prod-2".into(),
             issuer_key_hash: vec![0x01; 32],
             epoch: 10,
@@ -439,5 +529,98 @@ mod tests {
         assert!(!old.invalidates(&new));
         assert!(!new.invalidates(&other_producer));
         assert!(!old.invalidates(&old)); // same epoch doesn't invalidate
+
+        // What an edge still on epoch 5 says is not cancelled by what the
+        // signer says about epoch 10; a sender that names no node is.
+        let stale_edge = BroadcastKey {
+            origin_node: "edge-2".into(),
+            ..old.clone()
+        };
+        let unnamed = BroadcastKey {
+            origin_node: String::new(),
+            ..old.clone()
+        };
+        assert!(!new.invalidates(&stale_edge));
+        assert!(new.invalidates(&unnamed));
+
+        // Dated statements: a node's later one replaces its earlier one at
+        // the same epoch, and never another node's.
+        let said = |node: &str, at: u64| BroadcastKey {
+            origin_node: node.into(),
+            announced_at: at,
+            ..old.clone()
+        };
+        assert!(said("edge-2", 200).invalidates(&said("edge-2", 100)));
+        assert!(!said("edge-2", 100).invalidates(&said("edge-2", 200)));
+        assert!(!said("edge-2", 200).invalidates(&said("edge-1", 100)));
+    }
+
+    #[test]
+    fn a_dated_statement_is_admitted_once() {
+        use crate::config::AuthMode;
+        use crate::crypto::GossipVerifier;
+        use foca::BroadcastHandler;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let mut handler = HoikeBroadcastHandler::new(
+            tx,
+            GossipVerifier::for_identities(vec![], AuthMode::Permissive),
+        );
+        let now = now_unix();
+        let mut hear = |node: &str, epoch: u64, at: u64| {
+            let msg = GossipMessage::GenerationAnnouncement {
+                producer_id: "signer".into(),
+                issuer_key_hash: vec![7; 32],
+                epoch,
+                manifest_digest: [0; 32],
+                bundle_url: None,
+                origin_node: node.into(),
+                announced_at: at,
+            };
+            handler
+                .receive_item(&serde_json::to_vec(&msg).unwrap(), None::<&()>)
+                .unwrap()
+                .is_some()
+        };
+        assert!(hear("edge-2", 5, now - 10));
+        assert!(!hear("edge-2", 5, now - 10), "an echo is not relayed again");
+        assert!(!hear("edge-2", 5, now - 20), "nor is an earlier statement");
+        assert!(hear("edge-2", 5, now - 5), "the next one is");
+        assert!(
+            hear("edge-1", 5, now - 10),
+            "another node is its own matter"
+        );
+        assert!(
+            !hear("edge-3", 5, now - STATEMENT_MAX_AGE_SECS - 5),
+            "too old"
+        );
+        assert!(
+            !hear("edge-3", 5, now + STATEMENT_MAX_AHEAD_SECS + 60),
+            "too far ahead"
+        );
+        // Undated, from an older sender: every copy is admitted, as before.
+        assert!(hear("old-node", 5, 0));
+        assert!(hear("old-node", 5, 0));
+        let mut delivered = 0;
+        while rx.try_recv().is_ok() {
+            delivered += 1;
+        }
+        assert_eq!(delivered, 5, "only what was admitted reaches the node");
+
+        // An older sender's JSON has no such field, and ours omits a zero.
+        let undated = GossipMessage::GenerationAnnouncement {
+            producer_id: "signer".into(),
+            issuer_key_hash: vec![7; 32],
+            epoch: 1,
+            manifest_digest: [0; 32],
+            bundle_url: None,
+            origin_node: "old-node".into(),
+            announced_at: 0,
+        };
+        let json = serde_json::to_string(&undated).unwrap();
+        assert!(!json.contains("announced_at"), "{json}");
+        assert_eq!(
+            serde_json::from_str::<GossipMessage>(&json).unwrap(),
+            undated
+        );
     }
 }

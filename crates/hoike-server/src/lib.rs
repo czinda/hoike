@@ -1,4 +1,5 @@
 mod admin;
+pub mod fleet;
 mod forwarding;
 mod handlers;
 pub mod health;
@@ -308,6 +309,7 @@ async fn metrics_handler(State(state): State<AppState>) -> Response {
             }
         }
         obs::record_gossip_members(alive, suspect, down);
+        obs::update_fleet(&fleet::node_freshness(&gossip.generations().await), now);
     }
 
     match obs::render() {

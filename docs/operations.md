@@ -85,6 +85,39 @@ Write the computed budget for your deployment into your own runbook and alert
 on `hoike_bundle_next_update_seconds` crossing a fraction of it
 (`HoikeBundleExpiringSoon` ships with a 4-hour threshold — retune it).
 
+### Recovery objectives
+
+Two numbers per failure. **RTO** here is how long you have before relying
+parties see expired responses, not how long a repair takes: that part is
+yours. **RPO** is how stale the revocation data being served can get, since
+hoike holds no data of its own that can be lost — the source of record is
+the CA.
+
+`B` below is the signer outage budget above (23 hours at the defaults).
+
+| Failure | Service to relying parties | RTO (time to act) | RPO (staleness of what is served) |
+|---|---|---|---|
+| One edge of several | Unaffected, if the load balancer uses `/readyz` (§6). | None for the service. | None: the other edges serve the current generation. |
+| Every edge | Down. | Zero. An edge restarts from its bundle file and state directory; restore those per §8, or start a fresh edge and `hoike import` the current bundle. | None once an edge is back with the current bundle. |
+| Signer, no standby | Edges keep answering from the last generation. | `B`, counted from the last generation. | Grows from zero: every revocation since the last generation is unserved until a signer returns. |
+| Signer, standby without lease | As above until you activate the standby (§5, "Signer failover"). | `B`, and the failover is manual. | As above, until activation. |
+| Signer, with `[signer.lease]` | As above until the standby takes the lease. | `B`; the takeover needs no operator and happens after the lease's `ttl_secs` (default 60). | About `ttl_secs` plus one signing pass. |
+| Revocation source (CA database, directory, CRL host) | Edges keep answering from the generations they hold. | At most `B`. For a CRL source, the newest CRL's `nextUpdate` if that is sooner (see the table above). | Grows from zero for as long as the source is unreachable. |
+| Lease database | A signer that cannot renew stops signing; edges keep answering. | `B`. | Grows from zero until the database returns or you run a signer without the lease. |
+| State directory of a signer | The signer cannot start without it. | `B`. Restore the paired backup (§8), or bring the node level with `hoike import` of the last published bundle. | None from the restore itself; the outage counts as a signer outage. |
+
+Three things these numbers rest on:
+
+- **Staleness is bounded by `B`, not by the outage.** After `B` the edges are
+  not serving stale answers, they are serving expired ones, and `/readyz`
+  takes them out.
+- **With the signer up, the RPO is one pass.** A revocation reaches the next
+  generation within `batch_interval`, or at once with `urgent_revocation`
+  on, plus the time to distribute it. `hoike_revocation_propagation_seconds`
+  (§6) is the measured figure.
+- **None of these has been measured on a production fleet.** They are
+  derived from the settings. Rehearse the ones you depend on.
+
 ---
 
 ## 2. Topologies
@@ -395,7 +428,7 @@ max_bundle_bytes = 268435456
 What happens: the signer announces each generation with its URL; a node that
 holds an older generation for that CA waits up to `jitter_secs`, fetches the
 bundle, checks it is the announced manifest, and installs it exactly as
-`hoike import` would. It then announces it too. Every node that publishes
+`hoike import` would. It then announces it too. Every node with gossip on
 repeats its announcements every `reannounce_secs` (default 300), and every
 node that pulls re-reads what it has heard every `anti_entropy_secs`
 (default 300) — that is how a node that was down catches up. An urgent
@@ -706,7 +739,7 @@ than an epoch number, which only orders generations within a scope.
 
 ## 6. Monitoring
 
-`deploy/prometheus/hoike.rules.yml` ships 25 alerts with promtool unit tests
+`deploy/prometheus/hoike.rules.yml` ships 30 alerts with promtool unit tests
 (`deploy/prometheus/tests/`), and `deploy/grafana/hoike-dashboard.json` is a
 reference dashboard. The `for:` durations and thresholds are calibrated for a
 24-hour validity window with a 1-hour batch interval; retune them to your own
@@ -749,6 +782,48 @@ What the number is and is not:
   measured, and neither is a certificate coming off hold.
 - A generation signed by an earlier release carries no time. The gauge keeps
   its last value.
+
+### Which nodes are behind, from one place
+
+Every node with gossip on announces the generations it holds every
+`gossip.reannounce_secs` (default 300), whether or not it publishes its
+bundles. A node that hears them exports, for each other node:
+
+| Metric | Meaning |
+|---|---|
+| `hoike_fleet_node_epochs_behind{node}` | How many epochs the node is behind the newest generation announced by anyone, for its worst CA. |
+| `hoike_fleet_node_last_heard_seconds{node}` | Seconds since the node last announced. |
+
+Scrape one node that hears the whole fleet, a signer usually, and the two
+alerts `HoikeFleetNodeBehind` and `HoikeFleetNodeSilent` cover every edge
+without relying on the edge's own alerts reaching you.
+`/api/admin/gossip` lists the same per node under `nodes`.
+
+What this is and is not:
+
+- It is what each node *says* it holds, signed by that node's gossip key. It
+  is not a probe of what the node answers.
+- A node with gossip off, or one that never reached the node scraped, has no
+  series at all. Compare the node names against your inventory.
+- The node scraped does not appear in its own view.
+- A node silent for an hour leaves the table; its last-heard age keeps
+  counting until the node scraped restarts, and the alert stops after a day.
+- In a fleet mixing this release with earlier ones, an earlier edge
+  announces only if it publishes its bundles.
+
+Each announcement carries the time its node made it. A node keeps the latest
+from each other node for each CA, relays it once, and drops a copy, an
+earlier one, one dated more than an hour back or more than five minutes
+ahead. Two consequences:
+
+- A node's last-heard age is the age of something that node said, not of an
+  echo passed around by others, so a node that has stopped shows as silent.
+- Node clocks have to agree to within the hour, which OCSP needs anyway. A
+  node whose clock is further off is not heard: it shows as silent.
+
+Earlier releases did neither: a node on an old epoch was often not heard,
+because a newer announcement from any node displaced it, and every copy
+heard was relayed again.
 
 ### Health probes
 

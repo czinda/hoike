@@ -237,6 +237,7 @@ impl Offer {
             manifest_digest,
             bundle_url: Some(url),
             origin_node,
+            ..
         } = msg
         else {
             return None;
@@ -695,22 +696,24 @@ pub fn spawn(state: AppState, settings: PullSettings) -> PullHandle {
     PullHandle { tx, urgent }
 }
 
-/// Announce every generation this node holds, with its URL here. A no-op
-/// unless gossip runs and `gossip.advertise_bundle_url` is set.
+/// Announce every generation this node holds — with its URL here when
+/// `gossip.advertise_bundle_url` is set, and without one otherwise. The
+/// announcement is how the rest of the fleet knows what this node serves
+/// ([`crate::fleet`]). A no-op without gossip.
 pub async fn announce_held(state: &AppState) {
-    let (Some(gossip), Some(base)) = (
-        state.gossip.as_ref(),
-        state
-            .admin
-            .config
-            .gossip
-            .as_ref()
-            .and_then(|g| g.advertise_bundle_url.as_deref()),
-    ) else {
+    let Some(gossip) = state.gossip.as_ref() else {
         return;
     };
+    let base = state
+        .admin
+        .config
+        .gossip
+        .as_ref()
+        .and_then(|g| g.advertise_bundle_url.as_deref());
     for bundle in state.responder.committed_bundles() {
-        let url = crate::publish::offer_url(&state.admin.config, base, &bundle.manifest_digest);
+        let url = base.map(|base| {
+            crate::publish::offer_url(&state.admin.config, base, &bundle.manifest_digest)
+        });
         for (issuer_key_hash, epoch) in &bundle.scopes {
             if let Err(e) = gossip
                 .announce_generation(
@@ -718,7 +721,7 @@ pub async fn announce_held(state: &AppState) {
                     issuer_key_hash.clone(),
                     *epoch,
                     bundle.manifest_digest,
-                    Some(url.clone()),
+                    url.clone(),
                 )
                 .await
             {

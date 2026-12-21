@@ -482,6 +482,38 @@ groups:
             the same epoch. Nothing was fetched. Stop one signer; the
             `bundle_pull_fork` audit event names the announcing node.
 
+      - alert: HoikeFleetNodeBehind
+        # From the announcements each node makes of what it holds, as seen by
+        # the node scraped. One epoch behind is normal for a moment after
+        # every pass; two means the node missed a whole generation.
+        expr: hoike_fleet_node_epochs_behind >= 2
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "hoike node {{ $labels.node }} is {{ $value }} epochs behind the fleet"
+          description: >-
+            The node announces a generation older than the newest one
+            announced. It is serving older revocation data than its peers.
+            Check its bundle distribution and its `hoike_bundle_load_failures_total`.
+
+      - alert: HoikeFleetNodeSilent
+        # A node announces what it holds every `gossip.reannounce_secs`
+        # (default 300). The upper bound drops a node removed from the fleet
+        # after a day, without a restart of the node scraped.
+        expr: >-
+          hoike_fleet_node_last_heard_seconds > 1800
+          and hoike_fleet_node_last_heard_seconds < 86400
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "hoike node {{ $labels.node }} has not announced what it holds"
+          description: >-
+            No generation announcement from the node for over 30 minutes. It
+            is down, partitioned from the node scraped, or its gossip is off.
+            What it serves is unknown from here; check the node itself.
+
       - alert: HoikeGossipNoPeers
         # A node that sees only itself has either lost the mesh or was never
         # seeded. Gossip carries no authority, so this is informational — but

@@ -368,6 +368,54 @@ tests:
 
   # ────────────────────────────────────────────────────────────────
   - interval: 1m
+    name: a node two epochs behind warns, and a node that stops announcing warns
+    input_series:
+      # Level for ten minutes, then two generations behind.
+      - series: 'hoike_fleet_node_epochs_behind{node="edge-2"}'
+        values: '0x10 2x40'
+      # One behind is the moment after a pass, not an alert.
+      - series: 'hoike_fleet_node_epochs_behind{node="edge-1"}'
+        values: '1x50'
+      # Heard a minute ago, then never again.
+      - series: 'hoike_fleet_node_last_heard_seconds{node="edge-3"}'
+        values: '60+60x50'
+      # Removed from the fleet more than a day ago.
+      - series: 'hoike_fleet_node_last_heard_seconds{node="retired"}'
+        values: '90000+60x50'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: HoikeFleetNodeBehind
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: HoikeFleetNodeBehind
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              node: edge-2
+            exp_annotations:
+              summary: "hoike node edge-2 is 2 epochs behind the fleet"
+              description: >-
+                The node announces a generation older than the newest one
+                announced. It is serving older revocation data than its peers.
+                Check its bundle distribution and its `hoike_bundle_load_failures_total`.
+      - eval_time: 30m
+        alertname: HoikeFleetNodeSilent
+        exp_alerts: []
+      - eval_time: 40m
+        alertname: HoikeFleetNodeSilent
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              node: edge-3
+            exp_annotations:
+              summary: "hoike node edge-3 has not announced what it holds"
+              description: >-
+                No generation announcement from the node for over 30 minutes. It
+                is down, partitioned from the node scraped, or its gossip is off.
+                What it serves is unknown from here; check the node itself.
+
+  # ────────────────────────────────────────────────────────────────
+  - interval: 1m
     name: a down fleet member warns
     input_series:
       - series: 'hoike_gossip_members{state="down"}'

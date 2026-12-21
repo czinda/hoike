@@ -281,10 +281,23 @@ pub async fn get_gossip(State(state): State<AppState>, auth: Authenticated) -> i
         })
         .collect();
 
+    let nodes_json: Vec<_> = crate::fleet::node_freshness(&gens)
+        .into_iter()
+        .map(|n| {
+            serde_json::json!({
+                "node": n.node,
+                "epochs_behind": n.epochs_behind,
+                "last_seen_unix": n.last_seen_unix,
+                "age_secs": now.saturating_sub(n.last_seen_unix),
+            })
+        })
+        .collect();
+
     let id = gossip.identity();
     Json(serde_json::json!({
         "enabled": true,
         "configured": true,
+        "nodes": nodes_json,
         "self": {
             "name": id.name,
             "addr": id.addr.to_string(),

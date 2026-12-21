@@ -115,6 +115,14 @@ mod imp {
         describe_gauge!("hoike_bundle_epoch", "Current epoch per CA scope");
         describe_gauge!("hoike_bundle_entries", "Entry count per CA scope");
         describe_gauge!(
+            "hoike_fleet_node_epochs_behind",
+            "Epochs another node is behind the newest generation announced, from its own announcements"
+        );
+        describe_gauge!(
+            "hoike_fleet_node_last_heard_seconds",
+            "Seconds since another node last announced what it holds"
+        );
+        describe_gauge!(
             "hoike_bundle_newest_revocation_timestamp_seconds",
             "Latest revocation time in the generation being served (unix seconds)"
         );
@@ -385,6 +393,32 @@ mod imp {
         metrics::gauge!("hoike_gossip_members", "state" => "down").set(down as f64);
     }
 
+    /// Per other node: how many epochs behind it is and how long since it
+    /// was heard. Called on each scrape. A node that drops out of the table
+    /// (silent for an hour) keeps its series: the last-heard age goes on
+    /// growing from when it was last seen, which is the point.
+    pub fn update_fleet(nodes: &[crate::fleet::NodeFreshness], now: u64) {
+        static LAST_SEEN: std::sync::Mutex<Option<std::collections::HashMap<String, u64>>> =
+            std::sync::Mutex::new(None);
+        let Ok(mut guard) = LAST_SEEN.lock() else {
+            return;
+        };
+        let last_seen = guard.get_or_insert_with(Default::default);
+        for n in nodes {
+            metrics::gauge!("hoike_fleet_node_epochs_behind", "node" => n.node.clone())
+                .set(n.epochs_behind as f64);
+            // Bounded: a table row needs a signed announcement from a known
+            // peer, and the table itself is capped.
+            if last_seen.len() < 4096 || last_seen.contains_key(&n.node) {
+                last_seen.insert(n.node.clone(), n.last_seen_unix);
+            }
+        }
+        for (node, at) in last_seen.iter() {
+            metrics::gauge!("hoike_fleet_node_last_heard_seconds", "node" => node.clone())
+                .set(now.saturating_sub(*at) as f64);
+        }
+    }
+
     /// Refresh the CRL-by-URL series from the fetchers' own status. Called on
     /// each scrape. Every result is exported, at zero until it happens, so a
     /// first failure is an increase Prometheus can see.
@@ -491,6 +525,8 @@ mod imp {
     pub fn record_gossip_members(_alive: u64, _suspect: u64, _down: u64) {}
     #[inline]
     pub fn update_bundle_gauges(_scopes: &[ScopeDetail], _now: u64) {}
+    #[inline]
+    pub fn update_fleet(_nodes: &[crate::fleet::NodeFreshness], _now: u64) {}
 
     pub fn update_crl_fetch(
         _statuses: &[(String, hoike_sign::crl_fetch::CrlFetchStatus)],
@@ -593,7 +629,17 @@ mod tests {
             revocation_lag_secs: Some(42),
         }];
         update_bundle_gauges(&scopes, 2000);
+        update_fleet(
+            &[crate::fleet::NodeFreshness {
+                node: "edge-2".into(),
+                epochs_behind: 2,
+                last_seen_unix: 1900,
+            }],
+            2000,
+        );
         let rendered = render().expect("recorder installed");
+        assert!(rendered.contains("hoike_fleet_node_epochs_behind{node=\"edge-2\"} 2"));
+        assert!(rendered.contains("hoike_fleet_node_last_heard_seconds{node=\"edge-2\"} 100"));
         assert!(rendered.contains("hoike_revocation_propagation_seconds"));
         assert!(rendered.contains("hoike_bundle_newest_revocation_timestamp_seconds"));
 

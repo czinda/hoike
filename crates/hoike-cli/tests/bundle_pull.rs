@@ -469,14 +469,50 @@ fn a_fleet_converges_on_a_new_generation_with_no_file_copied() {
     );
     assert_eq!(fs::read(edge_b.bundle()).unwrap(), second);
 
-    // The node with pull off heard the same announcements and fetched
-    // nothing.
+    // The node with pull off hears the same announcements and fetches
+    // nothing. An announcement is relayed once by each node that hears it,
+    // so wait for it to arrive before judging what the node did with it.
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let (status, body) = quiet.admin("GET", "/gossip", Some(&token_quiet), "");
+        assert_eq!(status, 200, "{body}");
+        if body.to_string().contains("\"epoch\":2") {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the quiet node never heard of generation 2: {body}"
+        );
+        std::thread::sleep(Duration::from_millis(500));
+    }
     assert_eq!(quiet.serving_epoch(&token_quiet), 1);
     assert_eq!(fs::read(quiet.bundle()).unwrap(), first);
-    let (status, body) = quiet.admin("GET", "/gossip", Some(&token_quiet), "");
-    assert_eq!(status, 200, "{body}");
-    assert!(
-        body.to_string().contains("\"epoch\":2"),
-        "the quiet node did hear of generation 2: {body}"
-    );
+
+    // The quiet node publishes nothing, and still says what it holds: from
+    // another node it is one epoch behind the fleet, by name.
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let (status, body) = edge_a.admin("GET", "/gossip", Some(&token_a), "");
+        assert_eq!(status, 200, "{body}");
+        let behind = body["nodes"].as_array().and_then(|nodes| {
+            nodes
+                .iter()
+                .find(|n| n["node"] == "quiet")
+                .map(|n| n["epochs_behind"].as_u64())
+        });
+        let level = body["nodes"].as_array().and_then(|nodes| {
+            nodes
+                .iter()
+                .find(|n| n["node"] == NAMES[2])
+                .map(|n| n["epochs_behind"].as_u64())
+        });
+        if behind == Some(Some(1)) && level == Some(Some(0)) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the quiet node never appeared one epoch behind, with the other edge level: {body}"
+        );
+        std::thread::sleep(Duration::from_millis(500));
+    }
 }

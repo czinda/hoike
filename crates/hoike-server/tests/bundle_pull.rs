@@ -130,6 +130,7 @@ fn announcement(offer: &Offer) -> GossipMessage {
         manifest_digest: offer.manifest_digest,
         bundle_url: Some(offer.url.clone()),
         origin_node: offer.origin_node.clone(),
+        announced_at: 0,
     }
 }
 
