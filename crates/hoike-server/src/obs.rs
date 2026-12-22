@@ -403,9 +403,12 @@ mod imp {
         if !crate::audit_log::is_open() {
             return;
         }
-        let (records, failures) = crate::audit_log::counts();
-        metrics::counter!("hoike_audit_log_records_total").absolute(records);
-        metrics::counter!("hoike_audit_log_write_failures_total").absolute(failures);
+        let counts = crate::audit_log::counts();
+        metrics::counter!("hoike_audit_log_records_total").absolute(counts.records);
+        metrics::counter!("hoike_audit_log_write_failures_total").absolute(counts.failures);
+        metrics::counter!("hoike_audit_log_checkpoints_total").absolute(counts.checkpoints);
+        metrics::counter!("hoike_audit_log_journal_failures_total")
+            .absolute(counts.journal_failures);
     }
 
     pub fn update_fleet(nodes: &[crate::fleet::NodeFreshness], now: u64) {

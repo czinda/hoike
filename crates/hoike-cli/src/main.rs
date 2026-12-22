@@ -167,6 +167,12 @@ enum AuditCommand {
         /// writers cannot reach. The files must contain that record.
         #[arg(long, value_name = "SEQ:DIGEST")]
         expect_head: Option<String>,
+        /// The public half of the node's `[audit] checkpoint_key` (PEM or
+        /// DER, as `openssl pkey -pubout` writes it). Every checkpoint must
+        /// be signed by it and there must be at least one. May be repeated,
+        /// for a key that was replaced.
+        #[arg(long, value_name = "FILE")]
+        checkpoint_key: Vec<PathBuf>,
     },
 }
 
@@ -189,8 +195,13 @@ fn main() {
 
     match cli.command {
         Commands::Audit {
-            command: AuditCommand::Verify { files, expect_head },
-        } => run_audit_verify(files, expect_head),
+            command:
+                AuditCommand::Verify {
+                    files,
+                    expect_head,
+                    checkpoint_key,
+                },
+        } => run_audit_verify(files, expect_head, checkpoint_key),
         Commands::Serve { config } => {
             let rt = tokio::runtime::Runtime::new().expect("failed to create tokio runtime");
             rt.block_on(run_server(config));
@@ -269,8 +280,17 @@ fn main() {
 
 /// `hoike audit verify`: report every place the chain does not hold, and the
 /// head to keep. Exit 1 on any fault.
-fn run_audit_verify(files: Vec<PathBuf>, expect_head: Option<String>) {
-    let report = hoike_core::audit_log::verify(&files).unwrap_or_else(|e| {
+fn run_audit_verify(files: Vec<PathBuf>, expect_head: Option<String>, key_files: Vec<PathBuf>) {
+    let keys: Vec<_> = key_files
+        .iter()
+        .map(|path| {
+            hoike_core::audit_log::load_checkpoint_public(path).unwrap_or_else(|e| {
+                eprintln!("cannot read the checkpoint key: {e}");
+                std::process::exit(2);
+            })
+        })
+        .collect();
+    let report = hoike_core::audit_log::verify_with_keys(&files, &keys).unwrap_or_else(|e| {
         eprintln!("cannot read the audit file: {e}");
         std::process::exit(2);
     });
@@ -290,6 +310,23 @@ fn run_audit_verify(files: Vec<PathBuf>, expect_head: Option<String>) {
             println!("head:     {seq}:{digest}");
         }
         _ => println!("records:  0"),
+    }
+    let last = report.head.as_ref().map_or(0, |(seq, _)| *seq);
+    match (keys.is_empty(), report.signed_through) {
+        (true, _) if report.checkpoints > 0 => println!(
+            "note:     {} checkpoint signature(s) not checked: give --checkpoint-key",
+            report.checkpoints
+        ),
+        (true, _) => {}
+        (false, Some(through)) => println!(
+            "signed:   through sequence {through}; {} later record(s) have no signature over \
+             them yet",
+            last - through
+        ),
+        (false, None) => {
+            faults += 1;
+            println!("signed:   NO checkpoint signed by the given key: nothing here is signed for");
+        }
     }
     if let Some(expected) = expect_head {
         let found = expected.split_once(':').and_then(|(seq, digest)| {
@@ -336,6 +373,42 @@ fn head_is_present(files: &[PathBuf], seq: u64, digest: &str) -> bool {
     })
 }
 
+/// What `[audit]` asks for besides the file: the checkpoint key, loaded,
+/// and journald's socket. `hoike check` and `hoike serve` both call this.
+fn audit_options(
+    config: &hoike_core::Config,
+    audit: &hoike_core::config::AuditConfig,
+) -> Result<hoike_server::audit_log::Options, String> {
+    use hoike_core::audit_log::CheckpointKey;
+    let checkpoint_key = match &audit.checkpoint_key {
+        Some(path) => {
+            let key =
+                CheckpointKey::load(path).map_err(|e| format!("audit.checkpoint_key: {e}"))?;
+            // The one other Ed25519 key a node holds. A key that signs
+            // gossip frames must not also be the one that signs for the
+            // audit trail.
+            let gossip_key = config.gossip.as_ref().and_then(|g| g.identity_key.as_ref());
+            if let Some(Ok(other)) = gossip_key.map(|p| CheckpointKey::load(p)) {
+                if other.public_hex() == key.public_hex() {
+                    return Err(
+                        "audit.checkpoint_key is the gossip identity key: it must be a key of \
+                         its own"
+                            .into(),
+                    );
+                }
+            }
+            Some(key)
+        }
+        None => None,
+    };
+    Ok(hoike_server::audit_log::Options {
+        checkpoint_key,
+        journal_socket: audit
+            .journal
+            .then(|| PathBuf::from(hoike_server::audit_log::JOURNAL_SOCKET)),
+    })
+}
+
 async fn run_server(config_path: PathBuf) {
     let config = hoike_core::Config::from_file(&config_path).unwrap_or_else(|e| {
         eprintln!("Failed to load config from {}: {e}", config_path.display());
@@ -350,7 +423,12 @@ async fn run_server(config_path: PathBuf) {
     // The audit file, before anything worth recording happens. A node told
     // to keep one and unable to does not start.
     if let Some(audit) = config.audit.as_ref() {
-        if let Err(e) = hoike_server::audit_log::open(&audit.path) {
+        let options = audit_options(&config, audit).unwrap_or_else(|e| {
+            eprintln!("Configuration error: {e}");
+            std::process::exit(1);
+        });
+        let signs = options.checkpoint_key.is_some();
+        if let Err(e) = hoike_server::audit_log::open(&audit.path, options) {
             eprintln!("Failed to open audit file {}: {e}", audit.path.display());
             std::process::exit(1);
         }
@@ -360,6 +438,20 @@ async fn run_server(config_path: PathBuf) {
             version = env!("CARGO_PKG_VERSION"),
             "audit file opened"
         );
+        if signs {
+            // Now, which signs for whatever an earlier run left unsigned,
+            // and then for as long as the node runs.
+            hoike_server::audit_log::checkpoint();
+            let every = std::time::Duration::from_secs(audit.checkpoint_secs);
+            tokio::spawn(async move {
+                let mut tick = tokio::time::interval(every);
+                tick.tick().await;
+                loop {
+                    tick.tick().await;
+                    hoike_server::audit_log::checkpoint();
+                }
+            });
+        }
     }
 
     // F04: hold the exclusive writer lock on the state directory for the
@@ -2739,10 +2831,48 @@ fn check_trusted_channels(config: &hoike_core::Config) {
     }
 
     match &config.audit {
-        Some(audit) => println!(
-            "    Audit:     chained records in {} (check with `hoike audit verify`)",
-            audit.path.display()
-        ),
+        Some(audit) => {
+            println!(
+                "    Audit:     chained records in {} (check with `hoike audit verify`)",
+                audit.path.display()
+            );
+            match audit_options(config, audit) {
+                Ok(options) => {
+                    match &options.checkpoint_key {
+                        Some(key) => println!(
+                            "               checkpoints signed every {} s at most, public key {}",
+                            audit.checkpoint_secs,
+                            key.public_hex()
+                        ),
+                        None => println!(
+                            "               no checkpoint_key: the file is chained, not signed"
+                        ),
+                    }
+                    match &options.journal_socket {
+                        Some(socket) if socket.exists() => println!(
+                            "               records also go to journald as `{}`",
+                            hoike_server::audit_log::JOURNAL_IDENTIFIER
+                        ),
+                        Some(socket) => {
+                            eprintln!(
+                                "    Audit: FAIL — audit.journal is set and there is no \
+                                 journald socket at {}",
+                                socket.display()
+                            );
+                            std::process::exit(1);
+                        }
+                        None => println!(
+                            "               journal = false: records stay on this host unless \
+                             the file is shipped"
+                        ),
+                    }
+                }
+                Err(e) => {
+                    eprintln!("    Audit: FAIL — {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
         None => println!(
             "    Audit:     on the diagnostic stream only; no [audit] file, nothing to verify"
         ),

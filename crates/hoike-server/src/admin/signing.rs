@@ -60,6 +60,7 @@ pub async fn sign_ca(
                 event = "signer_generation_failed",
                 ca = %label,
                 trigger = "on_demand",
+                operator = %auth.operator_name,
                 error = %e,
                 "on-demand signing failed"
             );
@@ -78,6 +79,7 @@ pub async fn sign_ca(
         event = "signer_generation",
         ca = %signed.label,
         trigger = "on_demand",
+        operator = %auth.operator_name,
         epoch = signed.epoch,
         bundle_id = %signed.bundle_id,
         entry_count = signed.entry_count,
@@ -91,6 +93,7 @@ pub async fn sign_ca(
             event = "bundle_load_failed",
             ca = %label,
             trigger = "on_demand_reload",
+            operator = %auth.operator_name,
             reason = crate::obs::load_failure_reason(&e),
             error = %e,
             "reload failed after on-demand signing"
@@ -154,6 +157,7 @@ pub async fn sign_all(State(state): State<AppState>, auth: Authenticated) -> imp
             crate::obs::audit!(
                 event = "signer_generation_failed",
                 trigger = "on_demand_all",
+                operator = %auth.operator_name,
                 error = %e,
                 "on-demand signing (all scopes) failed"
             );
@@ -177,6 +181,7 @@ pub async fn sign_all(State(state): State<AppState>, auth: Authenticated) -> imp
             event = "signer_generation",
             ca = %s.label,
             trigger = "on_demand_all",
+            operator = %auth.operator_name,
             epoch = s.epoch,
             bundle_id = %s.bundle_id,
             entry_count = s.entry_count,
@@ -189,6 +194,7 @@ pub async fn sign_all(State(state): State<AppState>, auth: Authenticated) -> imp
         crate::obs::audit!(
             event = "bundle_load_failed",
             trigger = "on_demand_all_reload",
+            operator = %auth.operator_name,
             reason = crate::obs::load_failure_reason(&e),
             error = %e,
             "reload failed after on-demand signing (all scopes)"
@@ -260,6 +266,14 @@ pub async fn rotate_ca(
             let name = label.clone(); let command = cmd.to_owned();
             let result = tokio::task::spawn_blocking(move || hoike_sign::rotation::run_rotation_command(&name, &command))
                 .await.map_err(|e| e.to_string()).and_then(|r| r);
+            crate::obs::audit!(
+                event = "key_rotation",
+                ca = %label,
+                trigger = "admin",
+                operator = %auth.operator_name,
+                outcome = if result.is_ok() { "ok" } else { "failed" },
+                "operator ran the rotation command"
+            );
             match result {
             Ok(()) => match state.reload_live_signer(ca) {
                 Ok(()) => Json(serde_json::json!({"status":"ok", "ca_label":label})).into_response(),

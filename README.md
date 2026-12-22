@@ -367,6 +367,8 @@ max_request = 8192
 
 # [audit]
 # path = "/var/log/hoike/audit.jsonl"   # chained copy of every audit event; `hoike audit verify` checks it
+# checkpoint_key = "/etc/hoike/audit-checkpoint.key"   # Ed25519; the node signs for its records (docs/operations.md §6)
+# journal = true                         # also to journald as `hoike-audit`, to forward off the host
 
 # [signer]                      # signer and combined nodes only
 # standby = false               # true: sign nothing until POST /api/admin/signer/activate

@@ -160,8 +160,8 @@ Status legend as in the [package README](README.md#cross-pp-sfr-index).
 | SFR | Requirement | Status | Evidence |
 |-----|-------------|--------|----------|
 | **FAU_GEN.1** | Audit record generation | **Met** | `audit!` → `tracing` `audit` target, always on (`obs.rs:20-25`); request-rejected (w/ serial), bundle-load-failed, signer-generation(-failed), bundle-admin events. |
-| **FAU_GEN.2** | User identity association | **Partial** | Events omit operator identity on management/signing actions; session carries `operator_name` (`state.rs:44`) but not threaded into `audit!`. Closing work: add `operator_name`. |
-| **FAU_STG / export** | Audit storage / export | **Partial** | Emitted via `tracing`; durable storage/rotation is deployment-provided (journald/collector). |
+| **FAU_GEN.2** | User identity association | **Partial** | Admin-plane events that change state carry `operator`: login, failed login, logout, bundle reload, on-demand signing, key rotation, signer activate/release, serials queries (`admin/*.rs`). Not reviewed against the PP's full auditable-event table; events raised by the background signer have no operator by nature. |
+| **FAU_STG / export** | Audit storage / export | **Partial** | Optional chained audit file (`[audit] path`; SHA-256 link per record, `hoike audit verify`), optional Ed25519 checkpoints from a file key (`checkpoint_key`; not HSM-held, so no protection against the service account or root), optional hand-off to journald (`journal = true`) for forwarding by `systemd-journal-upload`. Transport to the collector, its TLS, retention and rotation are deployment-provided; hoike does not itself open a trusted channel to an audit server, and a full local store is not handled beyond counting failed writes. |
 
 ### 5.6 Explicitly out of scope — N/A (issuing-CA scope)
 

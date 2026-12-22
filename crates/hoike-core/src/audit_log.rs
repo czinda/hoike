@@ -12,15 +12,82 @@
 //!
 //! What the chain does not show is the end of the file being cut off, or the
 //! whole file being rewritten by someone who can write it: nothing in the
-//! file says where it should end. [`Report::head`] is the value to hold
-//! somewhere else for that.
+//! file says where it should end. Two things answer that. [`Report::head`]
+//! is the value to hold somewhere else. And a node given a
+//! [`CheckpointKey`] writes `audit_checkpoint` records, each an Ed25519
+//! signature over its own sequence number and `prev` — so over every record
+//! before it — which someone without the key cannot write again.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
+use ed25519_dalek::pkcs8::{DecodePrivateKey, DecodePublicKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use sha2::{Digest, Sha256};
+
+/// `event` of a checkpoint record.
+pub const CHECKPOINT_EVENT: &str = "audit_checkpoint";
+
+/// Leads what a checkpoint signs, so that the key's signature on anything
+/// else is not a checkpoint.
+const CHECKPOINT_DOMAIN: &[u8] = b"hoike-audit-checkpoint-v1\0";
+
+/// What the checkpoint record numbered `seq`, naming `prev`, signs.
+fn checkpoint_message(seq: u64, prev: &str) -> Vec<u8> {
+    let mut message = CHECKPOINT_DOMAIN.to_vec();
+    message.extend_from_slice(&seq.to_be_bytes());
+    message.extend_from_slice(prev.as_bytes());
+    message
+}
+
+fn bad_key(path: &Path, what: impl std::fmt::Display) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("{}: {what}", path.display()),
+    )
+}
+
+/// The key a node signs its audit checkpoints with: an Ed25519 private key
+/// in a PKCS#8 file, PEM or DER. Used for nothing else.
+pub struct CheckpointKey(SigningKey);
+
+impl CheckpointKey {
+    pub fn load(path: &Path) -> io::Result<Self> {
+        let bytes = std::fs::read(path)?;
+        let key = match std::str::from_utf8(&bytes) {
+            Ok(text) if text.contains("-----BEGIN") => SigningKey::from_pkcs8_pem(text),
+            _ => SigningKey::from_pkcs8_der(&bytes),
+        };
+        key.map(Self)
+            .map_err(|e| bad_key(path, format!("not an Ed25519 PKCS#8 private key: {e}")))
+    }
+
+    pub fn from_seed(seed: [u8; 32]) -> Self {
+        Self(SigningKey::from_bytes(&seed))
+    }
+
+    pub fn public(&self) -> VerifyingKey {
+        self.0.verifying_key()
+    }
+
+    /// The public key as a checkpoint record carries it.
+    pub fn public_hex(&self) -> String {
+        hex::encode(self.public().as_bytes())
+    }
+}
+
+/// The public half, from a SubjectPublicKeyInfo file (PEM or DER), as
+/// `openssl pkey -pubout` writes it.
+pub fn load_checkpoint_public(path: &Path) -> io::Result<VerifyingKey> {
+    let bytes = std::fs::read(path)?;
+    let key = match std::str::from_utf8(&bytes) {
+        Ok(text) if text.contains("-----BEGIN") => VerifyingKey::from_public_key_pem(text),
+        _ => VerifyingKey::from_public_key_der(&bytes),
+    };
+    key.map_err(|e| bad_key(path, format!("not an Ed25519 public key: {e}")))
+}
 
 /// `prev` of the first record of a chain.
 pub const GENESIS: &str = "0000000000000000000000000000000000000000000000000000000000000000";
@@ -81,7 +148,7 @@ impl ChainWriter {
         &mut self,
         event: &str,
         fields: serde_json::Map<String, serde_json::Value>,
-    ) -> io::Result<()> {
+    ) -> io::Result<String> {
         self.follow_rotation()?;
         let record = serde_json::json!({
             "seq": self.next_seq,
@@ -99,7 +166,17 @@ impl ChainWriter {
         self.file.write_all(&bytes)?;
         self.prev = line_digest(line.as_bytes());
         self.next_seq += 1;
-        Ok(())
+        Ok(line)
+    }
+
+    /// Append a checkpoint: a record signed over its own sequence number
+    /// and the digest of the record before it.
+    pub fn append_checkpoint(&mut self, key: &CheckpointKey) -> io::Result<String> {
+        let signature = key.0.sign(&checkpoint_message(self.next_seq, &self.prev));
+        let mut fields = serde_json::Map::new();
+        fields.insert("key".into(), key.public_hex().into());
+        fields.insert("sig".into(), hex::encode(signature.to_bytes()).into());
+        self.append(CHECKPOINT_EVENT, fields)
     }
 
     /// Sequence number of the next record.
@@ -165,14 +242,50 @@ fn chain_position(file: &mut File) -> io::Result<(u64, String, bool)> {
 struct Parsed {
     seq: u64,
     prev: String,
+    /// The key and signature, hex, when the record is a checkpoint.
+    checkpoint: Option<(String, String)>,
 }
 
 fn parse_record(line: &[u8]) -> Option<Parsed> {
     let value: serde_json::Value = serde_json::from_slice(line).ok()?;
+    let checkpoint =
+        (value.get("event").and_then(|e| e.as_str()) == Some(CHECKPOINT_EVENT)).then(|| {
+            let field = |name| value["fields"][name].as_str().unwrap_or("").to_owned();
+            (field("key"), field("sig"))
+        });
     Some(Parsed {
         seq: value.get("seq")?.as_u64()?,
         prev: value.get("prev")?.as_str()?.to_owned(),
+        checkpoint,
     })
+}
+
+/// Why the checkpoint `record` does not stand under any of `keys`.
+fn checkpoint_fault(record: &Parsed, keys: &[VerifyingKey]) -> Option<String> {
+    let (key_hex, sig_hex) = record.checkpoint.as_ref()?;
+    let Some(key) = keys.iter().find(|k| hex::encode(k.as_bytes()) == *key_hex) else {
+        return Some(format!(
+            "checkpoint {} is signed by a key that was not given ({key_hex})",
+            record.seq
+        ));
+    };
+    let signature = hex::decode(sig_hex)
+        .ok()
+        .and_then(|bytes| <[u8; 64]>::try_from(bytes).ok())
+        .map(|bytes| Signature::from_bytes(&bytes));
+    match signature {
+        Some(sig)
+            if key
+                .verify(&checkpoint_message(record.seq, &record.prev), &sig)
+                .is_ok() =>
+        {
+            None
+        }
+        _ => Some(format!(
+            "checkpoint {}: the signature does not verify",
+            record.seq
+        )),
+    }
 }
 
 /// Something wrong at one line of one file.
@@ -197,6 +310,12 @@ pub struct Report {
     /// The first record does not start a chain: what came before it was not
     /// given. Not a fault in itself — it is what a rotated file looks like.
     pub starts_mid_chain: bool,
+    /// Checkpoint records seen.
+    pub checkpoints: u64,
+    /// The last checkpoint whose signature stood under a given key, when
+    /// keys were given: everything up to this sequence number is signed
+    /// for.
+    pub signed_through: Option<u64>,
     pub issues: Vec<Issue>,
 }
 
@@ -207,8 +326,14 @@ impl Report {
 }
 
 /// Check the chain through `paths`, in the order given — oldest first, for
-/// a rotated log.
+/// a rotated log. Checkpoint signatures are not checked.
 pub fn verify(paths: &[PathBuf]) -> io::Result<Report> {
+    verify_with_keys(paths, &[])
+}
+
+/// [`verify`], and every checkpoint must be signed by one of `keys` (when
+/// any are given).
+pub fn verify_with_keys(paths: &[PathBuf], keys: &[VerifyingKey]) -> io::Result<Report> {
     let mut report = Report::default();
     // What the next record has to name, and the number it has to carry.
     // `None` where it cannot be known: at the very start, or for the number
@@ -249,6 +374,15 @@ pub fn verify(paths: &[PathBuf]) -> io::Result<Report> {
                         "sequence number {} where {} was due",
                         record.seq, expected
                     ));
+                }
+            }
+            if record.checkpoint.is_some() {
+                report.checkpoints += 1;
+                if !keys.is_empty() {
+                    match checkpoint_fault(&record, keys) {
+                        Some(fault) => issue(fault),
+                        None => report.signed_through = Some(record.seq),
+                    }
                 }
             }
             report.records += 1;
@@ -349,6 +483,93 @@ mod tests {
         let cut = verify(std::slice::from_ref(&path)).unwrap();
         assert!(cut.is_intact());
         assert_eq!(cut.head.unwrap().0, 4);
+    }
+
+    #[test]
+    fn checkpoints_sign_for_what_came_before_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.jsonl");
+        let key = CheckpointKey::from_seed([7; 32]);
+        let other = CheckpointKey::from_seed([8; 32]);
+        let mut writer = ChainWriter::open(&path).unwrap();
+        writer.append("a", fields(1)).unwrap();
+        writer.append("b", fields(2)).unwrap();
+        writer.append_checkpoint(&key).unwrap();
+        writer.append("c", fields(4)).unwrap();
+        writer.append_checkpoint(&key).unwrap();
+        writer.append("d", fields(6)).unwrap();
+        drop(writer);
+        let original = lines(&path);
+        let paths = [path.clone()];
+
+        let report = verify_with_keys(&paths, &[key.public()]).unwrap();
+        assert!(report.is_intact(), "{report:?}");
+        assert_eq!(report.checkpoints, 2);
+        assert_eq!(report.signed_through, Some(5));
+        assert_eq!(report.head.as_ref().unwrap().0, 6);
+
+        // Without a key they are counted and not judged.
+        let unchecked = verify(&paths).unwrap();
+        assert!(unchecked.is_intact());
+        assert_eq!((unchecked.checkpoints, unchecked.signed_through), (2, None));
+
+        // Another key did not sign them.
+        let wrong = verify_with_keys(&paths, &[other.public()]).unwrap();
+        assert_eq!(wrong.issues.len(), 2, "{wrong:?}");
+        assert_eq!(wrong.signed_through, None);
+
+        // The file written again from record 2 on, by someone with another
+        // key: the chain holds, and the signatures are what do not.
+        let mut forger = {
+            put(&path, &original[..1]);
+            ChainWriter::open(&path).unwrap()
+        };
+        forger.append("b", fields(99)).unwrap();
+        forger.append_checkpoint(&other).unwrap();
+        drop(forger);
+        assert!(verify(&paths).unwrap().is_intact());
+        let forged = verify_with_keys(&paths, &[key.public()]).unwrap();
+        assert_eq!(forged.issues.len(), 1, "{forged:?}");
+        assert!(forged.issues[0].what.contains("a key that was not given"));
+
+        // A genuine checkpoint moved to sign for other records.
+        let mut moved = original.clone();
+        moved[4] = moved[2].replace("\"seq\":3", "\"seq\":5");
+        put(&path, &moved);
+        let report = verify_with_keys(&paths, &[key.public()]).unwrap();
+        assert!(
+            report
+                .issues
+                .iter()
+                .any(|i| i.what.contains("does not verify")),
+            "{report:?}"
+        );
+    }
+
+    #[test]
+    fn checkpoint_keys_load_from_openssl_files() {
+        use ed25519_dalek::pkcs8::{EncodePrivateKey, EncodePublicKey};
+        let dir = tempfile::tempdir().unwrap();
+        let key = CheckpointKey::from_seed([3; 32]);
+        let private = dir.path().join("key.pem");
+        let public = dir.path().join("pub.pem");
+        std::fs::write(
+            &private,
+            key.0.to_pkcs8_pem(Default::default()).unwrap().as_bytes(),
+        )
+        .unwrap();
+        std::fs::write(
+            &public,
+            key.public().to_public_key_pem(Default::default()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            CheckpointKey::load(&private).unwrap().public_hex(),
+            key.public_hex()
+        );
+        assert_eq!(load_checkpoint_public(&public).unwrap(), key.public());
+        assert!(CheckpointKey::load(&public).is_err());
+        assert!(load_checkpoint_public(&dir.path().join("absent")).is_err());
     }
 
     #[test]

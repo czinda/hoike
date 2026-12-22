@@ -574,6 +574,34 @@ jobs:
           if grep -q 'SKIPPED' power-loss.txt; then exit 1; fi
 
   # ──────────────────────────────────────────────
+  # 3b-2a. Audit records off the host
+  # ──────────────────────────────────────────────
+  # The runner's own journald, and systemd-journal-upload to a
+  # systemd-journal-remote collector on loopback that is taken away for part
+  # of the run. The script checks that the collector ends up with the node's
+  # audit file line for line, and that its chain and checkpoints verify.
+  audit-journal:
+    name: Audit records off the host
+    runs-on: ubuntu-latest
+    needs: check
+    env:
+      RUSTUP_TOOLCHAIN: "1.97"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.97"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: audit-journal
+      - name: Install the journal forwarder and collector
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends systemd-journal-remote
+      - name: Build
+        run: cargo build --locked -p hoike-cli
+      - name: Node to journald to collector, with the collector away
+        run: scripts/audit-journal-lab.sh target/debug/hoike "$RUNNER_TEMP/audit-journal-lab"
+
+  # ──────────────────────────────────────────────
   # 3b-3. ML-DSA against independent implementations
   # ──────────────────────────────────────────────
   # The runner image's OpenSSL (3.0) has no ML-DSA and SoftHSM2 has no

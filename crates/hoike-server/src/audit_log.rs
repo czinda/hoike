@@ -6,39 +6,152 @@
 //!
 //! The layer is installed once, at process start, before the configuration
 //! is read. It writes nothing until [`open`] names the file.
+//!
+//! Two additions, each off unless asked for. With a checkpoint key the node
+//! signs for what it has written ([`checkpoint`]). With a journal socket
+//! every record, exactly as it is in the file, is also handed to journald
+//! under the identifier [`JOURNAL_IDENTIFIER`], which is how the records
+//! leave the host: the chain a collector receives can be checked there.
 
-use std::path::Path;
+use std::os::unix::net::UnixDatagram;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use hoike_core::audit_log::ChainWriter;
+use hoike_core::audit_log::{ChainWriter, CheckpointKey};
 use tracing::field::{Field, Visit};
 use tracing_subscriber::Layer;
 
-static WRITER: OnceLock<Mutex<ChainWriter>> = OnceLock::new();
+/// journald's socket for structured entries.
+pub const JOURNAL_SOCKET: &str = "/run/systemd/journal/socket";
+/// `SYSLOG_IDENTIFIER` of the records: `journalctl -t hoike-audit`.
+pub const JOURNAL_IDENTIFIER: &str = "hoike-audit";
+
+struct Sink {
+    writer: ChainWriter,
+    key: Option<CheckpointKey>,
+    /// Records since the last checkpoint.
+    unsigned: u64,
+    journal: Option<(UnixDatagram, PathBuf)>,
+}
+
+static SINK: OnceLock<Mutex<Sink>> = OnceLock::new();
 static RECORDS: AtomicU64 = AtomicU64::new(0);
 static FAILURES: AtomicU64 = AtomicU64::new(0);
+static CHECKPOINTS: AtomicU64 = AtomicU64::new(0);
+static JOURNAL_FAILURES: AtomicU64 = AtomicU64::new(0);
+
+/// What [`open`] is given besides the file.
+#[derive(Default)]
+pub struct Options {
+    /// Sign checkpoints with this key.
+    pub checkpoint_key: Option<CheckpointKey>,
+    /// Also hand every record to journald at this socket.
+    pub journal_socket: Option<PathBuf>,
+}
 
 /// Start writing audit records to `path`, continuing the chain in it.
-/// Called once, at startup; a second call is an error.
-pub fn open(path: &Path) -> std::io::Result<()> {
-    let writer = ChainWriter::open(path)?;
-    WRITER
-        .set(Mutex::new(writer))
+/// Called once, at startup; a second call is an error. A journal socket
+/// that is not there is an error too: a node told to send its records to
+/// journald and unable to does not start.
+pub fn open(path: &Path, options: Options) -> std::io::Result<()> {
+    let journal = match options.journal_socket {
+        Some(socket) => {
+            if !socket.exists() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("no journald socket at {}", socket.display()),
+                ));
+            }
+            Some((UnixDatagram::unbound()?, socket))
+        }
+        None => None,
+    };
+    let sink = Sink {
+        writer: ChainWriter::open(path)?,
+        key: options.checkpoint_key,
+        unsigned: 0,
+        journal,
+    };
+    SINK.set(Mutex::new(sink))
         .map_err(|_| std::io::Error::other("the audit file is already open"))
 }
 
 /// Whether [`open`] has named a file.
 pub fn is_open() -> bool {
-    WRITER.get().is_some()
+    SINK.get().is_some()
 }
 
-/// Records written, and records that could not be written, since start.
-pub fn counts() -> (u64, u64) {
-    (
-        RECORDS.load(Ordering::Relaxed),
-        FAILURES.load(Ordering::Relaxed),
-    )
+/// Since start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Counts {
+    /// Records written to the file.
+    pub records: u64,
+    /// Records that could not be written to the file.
+    pub failures: u64,
+    /// Checkpoints signed and written.
+    pub checkpoints: u64,
+    /// Records written to the file that journald did not take.
+    pub journal_failures: u64,
+}
+
+pub fn counts() -> Counts {
+    Counts {
+        records: RECORDS.load(Ordering::Relaxed),
+        failures: FAILURES.load(Ordering::Relaxed),
+        checkpoints: CHECKPOINTS.load(Ordering::Relaxed),
+        journal_failures: JOURNAL_FAILURES.load(Ordering::Relaxed),
+    }
+}
+
+/// Sign for the records written since the last checkpoint. Does nothing
+/// without a key, or when there is nothing new to sign for. Called at
+/// startup — which signs for whatever an earlier run left unsigned — and
+/// then on a timer.
+pub fn checkpoint() {
+    let Some(sink) = SINK.get() else { return };
+    let Ok(mut sink) = sink.lock() else { return };
+    let sink = &mut *sink;
+    let Some(key) = sink.key.as_ref() else { return };
+    if sink.unsigned == 0 {
+        return;
+    }
+    let written = sink.writer.append_checkpoint(key);
+    if written.is_ok() {
+        sink.unsigned = 0;
+        CHECKPOINTS.fetch_add(1, Ordering::Relaxed);
+    }
+    sink.finish(written);
+}
+
+impl Sink {
+    /// Count a write, and pass a written line on to journald.
+    fn finish(&mut self, written: std::io::Result<String>) {
+        let line = match written {
+            Ok(line) => line,
+            Err(e) => {
+                // Not through `tracing`: this may run inside it. The first
+                // failure and every thousandth are said on stderr; all of
+                // them are counted.
+                if FAILURES.fetch_add(1, Ordering::Relaxed) % 1000 == 0 {
+                    eprintln!("hoike: audit record not written to the audit file: {e}");
+                }
+                return;
+            }
+        };
+        RECORDS.fetch_add(1, Ordering::Relaxed);
+        let Some((socket, path)) = self.journal.as_ref() else {
+            return;
+        };
+        // One entry per record: the record is one line, so the plain
+        // `FIELD=value` form holds it. Priority 5 is "notice".
+        let entry = format!("PRIORITY=5\nSYSLOG_IDENTIFIER={JOURNAL_IDENTIFIER}\nMESSAGE={line}\n");
+        if let Err(e) = socket.send_to(entry.as_bytes(), path) {
+            if JOURNAL_FAILURES.fetch_add(1, Ordering::Relaxed) % 1000 == 0 {
+                eprintln!("hoike: audit record not handed to journald: {e}");
+            }
+        }
+    }
 }
 
 /// The layer to add to the process's subscriber. It takes events on the
@@ -61,7 +174,7 @@ impl<S: tracing::Subscriber> Layer<S> for AuditLayer {
         event: &tracing::Event<'_>,
         _ctx: tracing_subscriber::layer::Context<'_, S>,
     ) {
-        let Some(writer) = WRITER.get() else {
+        let Some(sink) = SINK.get() else {
             return;
         };
         let mut fields = Fields::default();
@@ -71,23 +184,15 @@ impl<S: tracing::Subscriber> Layer<S> for AuditLayer {
             Some(other) => other.to_string(),
             None => String::new(),
         };
-        let written = writer
-            .lock()
-            .map_err(|_| std::io::Error::other("audit writer lock poisoned"))
-            .and_then(|mut writer| writer.append(&name, fields.0));
-        match written {
-            Ok(()) => {
-                RECORDS.fetch_add(1, Ordering::Relaxed);
-            }
-            Err(e) => {
-                // Not through `tracing`: this runs inside it. The first
-                // failure and every thousandth are said on stderr; all of
-                // them are counted.
-                if FAILURES.fetch_add(1, Ordering::Relaxed) % 1000 == 0 {
-                    eprintln!("hoike: audit record not written to the audit file: {e}");
-                }
-            }
+        let Ok(mut sink) = sink.lock() else {
+            FAILURES.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        let written = sink.writer.append(&name, fields.0);
+        if written.is_ok() {
+            sink.unsigned += 1;
         }
+        sink.finish(written);
     }
 }
 
@@ -126,12 +231,32 @@ mod tests {
     fn audit_events_and_nothing_else_reach_the_file_in_a_chain() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("audit.jsonl");
+        // Stands in for journald.
+        let socket_path = dir.path().join("journal.socket");
+        let journal = UnixDatagram::bind(&socket_path).unwrap();
+        journal.set_nonblocking(true).unwrap();
+        let key = CheckpointKey::from_seed([5; 32]);
+        let public = key.public();
+
         let subscriber = tracing_subscriber::registry().with(layer());
         tracing::subscriber::with_default(subscriber, || {
             crate::audit!(event = "before_open", "not written: no file yet");
             assert!(!is_open());
-            open(&path).unwrap();
-            assert!(open(&path).is_err());
+            checkpoint();
+            let absent = Options {
+                journal_socket: Some(dir.path().join("no.socket")),
+                ..Options::default()
+            };
+            assert!(open(&path, absent).is_err(), "no journald, no start");
+            assert!(!is_open());
+            let options = Options {
+                checkpoint_key: Some(key),
+                journal_socket: Some(socket_path.clone()),
+            };
+            open(&path, options).unwrap();
+            assert!(open(&path, Options::default()).is_err());
+            checkpoint();
+            assert_eq!(counts().checkpoints, 0, "nothing to sign for yet");
 
             crate::audit!(
                 event = "bundle_install",
@@ -143,6 +268,8 @@ mod tests {
             );
             tracing::info!(ca = "issuing-ca", "a diagnostic line");
             tracing::warn!(target: "audit", event = "request_rejected", reason = ?Some("size"), "refused");
+            checkpoint();
+            checkpoint();
         });
 
         let text = std::fs::read_to_string(&path).unwrap();
@@ -150,7 +277,8 @@ mod tests {
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
-        assert_eq!(records.len(), 2, "{text}");
+        assert_eq!(records.len(), 3, "{text}");
+        assert_eq!(records[2]["event"], "audit_checkpoint");
         assert_eq!(records[0]["seq"], 1);
         assert_eq!(records[0]["event"], "bundle_install");
         assert_eq!(records[0]["fields"]["ca"], "issuing-ca");
@@ -160,10 +288,40 @@ mod tests {
         assert_eq!(records[0]["fields"]["message"], "bundle installed");
         assert_eq!(records[1]["event"], "request_rejected");
         assert_eq!(records[1]["fields"]["reason"], "Some(\"size\")");
-        assert_eq!(counts().0, 2);
+        assert_eq!(
+            counts(),
+            Counts {
+                records: 3,
+                failures: 0,
+                checkpoints: 1,
+                journal_failures: 0
+            }
+        );
 
-        let report = hoike_core::audit_log::verify(&[path]).unwrap();
+        let report = hoike_core::audit_log::verify_with_keys(&[path], &[public]).unwrap();
         assert!(report.is_intact(), "{report:?}");
-        assert_eq!(report.records, 2);
+        assert_eq!(report.records, 3);
+        assert_eq!(report.signed_through, Some(3));
+
+        // journald was handed the same three lines, in order.
+        let mut buffer = [0u8; 4096];
+        for line in text.lines() {
+            let n = journal.recv(&mut buffer).unwrap();
+            assert_eq!(
+                std::str::from_utf8(&buffer[..n]).unwrap(),
+                format!("PRIORITY=5\nSYSLOG_IDENTIFIER=hoike-audit\nMESSAGE={line}\n")
+            );
+        }
+        assert!(journal.recv(&mut buffer).is_err(), "and nothing else");
+
+        // journald gone: the file still gets the record, and it is counted.
+        drop(journal);
+        std::fs::remove_file(&socket_path).unwrap();
+        let subscriber = tracing_subscriber::registry().with(layer());
+        tracing::subscriber::with_default(subscriber, || {
+            crate::audit!(event = "bundle_install", "journald is away");
+        });
+        assert_eq!(counts().records, 4);
+        assert_eq!(counts().journal_failures, 1);
     }
 }

@@ -27,6 +27,65 @@ fn verify(args: &[&str]) -> (i32, String) {
 }
 
 #[test]
+fn verify_wants_a_checkpoint_from_the_given_key() {
+    use ed25519_dalek::pkcs8::EncodePublicKey;
+    use hoike_core::audit_log::{ChainWriter, CheckpointKey};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("audit.jsonl");
+    let file = path.to_str().unwrap();
+    let key = CheckpointKey::from_seed([9; 32]);
+    let pem = |key: &CheckpointKey, name: &str| {
+        let out = dir.path().join(name);
+        let text = key.public().to_public_key_pem(Default::default()).unwrap();
+        std::fs::write(&out, text).unwrap();
+        out.to_str().unwrap().to_owned()
+    };
+    let public = pem(&key, "pub.pem");
+    let other = pem(&CheckpointKey::from_seed([10; 32]), "other.pem");
+
+    // Chained and never signed: fine alone, a fault once a key is named.
+    write(&path, 2);
+    let (code, out) = verify(&[file]);
+    assert_eq!(code, 0, "{out}");
+    let (code, out) = verify(&[file, "--checkpoint-key", &public]);
+    assert_eq!(code, 1, "{out}");
+    assert!(
+        out.contains("NO checkpoint signed by the given key"),
+        "{out}"
+    );
+
+    ChainWriter::open(&path)
+        .unwrap()
+        .append_checkpoint(&key)
+        .unwrap();
+    write(&path, 1);
+    let (code, out) = verify(&[file]);
+    assert_eq!(code, 0, "{out}");
+    assert!(
+        out.contains("1 checkpoint signature(s) not checked"),
+        "{out}"
+    );
+    let (code, out) = verify(&[file, "--checkpoint-key", &public]);
+    assert_eq!(code, 0, "{out}");
+    assert!(
+        out.contains("signed:   through sequence 3; 1 later record(s)"),
+        "{out}"
+    );
+    let (code, out) = verify(&[file, "--checkpoint-key", &other]);
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("a key that was not given"), "{out}");
+    // Either of two keys.
+    let (code, _) = verify(&[
+        file,
+        "--checkpoint-key",
+        &other,
+        "--checkpoint-key",
+        &public,
+    ]);
+    assert_eq!(code, 0);
+}
+
+#[test]
 fn verify_reports_an_edit_a_removal_and_a_file_cut_short() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("audit.jsonl");
