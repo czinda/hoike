@@ -169,7 +169,7 @@ incomplete, or lab-posture only; **Gap** = not implemented (closing work named);
 | 3 | FCS_STO_EXT.1 / FPT_SKP_EXT.1 | App PP / PPCA | No key-material zeroization (`zeroize` is transitive only); plaintext HSM PIN / LDAP password possible in TOML | Zeroize key buffers; require `*_env`/secret-manager indirection; validated HSM |
 | 4 | FDP_DAR_EXT.1 | App PP | No app-layer encryption at rest; state DB + sync cookie are plaintext (bundles are CMS-*signed*, not encrypted) | Rely on platform disk encryption (document) or add at-rest encryption |
 | 5 | FPT_AEX_EXT.1 | App PP | No `[profile.release]`/hardening flags; relies on rustc/platform defaults | Add release profile (LTO, `panic=abort`, `overflow-checks`), RELRO/PIE via RUSTFLAGS |
-| 6 | FAU_GEN.2 | App PP / PPCA | Audit events omit operator identity on management actions | Thread `operator_name` from the session into `audit!` calls |
+| 6 | FAU_GEN.2 | App PP / PPCA | Operator identity is on the admin-plane events (login, reload, on-demand signing, rotation, signer control, serials queries); not yet checked against the PP's auditable-event table | Review each PP-listed event against `admin/*.rs` |
 | 7 | FIPS validation | PPCA / TLS FP | aws-lc-rs not built in `fips` mode | Build `aws-lc-rs/fips` + `rustls/fips`, then validate the deployed module boundary and environment (the flags alone are not validation) |
 | 8 | FCS_TLSS_EXT.2 | PPCA / TLS FP | mTLS wired but off by default | Set `admin_tls.client_ca` (verifier already wired) |
 

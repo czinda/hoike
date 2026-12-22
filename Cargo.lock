@@ -1306,6 +1306,7 @@ dependencies = [
  "const-oid 0.9.6",
  "der 0.7.10",
  "digest 0.11.3",
+ "ed25519-dalek",
  "hex",
  "hoike-sign",
  "p256",

@@ -145,6 +145,24 @@ impl Fleet {
             )
             .unwrap();
         }
+        // One audit checkpoint key for the fleet's test nodes.
+        let checkpoint = ed25519_dalek::SigningKey::from_bytes(&[0x60; 32]);
+        fs::write(
+            root.path().join("audit-checkpoint.p8"),
+            checkpoint
+                .to_pkcs8_pem(Default::default())
+                .unwrap()
+                .as_str(),
+        )
+        .unwrap();
+        fs::write(
+            root.path().join("audit-checkpoint.pub.pem"),
+            checkpoint
+                .verifying_key()
+                .to_public_key_pem(Default::default())
+                .unwrap(),
+        )
+        .unwrap();
         Fleet {
             root,
             issuer_der,
@@ -198,6 +216,8 @@ role = "administrator"
 
 [audit]
 path = "{dir}/audit.jsonl"
+checkpoint_key = "{root}/audit-checkpoint.p8"
+checkpoint_secs = 1
 
 [storage]
 bundle_dir = "{dir}/bundles"
@@ -492,7 +512,14 @@ fn a_fleet_converges_on_a_new_generation_with_no_file_copied() {
     assert_eq!(fs::read(quiet.bundle()).unwrap(), first);
 
     // Each node kept its audit records in a file of its own, though the
-    // diagnostic stream was at `warn` throughout, and each chain holds.
+    // diagnostic stream was at `warn` throughout; each chain holds, and the
+    // node has signed for its records.
+    let checkpoint_public = signer
+        .dir
+        .parent()
+        .unwrap()
+        .join("audit-checkpoint.pub.pem");
+    std::thread::sleep(Duration::from_secs(2));
     for (node, event) in [
         (&signer, "signer_generation"),
         (&edge_a, "bundle_install"),
@@ -506,15 +533,14 @@ fn a_fleet_converges_on_a_new_generation_with_no_file_copied() {
             file.display()
         );
         let out = Command::new(env!("CARGO_BIN_EXE_hoike"))
-            .args(["audit", "verify"])
+            .args(["audit", "verify", "--checkpoint-key"])
+            .arg(&checkpoint_public)
             .arg(&file)
             .output()
             .unwrap();
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stdout)
-        );
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{said}");
+        assert!(said.contains("signed:   through sequence"), "{said}");
     }
 
     // The quiet node publishes nothing, and still says what it holds: from

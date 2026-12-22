@@ -48,6 +48,12 @@ max_request = 8192
 # the digest of the one before it. Check it with `hoike audit verify`.
 # [audit]
 # path = "/var/log/hoike/audit.jsonl"
+# An Ed25519 key of its own (openssl genpkey -algorithm ed25519): the node
+# signs for its records, and `hoike audit verify --checkpoint-key` checks it.
+# checkpoint_key = "/etc/hoike/audit-checkpoint.key"
+# Also hand every record to journald as `hoike-audit`, to be forwarded off
+# the host with systemd-journal-upload.
+# journal = true
 
 [storage]
 # Bundles the responder serves. The signer writes here; the edge only reads.

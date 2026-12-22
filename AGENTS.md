@@ -251,9 +251,17 @@ cargo run --bin hoike -- query --url http://localhost:2560 --serial 0A --issuer-
   record names the SHA-256 of the previous line, `seq` continues across restarts and
   rotation) written by the layer in `hoike-server/src/audit_log.rs`, which `main`
   installs beside the diagnostic layer and which ignores `RUST_LOG`. `hoike audit
-  verify [--expect-head SEQ:DIGEST]` checks it. The chain does not protect the end of
-  the file; no checkpoint is signed and nothing ships the head off the host yet (#75).
-  A new audit event needs nothing but the `audit` target.
+  verify [--expect-head SEQ:DIGEST] [--checkpoint-key PUB]` checks it. The chain does
+  not protect the end of the file. `[audit] checkpoint_key` (Ed25519 PKCS#8 file, a key
+  of its own — `main.rs::audit_options` refuses the gossip identity key) makes the node
+  write `audit_checkpoint` records (`ChainWriter::append_checkpoint`: a signature over
+  the record's own `seq` and `prev`) at start and every `checkpoint_secs` when there is
+  something unsigned; a file key, so it does not hold against the `hoike` user or root.
+  `[audit] journal = true` also hands each line to journald as `hoike-audit`
+  (`audit_log.rs::Sink::finish`); forwarding is systemd-journal-upload, not hoike code,
+  and `scripts/audit-journal-lab.sh` (CI job `audit-journal`) runs it with the collector
+  away for part of it. A new audit event needs nothing but the `audit` target; anything
+  that writes a line to the file must go through `Sink::finish`.
 - **Fleet freshness**: every gossip node re-announces what it holds every
   `gossip.reannounce_secs` (`pull::announce_held`, with a URL only when it publishes).
   `hoike_server::fleet::node_freshness` is the one reduction of the generation table to

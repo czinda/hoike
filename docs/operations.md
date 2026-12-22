@@ -915,8 +915,9 @@ carries the operationally significant events: `bundle_admission`,
 `bundle_delta_materialized`, `bundle_delta_applied`, `bundle_delta_rejected`,
 `routing_collision`,
 `completeness_downgraded`, `request_rejected`, `serials_query`,
-`operator_login`, `operator_login_failed`, `operator_logout`, `bundle_reload`
-and `audit_log_opened`. Route it to a longer-retention sink
+`operator_login`, `operator_login_failed`, `operator_logout`, `bundle_reload`,
+`key_rotation`,
+`audit_log_opened` and `audit_checkpoint` (in the audit file only). Route it to a longer-retention sink
 than ordinary diagnostics.
 
 ### The audit file
@@ -962,8 +963,8 @@ hoike audit verify --expect-head 1841:5b0e…c41a /var/log/hoike/audit.jsonl
 ```
 
 That fails if record 1841, exactly as it was, is no longer in the file.
-Nothing in hoike ships the head for you yet, and nothing signs it: both are
-open parts of the audit work.
+The two sections below are the two ways hoike does this for you: it signs
+for the records, and it sends them off the host.
 
 Operating it:
 
@@ -984,6 +985,133 @@ Operating it:
   past it and `verify` reports that one line.
 - **One writer.** The file belongs to one node. Two processes appending to
   it produce two chains interleaved, which `verify` reports as broken.
+
+### Signed checkpoints
+
+```toml
+[audit]
+path = "/var/log/hoike/audit.jsonl"
+checkpoint_key = "/etc/hoike/audit-checkpoint.key"
+# checkpoint_secs = 300
+```
+
+```bash
+openssl genpkey -algorithm ed25519 -out /etc/hoike/audit-checkpoint.key
+```
+
+```bash
+openssl pkey -in /etc/hoike/audit-checkpoint.key -pubout -out audit-checkpoint.pub.pem
+```
+
+With a key, the node writes an `audit_checkpoint` record: an Ed25519
+signature over that record's sequence number and its `prev`, and so over
+every record before it. It writes one at each start, which signs for
+whatever the last run left unsigned, and then at most `checkpoint_secs`
+after any record that has none over it. A quiet node writes none.
+
+Keep the public half off the host and verify with it:
+
+```bash
+hoike audit verify --checkpoint-key audit-checkpoint.pub.pem /var/log/hoike/audit.jsonl
+```
+
+```
+records:  1841 (sequence 1 to 1841)
+head:     1841:5b0e…c41a
+signed:   through sequence 1839; 2 later record(s) have no signature over them yet
+result:   the chain holds
+```
+
+With `--checkpoint-key`, every checkpoint must be signed by that key and
+there must be at least one; a file written again by someone without the key
+fails. Give the option more than once after replacing a key. Without the
+option, checkpoints are counted and not judged.
+
+What this does and does not give you:
+
+- The key is a file the node reads. **Someone who can run as the `hoike`
+  user, or as root, can read it and sign a rewritten file.** The signature
+  holds against someone who can write the audit file and cannot read the
+  key: log tooling, a backup that was altered, a copy handled off the host.
+  Mode 0400, owned by `hoike`. There is no HSM-held checkpoint key.
+- Records after the last checkpoint are not signed for, and a file cut back
+  to an earlier checkpoint still verifies. `signed: through` tells you how
+  far the signatures reach; an off-host head, or the collector below, is
+  what shows a cut.
+- The key must be a key of its own. hoike refuses the gossip identity key
+  here; the OCSP and seal keys are other algorithms and do not load.
+- A node stopped by a signal writes no last checkpoint. The next start
+  signs for those records.
+
+`hoike_audit_log_checkpoints_total` counts them. `hoike check` prints the
+public key the node will sign with.
+
+### Sending the audit records off the host
+
+```toml
+[audit]
+path = "/var/log/hoike/audit.jsonl"
+journal = true
+```
+
+With this, each record written to the file is also handed to journald, the
+same line, under the identifier `hoike-audit`:
+
+```bash
+journalctl -t hoike-audit -o cat
+```
+
+From there the supported path is systemd's own forwarder,
+`systemd-journal-upload`, to a `systemd-journal-remote` collector over
+HTTPS (package `systemd-journal-remote` on both ends):
+
+```ini
+# /etc/systemd/journal-upload.conf on the node
+[Upload]
+URL=https://audit-collector.example.net:19532
+ServerKeyFile=/etc/ssl/private/journal-upload.pem
+ServerCertificateFile=/etc/ssl/certs/journal-upload.pem
+TrustedCertificateFile=/etc/ssl/ca/audit-collector-ca.pem
+```
+
+It forwards the node's whole journal; there is no filter. On the collector,
+take one node's records out and check them as you would the file:
+
+```bash
+journalctl -D /var/log/journal/remote -t hoike-audit _HOSTNAME=edge-01 -o cat > edge-01.audit.jsonl
+```
+
+```bash
+hoike audit verify --checkpoint-key audit-checkpoint.pub.pem edge-01.audit.jsonl
+```
+
+One chain per node: where a host runs more than one node, add
+`_SYSTEMD_UNIT=` to the match. This is the anchor for an edge: the
+collector's copy is out of reach of the node, so a node file that was cut
+or written again no longer matches it. Check a node file against the head
+the collector's copy ends at with `--expect-head`.
+
+What happens when something on the way is down:
+
+| What is down | What happens |
+|---|---|
+| The collector | hoike does not know and does not wait. journald keeps the entries on the node; `systemd-journal-upload` keeps its position and sends from there when the collector answers again. Nothing is lost unless journald discards the entries first: size `SystemMaxUse=` and retention for your longest outage. |
+| journald on the node | The record is in the file and not in the journal. hoike keeps serving, says so on stderr, and counts it in `hoike_audit_log_journal_failures_total`. The collector's copy then has a gap, which `verify` reports there as a break. |
+| journald at start | A node with `journal = true` and no journald socket does not start. `hoike check` reports it. |
+| journald's rate limit is reached | journald drops entries without telling hoike (default 10 000 per 30 s per unit). `request_rejected` events can reach that under a flood. The collector's copy has a gap; the node's file does not. Raise `LogRateLimitBurst=` in the unit if the collector's copy must be whole under load. |
+
+A gap at the collector is not a loss: the node's file has every record, and
+the two can be compared.
+
+What is tested: `scripts/audit-journal-lab.sh`, which CI runs (job "Audit
+records off the host"), sends a node's records through journald and
+`systemd-journal-upload` to a collector, takes the collector away while the
+node goes on writing, brings it back, and checks that the collector's copy
+is the node's file line for line, that its checkpoints verify and that it
+ends at the node's head. The collector there is on loopback over plain
+HTTP, and the node is one that starts and stops. The TLS configuration
+above, a journald that discards entries, and collectors other than
+`systemd-journal-remote` are not tested.
 
 ---
 

@@ -29,6 +29,21 @@ pub struct AuditConfig {
     /// The file to append to. Created if absent; its directory must exist.
     /// A node that cannot open it does not start.
     pub path: PathBuf,
+    /// An Ed25519 PKCS#8 private key the node signs checkpoints with: a
+    /// record that signs for every record before it. A key for this and
+    /// nothing else.
+    pub checkpoint_key: Option<PathBuf>,
+    /// The longest that records wait for a checkpoint.
+    #[serde(default = "default_checkpoint_secs")]
+    pub checkpoint_secs: u64,
+    /// Also hand every record to journald (identifier `hoike-audit`), to be
+    /// forwarded off the host. A node that finds no journald does not start.
+    #[serde(default)]
+    pub journal: bool,
+}
+
+fn default_checkpoint_secs() -> u64 {
+    300
 }
 
 /// `[signer]` — settings for running more than one signer host for a CA.
@@ -1335,6 +1350,9 @@ impl Config {
         metrics_supported: bool,
     ) -> crate::error::Result<()> {
         let fail = |s: &str| crate::error::CoreError::Config(s.into());
+        if self.audit.as_ref().is_some_and(|a| a.checkpoint_secs == 0) {
+            return Err(fail("audit.checkpoint_secs must be at least 1"));
+        }
         if (self.server.admin_tls.is_some() || self.server.metrics_tls.is_some()) && !tls_supported
         {
             return Err(fail(
