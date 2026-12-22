@@ -196,6 +196,9 @@ name = "admin"
 password_hash = "$2y$04$DM3Fnh2MyUkSAP1Q5Rk4/eyX2w.VlF4vWTGcTvhex.StxDFv7HzWq"
 role = "administrator"
 
+[audit]
+path = "{dir}/audit.jsonl"
+
 [storage]
 bundle_dir = "{dir}/bundles"
 state_db = "{dir}/state"
@@ -487,6 +490,32 @@ fn a_fleet_converges_on_a_new_generation_with_no_file_copied() {
     }
     assert_eq!(quiet.serving_epoch(&token_quiet), 1);
     assert_eq!(fs::read(quiet.bundle()).unwrap(), first);
+
+    // Each node kept its audit records in a file of its own, though the
+    // diagnostic stream was at `warn` throughout, and each chain holds.
+    for (node, event) in [
+        (&signer, "signer_generation"),
+        (&edge_a, "bundle_install"),
+        (&quiet, "operator_login"),
+    ] {
+        let file = node.dir.join("audit.jsonl");
+        let text = fs::read_to_string(&file).unwrap();
+        assert!(
+            text.contains(&format!("\"event\":\"{event}\"")),
+            "{} has no {event} record:\n{text}",
+            file.display()
+        );
+        let out = Command::new(env!("CARGO_BIN_EXE_hoike"))
+            .args(["audit", "verify"])
+            .arg(&file)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
 
     // The quiet node publishes nothing, and still says what it holds: from
     // another node it is one epoch behind the fleet, by name.

@@ -44,6 +44,11 @@ max_request = 8192
 # in every build.
 # health_listen = "127.0.0.1:2563"
 
+# A second copy of every audit event, one JSON record per line, each naming
+# the digest of the one before it. Check it with `hoike audit verify`.
+# [audit]
+# path = "/var/log/hoike/audit.jsonl"
+
 [storage]
 # Bundles the responder serves. The signer writes here; the edge only reads.
 bundle_dir = "/var/lib/hoike/bundles"

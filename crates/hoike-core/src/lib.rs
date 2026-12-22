@@ -1,4 +1,5 @@
 pub mod admission;
+pub mod audit_log;
 pub mod certid;
 pub mod config;
 pub mod error;

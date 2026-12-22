@@ -365,6 +365,9 @@ max_request = 8192
 # publish_bundles = false  # true: serve this node's bundles at /.well-known/ahu/ for peers to pull
 # health_listen = "0.0.0.0:2563"  # GET /healthz and /readyz for a load balancer (docs/operations.md §6)
 
+# [audit]
+# path = "/var/log/hoike/audit.jsonl"   # chained copy of every audit event; `hoike audit verify` checks it
+
 # [signer]                      # signer and combined nodes only
 # standby = false               # true: sign nothing until POST /api/admin/signer/activate
 # on_foreign_signer = "alert"   # or "stall": stop signing when another signer is seen (needs gossip)

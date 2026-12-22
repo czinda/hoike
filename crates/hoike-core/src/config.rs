@@ -16,6 +16,19 @@ pub struct Config {
     /// active signer that reports a second signer and keeps signing.
     #[serde(default)]
     pub signer: SignerConfig,
+    /// The audit stream as a file of its own. Omitted: audit events go to
+    /// the diagnostic stream only, as they always have.
+    pub audit: Option<AuditConfig>,
+}
+
+/// `[audit]` — a second copy of every audit event, one JSON record per line,
+/// each naming the digest of the record before it (`hoike audit verify`).
+#[derive(Debug, Deserialize, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AuditConfig {
+    /// The file to append to. Created if absent; its directory must exist.
+    /// A node that cannot open it does not start.
+    pub path: PathBuf,
 }
 
 /// `[signer]` — settings for running more than one signer host for a CA.

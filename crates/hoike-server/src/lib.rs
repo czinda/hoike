@@ -1,4 +1,5 @@
 mod admin;
+pub mod audit_log;
 pub mod fleet;
 mod forwarding;
 mod handlers;
@@ -285,6 +286,7 @@ async fn metrics_handler(State(state): State<AppState>) -> Response {
         .as_secs();
     obs::update_bundle_gauges(&state.responder.bundle_scopes(), now);
     obs::update_crl_fetch(&hoike_sign::crl_fetch::statuses(), now);
+    obs::update_audit_log();
     if let Some(ctx) = state.signer.as_ref() {
         let cas: Vec<String> = signed_scopes(&state.admin.config)
             .into_iter()
