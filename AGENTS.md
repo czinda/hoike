@@ -321,6 +321,21 @@ cargo run --bin hoike -- query --url http://localhost:2560 --serial 0A --issuer-
   only when the announced URL carries `#delta-from=<the held digest>` —
   `publish::offer_url` / `delta_url_for`; the gossip message format is unchanged)
   and `hoike import`. `tests/delta_generations.rs` runs it across processes.
+- **Incremental signing**: off by default; `[[ca]] incremental_signing = true`
+  (needs `batch_interval` under half of `validity_secs`). In `sign_ca_scope_under`,
+  so scheduled and on-demand passes both use it. `orchestrate::plan_carry_forward`
+  decides per certificate: kept when the committed generation has a response for every
+  form, each states the snapshot's status (`generate::response_validity`) and has at
+  least half of a new response's validity left; the oldest kept are signed too, up to
+  the pass's share (`ceil(N × batch_interval / half)`). The rest is signed into a
+  patch and `ahu::carry_forward(base, patch, keep, kept validity, seal)` builds the
+  full bundle — `ahu` does not parse OCSP, so the caller states the kept records'
+  validity. A generation has one signer: `base_is_this_signers` verifies one response
+  of the base under the current key (delta passes call it too) and
+  `carry_forward_onto` compares `generate::signer_profile`; either failing, a fresh
+  lease, or nothing kept means a whole generation — a new reason to refuse goes in
+  the plan and falls back, it never fails the pass. `SignedScope::carried_forward`,
+  `hoike_signer_certificates_total{ca,how}`. `tests/incremental_signing.rs`.
 - **Gossip message authentication (FPT_ITT.1)**: Generation/urgent-revocation broadcasts
   are Ed25519-signed at the JSON payload boundary and verified on receive
   (`hoike-gossip/src/crypto.rs`, `broadcast.rs::receive_item`); forged/unsigned messages
@@ -404,8 +419,13 @@ cargo run --bin hoike -- query --url http://localhost:2560 --serial 0A --issuer-
   that it cannot — restored to an older state it repeats epochs, which edges refuse.
   Two processes on one host with SIGSTOP as the outage;
   no clustered or managed database, no database failover, no network partition.
-- **Delta remainder**: urgent passes only — scheduled and on-demand passes sign whole
-  generations and `hoike sign` has no `--delta`; one delta per generation, no chains,
+- **Incremental signing remainder**: saves signatures only — the source is read in
+  full and the whole bundle written and transferred each pass; no delta file for a
+  scheduled pass; `hoike sign` has no incremental mode; never with the ML-DSA demo
+  keys (no public key at hand); kept responses are not verified one by one; edges get
+  half the validity as outage tolerance; not measured on a large CA or an HSM.
+- **Delta remainder**: urgent passes only — scheduled and on-demand passes publish
+  whole bundles and `hoike sign` has no `--delta`; one delta per generation, no chains,
   no `max_chain`; `RevocationSource::changes_since` still has no caller (the source is
   read in full each poll); a delta generation expires with its base and does not drop
   released holds; nothing measured at scale or across hosts.

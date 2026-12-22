@@ -799,6 +799,12 @@ pub struct CaConfig {
     /// `batch_interval`.
     #[serde(default)]
     pub urgent_revocation: UrgentRevocation,
+    /// Scheduled and on-demand passes keep the responses of the current
+    /// generation that still say what the source says and have at least half
+    /// of a new response's validity left, and sign only the rest. Off by
+    /// default: every such pass then signs every response.
+    #[serde(default)]
+    pub incremental_signing: bool,
     /// DER bytes of the issuer DN (for CertID computation in signer mode).
     /// Base64-encoded in config, decoded on load.
     pub issuer_name_der_b64: Option<String>,
@@ -1458,6 +1464,18 @@ impl Config {
                 "[signer] settings apply to signer and combined nodes only (server.mode is \"{}\")",
                 self.server.mode
             )));
+        }
+        for ca in &self.ca {
+            // A response is kept while more than half of its validity is
+            // left. With passes this far apart none ever is.
+            if ca.incremental_signing && ca.batch_interval.saturating_mul(2) >= ca.validity_secs {
+                return Err(crate::error::CoreError::Config(format!(
+                    "CA '{}': incremental_signing needs batch_interval ({}) under half of \
+                     validity_secs ({}): a response is kept only while more than half of its \
+                     validity is left",
+                    ca.label, ca.batch_interval, ca.validity_secs
+                )));
+            }
         }
         if let Some(lease) = &self.signer.lease {
             lease

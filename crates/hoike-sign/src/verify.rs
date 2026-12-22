@@ -73,6 +73,38 @@ pub fn verify_ocsp_response_signature_with_policy(
     Ok(Some(algorithm))
 }
 
+/// Whether the signature on a DER-encoded `OcspResponse` verifies under
+/// `key`, whatever certificate the response carries or does not carry. What a
+/// signer asks before it puts a stored response into a generation of its
+/// own: a response without a responder certificate does not say which key
+/// signed it. `false` for anything that does not parse or verify.
+pub fn response_signed_by(response_der: &[u8], key: &crate::crypto::PublicKey) -> bool {
+    use crate::crypto::CryptoProvider;
+    let check = || -> Option<()> {
+        let response = OcspResponse::from_der(response_der).ok()?;
+        let basic =
+            BasicOcspResponse::from_der(response.response_bytes?.response.as_bytes()).ok()?;
+        let algorithm =
+            crate::crypto::encoding::parse_signature_algorithm(&basic.signature_algorithm).ok()?;
+        let provider = SoftwareProvider::new();
+        if !provider
+            .capabilities()
+            .can_verify(algorithm, key.algorithm())
+        {
+            return None;
+        }
+        provider
+            .verify(
+                key,
+                &algorithm,
+                &basic.tbs_response_data.to_der().ok()?,
+                basic.signature.as_bytes()?,
+            )
+            .ok()
+    };
+    check().is_some()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

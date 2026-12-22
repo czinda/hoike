@@ -363,6 +363,19 @@ mod imp {
             .record(seconds);
     }
 
+    /// What a scheduled or on-demand pass did per certificate: `signed` it,
+    /// or `kept` the response of the generation before (`incremental_signing`).
+    pub fn record_signer_certificates(ca: &str, signed: usize, kept: usize) {
+        for (how, count) in [("signed", signed), ("kept", kept)] {
+            metrics::counter!(
+                "hoike_signer_certificates_total",
+                "ca" => ca.to_string(),
+                "how" => how,
+            )
+            .increment(count as u64);
+        }
+    }
+
     /// Every value `record_signer_generation_failure` is called with.
     const SIGNER_FAILURE_TRIGGERS: [&str; 5] = [
         "startup",
@@ -533,6 +546,8 @@ mod imp {
     pub fn record_bundle_delta(_ca: &str, _result: &'static str) {}
     #[inline]
     pub fn record_signer_generation(_ca: &str, _seconds: f64) {}
+
+    pub fn record_signer_certificates(_ca: &str, _signed: usize, _kept: usize) {}
 
     pub fn record_signer_generation_failure(_trigger: &'static str) {}
     #[inline]

@@ -72,6 +72,8 @@ pub async fn sign_ca(
         }
     };
     crate::obs::record_signer_generation(&signed.label, gen_start.elapsed().as_secs_f64());
+    let (signed_now, kept) = signed.signed_and_kept();
+    crate::obs::record_signer_certificates(&signed.label, signed_now, kept);
     if signed.completeness_downgrade.is_some() {
         crate::obs::record_completeness_downgrade(&signed.label);
     }
@@ -83,6 +85,8 @@ pub async fn sign_ca(
         epoch = signed.epoch,
         bundle_id = %signed.bundle_id,
         entry_count = signed.entry_count,
+        signed = signed_now,
+        kept,
         "produced bundle on demand"
     );
 
@@ -174,6 +178,8 @@ pub async fn sign_all(State(state): State<AppState>, auth: Authenticated) -> imp
     let gen_secs = gen_start.elapsed().as_secs_f64();
     for s in &signed {
         crate::obs::record_signer_generation(&s.label, gen_secs);
+        let (signed_now, kept) = s.signed_and_kept();
+        crate::obs::record_signer_certificates(&s.label, signed_now, kept);
         if s.completeness_downgrade.is_some() {
             crate::obs::record_completeness_downgrade(&s.label);
         }
@@ -185,6 +191,8 @@ pub async fn sign_all(State(state): State<AppState>, auth: Authenticated) -> imp
             epoch = s.epoch,
             bundle_id = %s.bundle_id,
             entry_count = s.entry_count,
+            signed = signed_now,
+            kept,
             "produced bundle on demand (all scopes)"
         );
     }

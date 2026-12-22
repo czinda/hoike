@@ -356,10 +356,16 @@ snapshot and hot-reloads its own router. With `urgent_revocation = true` a
 newly seen revocation triggers an off-cycle pass for that scope alone. With
 `urgent_revocation = "delta"` that pass signs only the newly revoked
 certificates and writes `<label>.delta.ahu` beside the bundle (see "Delta
-generations" below). Each
+generations" below). With `incremental_signing = true` a scheduled or
+on-demand pass keeps the responses of the current generation that still say
+what the source says and have at least half of their validity left, and signs
+only the rest; the generation it publishes is a whole bundle either way, with
+at least half of `validity_secs` ahead of it rather than nearly all (README,
+"Incremental signing"). Each
 pass logs `signer_generation` on the `audit` target with the CA label, epoch,
-entry count and `bundle_id`, and records
-`hoike_signer_generation_duration_seconds`. A pass that fails logs
+entry count, certificates `signed` and `kept`, and `bundle_id`, and records
+`hoike_signer_generation_duration_seconds` and
+`hoike_signer_certificates_total{ca,how}`. A pass that fails logs
 `signer_generation_failed` with its `trigger` (`startup`, `scheduled`,
 `urgent`, `on_demand`, `on_demand_all`) and counts in
 `hoike_signer_generation_failures_total{trigger}`; the node keeps serving the

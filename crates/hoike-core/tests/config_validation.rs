@@ -1520,3 +1520,36 @@ fn urgent_revocation_takes_a_boolean_or_a_form() {
         std::path::Path::new("/srv/bundles/a.delta.ahu")
     );
 }
+
+/// `incremental_signing` keeps a response while more than half of its
+/// validity is left; passes that far apart would keep none.
+#[test]
+fn incremental_signing_needs_passes_closer_than_half_the_validity() {
+    let config = |ca: &str| {
+        parse_config(&format!(
+            "[server]\nmode = \"combined\"\n[storage]\nbundle_dir = \"/tmp/x\"\n\
+             [[ca]]\nlabel = \"test-ca\"\n{ca}\n\
+             [ca.source]\ntype = \"crl\"\npath = \"/tmp/x.crl\"\n\
+             [ca.signing_key]\ntype = \"demo\"\n"
+        ))
+    };
+    assert!(!config("").ca[0].incremental_signing, "off by default");
+    config("incremental_signing = true")
+        .validate_for_mode()
+        .unwrap();
+    config("incremental_signing = true\nbatch_interval = 3600\nvalidity_secs = 7201")
+        .validate_for_mode()
+        .unwrap();
+    let err = config("incremental_signing = true\nbatch_interval = 3600\nvalidity_secs = 7200")
+        .validate_for_mode()
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("incremental_signing needs batch_interval"),
+        "{err}"
+    );
+    // Without the setting the same pair is as valid as it ever was.
+    config("batch_interval = 3600\nvalidity_secs = 7200")
+        .validate_for_mode()
+        .unwrap();
+}

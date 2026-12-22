@@ -507,6 +507,135 @@ where
         .map_err(SignError::Bundle)
 }
 
+/// archive_cutoff: drop long-expired certificates so the bundle does not grow
+/// without bound. Only entries with a KNOWN notAfter are eligible — an entry
+/// whose expiry is unknown (every CRL-sourced entry) is never pruned, so a
+/// still-revoked certificate can never silently degrade to "unknown". This
+/// makes the feature a safe no-op for CRL sources.
+fn archived(snapshot: &StatusSnapshot, archive_cutoff_secs: u64, serial: &[u8]) -> bool {
+    archive_cutoff_secs > 0
+        && snapshot.not_after.get(serial).is_some_and(|not_after| {
+            not_after.saturating_add(archive_cutoff_secs) < snapshot.this_update
+        })
+}
+
+/// The certificates a pass over `snapshot` gives responses to, and the entry
+/// keys each is stored under: what [`produce_bundle`] writes, without signing
+/// anything.
+pub fn entry_keys(
+    ca: &CaIdentity,
+    snapshot: &StatusSnapshot,
+    certid_compat: CertIdCompat,
+    archive_cutoff_secs: u64,
+) -> Result<Vec<(crate::source::SerialBytes, Vec<[u8; 32]>)>> {
+    let sha256_oid = const_oid::ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.2.1");
+    let sha1_oid = const_oid::ObjectIdentifier::new_unwrap("1.3.14.3.2.26");
+    let forms: Vec<(const_oid::ObjectIdentifier, Vec<u8>, Vec<u8>)> = {
+        let sha256 = || {
+            (
+                sha256_oid,
+                Sha256::digest(&ca.issuer_name_der).to_vec(),
+                Sha256::digest(&ca.issuer_key_bytes).to_vec(),
+            )
+        };
+        let sha1 = || {
+            (
+                sha1_oid,
+                Sha1::digest(&ca.issuer_name_der).to_vec(),
+                Sha1::digest(&ca.issuer_key_bytes).to_vec(),
+            )
+        };
+        match certid_compat {
+            CertIdCompat::Sha256Only => vec![sha256()],
+            CertIdCompat::Sha1Only => vec![sha1()],
+            CertIdCompat::Dual => vec![sha256(), sha1()],
+        }
+    };
+    let mut out = Vec::with_capacity(snapshot.entries.len());
+    for serial in snapshot.entries.keys() {
+        if archived(snapshot, archive_cutoff_secs, serial) {
+            continue;
+        }
+        let number = x509_cert::serial_number::SerialNumber::new(serial).map_err(SignError::Der)?;
+        let mut keys = Vec::with_capacity(forms.len());
+        for (oid, name_hash, key_hash) in &forms {
+            let cert_id = build_certid(*oid, name_hash, key_hash, number.clone())?;
+            keys.push(Sha256::digest(cert_id.to_der().map_err(SignError::Der)?).into());
+        }
+        out.push((serial.clone(), keys));
+    }
+    Ok(out)
+}
+
+/// When a response signed now over `snapshot` would stop being valid, jitter
+/// aside: `validity_secs` from the snapshot's time, or the source's own end
+/// if that comes first.
+pub fn fresh_validity_end(snapshot: &StatusSnapshot, validity_secs: u64) -> Result<u64> {
+    let source_end = snapshot.validate_at(crate::source::unix_now()?)?;
+    Ok(snapshot
+        .this_update
+        .checked_add(validity_secs)
+        .ok_or_else(|| SignError::Config("validity overflows".into()))?
+        .min(source_end))
+}
+
+/// Who signed a stored response and how: a digest over its ResponderID, its
+/// signature algorithm and the certificates it carries. Two responses of one
+/// signing pass have the same; after a new responder certificate or another
+/// `sig_alg` they do not. `None` for a response that does not parse.
+pub fn signer_profile(response_der: &[u8]) -> Option<[u8; 32]> {
+    let response = x509_ocsp::OcspResponse::from_der(response_der).ok()?;
+    let basic =
+        x509_ocsp::BasicOcspResponse::from_der(response.response_bytes?.response.as_bytes())
+            .ok()?;
+    let mut h = Sha256::new();
+    h.update(basic.tbs_response_data.responder_id.to_der().ok()?);
+    h.update(basic.signature_algorithm.to_der().ok()?);
+    h.update(basic.certs.to_der().ok()?);
+    Some(h.finalize().into())
+}
+
+/// What a stored response says about one certificate, for deciding whether
+/// it can be kept: `(thisUpdate, nextUpdate)` when the response is about
+/// `serial` alone, states exactly `status`, and carries a `nextUpdate`.
+/// `None` for anything else, including a response that does not parse.
+pub fn response_validity(
+    response_der: &[u8],
+    serial: &[u8],
+    status: &CertificateStatus,
+) -> Option<(u64, u64)> {
+    let response = x509_ocsp::OcspResponse::from_der(response_der).ok()?;
+    let basic =
+        x509_ocsp::BasicOcspResponse::from_der(response.response_bytes?.response.as_bytes())
+            .ok()?;
+    let number = x509_cert::serial_number::SerialNumber::new(serial).ok()?;
+    let expected = match status {
+        CertificateStatus::Good => CertStatus::good(),
+        CertificateStatus::Revoked {
+            revocation_time,
+            reason,
+        } => CertStatus::revoked(x509_ocsp::RevokedInfo {
+            revocation_time: ocsp_time(*revocation_time).ok()?,
+            revocation_reason: *reason,
+        }),
+    }
+    .to_der()
+    .ok()?;
+    let singles = &basic.tbs_response_data.responses;
+    if singles.is_empty() {
+        return None;
+    }
+    let (mut this_update, mut next_update) = (u64::MAX, u64::MAX);
+    for single in singles {
+        if single.cert_id.serial_number != number || single.cert_status.to_der().ok()? != expected {
+            return None;
+        }
+        this_update = this_update.min(single.this_update.0.to_unix_duration().as_secs());
+        next_update = next_update.min(single.next_update?.0.to_unix_duration().as_secs());
+    }
+    Some((this_update, next_update))
+}
+
 fn build_certid(
     hash_oid: const_oid::ObjectIdentifier,
     name_hash: &[u8],
@@ -593,17 +722,8 @@ fn prepare_entries(
     let mut seen_keys: std::collections::HashMap<[u8; 32], &Vec<u8>> =
         std::collections::HashMap::with_capacity(snapshot.entries.len());
     for (serial, status) in &snapshot.entries {
-        // archive_cutoff: drop long-expired certificates so the bundle does not
-        // grow without bound. Only entries with a KNOWN notAfter are eligible —
-        // an entry whose expiry is unknown (every CRL-sourced entry) is never
-        // pruned, so a still-revoked certificate can never silently degrade to
-        // "unknown". This makes the feature a safe no-op for CRL sources.
-        if config.archive_cutoff_secs > 0 {
-            if let Some(&not_after) = snapshot.not_after.get(serial) {
-                if not_after.saturating_add(config.archive_cutoff_secs) < snapshot.this_update {
-                    continue;
-                }
-            }
+        if archived(snapshot, config.archive_cutoff_secs, serial) {
+            continue;
         }
 
         let cert_status = match status {

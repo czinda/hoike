@@ -181,6 +181,29 @@ pub struct SignedScope {
     /// name the artifact an operator will later find on disk, rather than only
     /// its (label, epoch) coordinates.
     pub bundle_id: uuid::Uuid,
+    /// Set when the pass kept responses of the generation before it
+    /// (`incremental_signing`): how many certificates it kept and signed.
+    pub carried_forward: Option<CarryForward>,
+}
+
+impl SignedScope {
+    /// Certificates this pass signed and certificates whose responses it kept
+    /// from the generation before: all and none for a whole pass.
+    pub fn signed_and_kept(&self) -> (usize, usize) {
+        match self.carried_forward {
+            Some(carried) => (carried.signed, carried.kept),
+            None => (self.entry_count, 0),
+        }
+    }
+}
+
+/// How a generation made with `incremental_signing` was put together.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CarryForward {
+    /// Certificates whose responses were kept from the generation before.
+    pub kept: usize,
+    /// Certificates signed in this pass.
+    pub signed: usize,
 }
 
 /// Read a produced bundle's `bundle_id` without parsing index or data.
@@ -607,15 +630,29 @@ fn sign_ca_scope_under(
     let material = load_scope_material(&config.crypto, ca_config)?;
     let ca = material.ca.clone();
 
-    let snapshot = source
+    let mut snapshot = source
         .snapshot(&ca)
         .map_err(|e| format!("snapshot failed for {}: {e}", ca_config.label))?;
+    let entry_count = snapshot.entries.len();
+
+    // Which responses of the generation this node holds can stay. Decided
+    // before the epoch is taken, so a pass that ends here uses none up.
+    let plan = if ca_config.incremental_signing {
+        plan_carry_forward(config, ca_config, &material, &snapshot, lease)?
+    } else {
+        None
+    };
 
     // Derive epoch from the persisted high-water mark or the lease — never
     // from wall-clock time, which can step backward (NTP correction, VM
     // restore) and permanently lock out mirrors.
     let (epoch, follows) = next_epoch(config, &ca.issuer_key_bytes, lease)?;
     let prev_manifest_digest = config.signer.chain_generations.then_some(follows).flatten();
+    // The lease last cleared a generation this node does not hold: nothing
+    // here is the generation to build on.
+    let plan = plan.filter(|plan| {
+        lease.is_none() || follows == Some(ahu::manifest_digest(&plan.base.manifest_bytes))
+    });
 
     let (completeness, completeness_downgrade) = prove_completeness(ca_config, source)?;
 
@@ -632,18 +669,303 @@ fn sign_ca_scope_under(
         ..Default::default()
     };
 
-    let bundle_bytes = produce_scope_bundle(ca_config, material, &snapshot, &gen_config)?;
-
+    let label = &ca_config.label;
+    let mut carried = None;
+    let mut bundle_bytes = None;
+    let mut material = Some(material);
+    if let (Some(plan), Some(patch_material)) = (plan, material.take()) {
+        let seal = (
+            patch_material.seal_key.clone(),
+            patch_material.seal_cert_der.clone(),
+        );
+        // Sign what is not kept, as a bundle of its own, and put the two
+        // together under one manifest and one seal. Every kept response was
+        // checked against this snapshot, so the result says what a whole
+        // pass would have said.
+        let all = std::mem::take(&mut snapshot.entries);
+        snapshot.entries = all
+            .iter()
+            .filter(|(serial, _)| plan.sign.contains(*serial))
+            .map(|(serial, status)| (serial.clone(), status.clone()))
+            .collect();
+        let signed = snapshot.entries.len();
+        let patch_bytes = produce_scope_bundle(ca_config, patch_material, &snapshot, &gen_config)?;
+        snapshot.entries = all;
+        match carry_forward_onto(&plan, &patch_bytes, &seal.0, &seal.1) {
+            Ok(bytes) => {
+                carried = Some(CarryForward {
+                    kept: plan.kept_certificates,
+                    signed,
+                });
+                bundle_bytes = Some(bytes);
+            }
+            // Signed by another certificate or algorithm than what would be
+            // kept, for one: this generation is signed whole.
+            Err(reason) => warn!(
+                ca = label,
+                reason, "incremental pass not possible, signing a whole generation"
+            ),
+        }
+    }
+    let bundle_bytes = match bundle_bytes {
+        Some(bytes) => bytes,
+        None => {
+            let material = match material {
+                Some(material) => material,
+                None => load_scope_material(&config.crypto, ca_config)?,
+            };
+            produce_scope_bundle(ca_config, material, &snapshot, &gen_config)?
+        }
+    };
     let bundle_id = bundle_id_of(&bundle_bytes)?;
-
+    if let Some(carried) = carried {
+        info!(
+            ca = label,
+            epoch,
+            kept = carried.kept,
+            signed = carried.signed,
+            "incremental pass: kept responses of the current generation"
+        );
+    }
     Ok(SignedScope {
-        label: ca_config.label.clone(),
-        entry_count: snapshot.entries.len(),
+        label: label.clone(),
+        entry_count,
         epoch,
         bytes: bundle_bytes,
         completeness_downgrade,
         bundle_id,
+        carried_forward: carried,
     })
+}
+
+/// Put the records a plan keeps and the records just signed into one sealed
+/// bundle. Refuses when the two were not signed the same way — another
+/// responder certificate, another algorithm, other response forms — since a
+/// generation has one signer.
+fn carry_forward_onto(
+    plan: &CarryPlan,
+    patch_bytes: &[u8],
+    seal_key: &crate::SealKey,
+    seal_cert_der: &[u8],
+) -> std::result::Result<Vec<u8>, String> {
+    let patch =
+        ahu::Bundle::from_bytes(patch_bytes).map_err(|e| format!("produced records: {e}"))?;
+    let mut discriminators = std::collections::BTreeSet::new();
+    let mut profiles = std::collections::BTreeSet::new();
+    for record in &patch.index {
+        discriminators.insert(record.discriminator);
+        if profiles.len() < 2 {
+            let data = patch
+                .entry_bytes(record)
+                .ok_or("a produced record has no response")?;
+            profiles.insert(
+                crate::generate::signer_profile(data)
+                    .ok_or("a produced response does not parse")?,
+            );
+        }
+    }
+    if discriminators != plan.discriminators || profiles != plan.profiles {
+        return Err(
+            "the current generation was signed with another certificate or algorithm".into(),
+        );
+    }
+    ahu::carry_forward(&plan.base, &patch, &plan.keep, plan.kept, |manifest| {
+        crate::create_cms_seal(manifest, seal_key, seal_cert_der)
+            .map_err(|e| ahu::AhuError::Write(e.to_string()))
+    })
+    .map_err(|e| e.to_string())
+}
+
+/// What an incremental pass keeps of the generation before it.
+struct CarryPlan {
+    base: ahu::Bundle,
+    /// The records kept.
+    keep: std::collections::BTreeSet<ahu::RecordKey>,
+    kept: ahu::KeptValidity,
+    kept_certificates: usize,
+    /// The certificates to sign.
+    sign: std::collections::BTreeSet<crate::source::SerialBytes>,
+    /// The response forms the base holds for each entry key.
+    discriminators: std::collections::BTreeSet<u16>,
+    /// Who signed the kept responses ([`crate::generate::signer_profile`]).
+    profiles: std::collections::BTreeSet<[u8; 32]>,
+}
+
+/// The generation this node last committed for a CA, when it is one this
+/// signer can build the next on: its own, and a full bundle.
+fn committed_base(
+    config: &Config,
+    label: &str,
+    ca: &CaIdentity,
+) -> std::result::Result<Option<ahu::Bundle>, String> {
+    let base_path = {
+        let store = hoike_core::StateStore::open(&config.storage.state_db.join("state.json"))
+            .map_err(|e| format!("state store: {e}"))?;
+        let issuer_key_hash_hex = hex::encode(sha2::Sha256::digest(&ca.issuer_key_bytes));
+        if store
+            .get_high_water(COMBINED_PRODUCER_ID, &issuer_key_hash_hex)
+            .is_none()
+        {
+            return Ok(None);
+        }
+        store.active_bundle_path(label).map(PathBuf::from)
+    };
+    let Some(base_path) = base_path else {
+        return Ok(None);
+    };
+    let base = ahu::Bundle::from_file(&base_path).map_err(|e| {
+        format!(
+            "CA '{label}': committed generation {}: {e}",
+            base_path.display()
+        )
+    })?;
+    Ok((base.manifest.producer_id == COMBINED_PRODUCER_ID
+        && base.manifest.bundle_type == ahu::BundleType::Full)
+        .then_some(base))
+}
+
+/// Decide what a pass with `incremental_signing` keeps.
+///
+/// A certificate's responses are kept when the committed generation has one
+/// for every form the certificate is served in, each says exactly what
+/// `snapshot` says now, and each has at least half of the validity a response
+/// signed now would get. Everything else is signed: a status that changed, a
+/// certificate the generation does not know, a response in its second half.
+/// A certificate no longer in the snapshot is neither kept nor signed.
+///
+/// The half is the trade: a response is signed about twice as often as its
+/// validity strictly requires, and a generation always has at least half of
+/// its validity ahead of it, which is how long edges go on answering if this
+/// signer stops.
+///
+/// After a whole pass every response reaches its half at the same moment. So
+/// each pass also signs the oldest of what it would keep, up to the number
+/// that renews everything once per half validity at this `batch_interval`;
+/// over one period that spreads the work evenly across passes.
+///
+/// `None`: sign a whole generation — there is nothing to build on, or
+/// nothing would be kept.
+fn plan_carry_forward(
+    config: &Config,
+    ca_config: &CaConfig,
+    material: &ScopeMaterial,
+    snapshot: &crate::StatusSnapshot,
+    lease: Option<&hoike_core::lease::LeaseKeeper>,
+) -> std::result::Result<Option<CarryPlan>, String> {
+    let label = &ca_config.label;
+    let ca = &material.ca;
+    // A new holder's first generation is a whole one: it reads the source
+    // afresh rather than building on what the last holder left.
+    if let Some(lease) = lease {
+        if lease.is_fresh(&lease_scope(&sha2::Sha256::digest(&ca.issuer_key_bytes))) {
+            return Ok(None);
+        }
+    }
+    let Some(base) = committed_base(config, label, ca)? else {
+        return Ok(None);
+    };
+    if !base_is_this_signers(&base, material) {
+        return Ok(None);
+    }
+    let now = crate::source::unix_now().map_err(|e| e.to_string())?;
+    let fresh_end = crate::generate::fresh_validity_end(snapshot, ca_config.validity_secs)
+        .map_err(|e| format!("CA '{label}': {e}"))?;
+    let Some(horizon) = fresh_end.checked_sub(now).filter(|left| *left > 1) else {
+        return Ok(None);
+    };
+    let half = horizon / 2;
+    let keep_until = now + half;
+
+    let mut stored: std::collections::HashMap<ahu::RecordKey, &[u8]> =
+        std::collections::HashMap::with_capacity(base.index.len());
+    let mut discriminators = std::collections::BTreeSet::new();
+    for record in &base.index {
+        let Some(data) = base.entry_bytes(record) else {
+            return Ok(None);
+        };
+        stored.insert((record.entry_key, record.discriminator), data);
+        discriminators.insert(record.discriminator);
+    }
+
+    let wanted = crate::generate::entry_keys(
+        ca,
+        snapshot,
+        material.certid_compat,
+        ca_config.archive_cutoff_secs,
+    )
+    .map_err(|e| format!("CA '{label}': {e}"))?;
+    let total = wanted.len();
+    // (earliest nextUpdate, earliest thisUpdate, serial, its records)
+    let mut keepable: Vec<(u64, u64, crate::source::SerialBytes, Vec<ahu::RecordKey>)> = Vec::new();
+    let mut sign = std::collections::BTreeSet::new();
+    for (serial, keys) in wanted {
+        let status = &snapshot.entries[&serial];
+        let mut records = Vec::with_capacity(keys.len() * discriminators.len());
+        let (mut this_update, mut next_update) = (u64::MAX, u64::MAX);
+        let mut held = !discriminators.is_empty();
+        'records: for key in &keys {
+            for discriminator in &discriminators {
+                let record = (*key, *discriminator);
+                let validity = stored
+                    .get(&record)
+                    .and_then(|data| crate::generate::response_validity(data, &serial, status));
+                let Some((this, next)) = validity else {
+                    held = false;
+                    break 'records;
+                };
+                this_update = this_update.min(this);
+                next_update = next_update.min(next);
+                records.push(record);
+            }
+        }
+        if held && next_update >= keep_until && this_update <= now {
+            keepable.push((next_update, this_update, serial, records));
+        } else {
+            sign.insert(serial);
+        }
+    }
+
+    // Spread renewal: the oldest first, up to this pass's share.
+    let share = (total as u128 * ca_config.batch_interval as u128).div_ceil(half.max(1) as u128);
+    let extra = usize::try_from(share)
+        .unwrap_or(usize::MAX)
+        .saturating_sub(sign.len())
+        .min(keepable.len());
+    keepable.sort();
+    for (_, _, serial, _) in keepable.drain(..extra) {
+        sign.insert(serial);
+    }
+    if keepable.is_empty() {
+        return Ok(None);
+    }
+
+    let kept = ahu::KeptValidity {
+        this_update_min: keepable.iter().map(|k| k.1).min().unwrap_or(now),
+        next_update_min: keepable.iter().map(|k| k.0).min().unwrap_or(fresh_end),
+        next_update_max: keepable.iter().map(|k| k.0).max().unwrap_or(fresh_end),
+    };
+    let kept_certificates = keepable.len();
+    let keep: std::collections::BTreeSet<ahu::RecordKey> = keepable
+        .into_iter()
+        .flat_map(|(_, _, _, records)| records)
+        .collect();
+    let mut profiles = std::collections::BTreeSet::new();
+    for record in &keep {
+        match crate::generate::signer_profile(stored[record]) {
+            Some(profile) => profiles.insert(profile),
+            None => return Ok(None),
+        };
+    }
+    drop(stored);
+    Ok(Some(CarryPlan {
+        base,
+        keep,
+        kept,
+        kept_certificates,
+        sign,
+        discriminators,
+        profiles,
+    }))
 }
 
 /// A generation produced by re-signing only some certificates, in both the
@@ -704,31 +1026,12 @@ fn sign_ca_scope_delta_under(
             return Ok(None);
         }
     }
-    let base_path = {
-        let store = hoike_core::StateStore::open(&config.storage.state_db.join("state.json"))
-            .map_err(|e| format!("state store: {e}"))?;
-        let issuer_key_hash_hex = hex::encode(sha2::Sha256::digest(&ca.issuer_key_bytes));
-        if store
-            .get_high_water(COMBINED_PRODUCER_ID, &issuer_key_hash_hex)
-            .is_none()
-        {
-            return Ok(None);
-        }
-        store.active_bundle_path(label).map(PathBuf::from)
-    };
-    let Some(base_path) = base_path else {
+    let Some(base) = committed_base(config, label, &ca)? else {
         return Ok(None);
     };
-    let base = ahu::Bundle::from_file(&base_path).map_err(|e| {
-        format!(
-            "CA '{label}': committed generation {}: {e}",
-            base_path.display()
-        )
-    })?;
     let now = crate::source::unix_now().map_err(|e| e.to_string())?;
-    if base.manifest.producer_id != COMBINED_PRODUCER_ID
-        || base.manifest.bundle_type != ahu::BundleType::Full
-        || base.manifest.window.next_update_min <= now.saturating_add(MIN_BASE_VALIDITY_SECS)
+    if base.manifest.window.next_update_min <= now.saturating_add(MIN_BASE_VALIDITY_SECS)
+        || !base_is_this_signers(&base, &material)
     {
         return Ok(None);
     }
@@ -807,6 +1110,7 @@ fn sign_ca_scope_delta_under(
             bundle_id: target.manifest.bundle_id,
             bytes: target_bytes,
             completeness_downgrade,
+            carried_forward: None,
         },
         delta,
         signed_serials,
@@ -956,6 +1260,57 @@ enum ScopeSigner {
     DemoEcdsaP256,
     /// A built-in ML-DSA demo key for the configured parameter set.
     DemoMlDsa,
+}
+
+impl ScopeSigner {
+    /// The public half of the key this signer signs with, where it is at
+    /// hand: not for the ML-DSA demo keys.
+    fn public_key(&self) -> Option<crate::crypto::PublicKey> {
+        match self {
+            ScopeSigner::Provider(signer) => Some(signer.public_key().clone()),
+            ScopeSigner::DemoEcdsaP256 => {
+                let key = crate::demo_ecdsa_p256_key();
+                crate::crypto::PublicKey::new(
+                    crate::crypto::KeyAlgorithm::Ec(crate::crypto::Curve::P256),
+                    key.verifying_key().to_sec1_point(false).as_bytes().to_vec(),
+                )
+                .ok()
+            }
+            ScopeSigner::DemoMlDsa => None,
+        }
+    }
+}
+
+/// Whether `base` is a generation of the key and responder certificate a pass
+/// signs with now, judged by one of its responses: the signature verifies
+/// under the signing key, and the certificate carried is the configured one.
+/// A signer only ever builds on a generation this is true of, so that every
+/// generation has one signer throughout — a response that carries no
+/// certificate does not itself say which key signed it.
+fn base_is_this_signers(base: &ahu::Bundle, material: &ScopeMaterial) -> bool {
+    use der::Decode;
+    let (Some(key), Some(data)) = (
+        material.signer.public_key(),
+        base.index
+            .iter()
+            .find_map(|record| base.entry_bytes(record)),
+    ) else {
+        return false;
+    };
+    let carried = || -> Option<Option<Vec<u8>>> {
+        use der::Encode;
+        let response = x509_ocsp::OcspResponse::from_der(data).ok()?;
+        let basic =
+            x509_ocsp::BasicOcspResponse::from_der(response.response_bytes?.response.as_bytes())
+                .ok()?;
+        match basic.certs.as_deref() {
+            None | Some([]) => Some(None),
+            Some([cert]) => Some(Some(cert.to_der().ok()?)),
+            Some(_) => None,
+        }
+    };
+    carried() == Some(material.responder_cert_der.clone())
+        && crate::verify::response_signed_by(data, &key)
 }
 
 /// Everything a signing pass needs that does not depend on the revocation

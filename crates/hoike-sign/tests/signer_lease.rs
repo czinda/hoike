@@ -234,6 +234,7 @@ label = "test"
 issuer_name_der_b64 = "bmFtZQ=="
 issuer_key_bytes_b64 = "a2V5"
 urgent_revocation = "delta"
+incremental_signing = true
 seal_key = "{key}"
 seal_cert = "{cert}"
 
