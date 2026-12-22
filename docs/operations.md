@@ -64,6 +64,22 @@ accepted, so the CRL host being down costs nothing until that CRL's
 holds — watch `hoike_crl_next_update_seconds` and the `HoikeCrlExpiringSoon`
 alert.
 
+The `url` may be an `ldap://` or `ldaps://` URL when the CA publishes its CRL
+to a directory (build with `dogtag-sync`; the README gives the settings). The
+same holds: the directory being down costs nothing until the cached CRL's
+`nextUpdate`. Three things are particular to a directory:
+
+- Give the signer a read-only bind, or none. The password is read from the
+  environment variable named by `ldap_bind_password_env` at each fetch; put it
+  in the unit's `EnvironmentFile`, mode 0600, next to the other secrets. A bind
+  is refused over cleartext `ldap://`.
+- Pin the directory's CA with `ca_cert`. Without it the platform's trust
+  store decides, which a private directory CA is usually not in.
+- `hoike check` prints the directory, the entry, the transport and whether
+  the password variable is set; `hoike check --online` binds, reads and
+  verifies the CRL and writes nothing. An entry the bind may not read looks
+  the same as one that is not there: the error says so.
+
 Three further corrections apply in practice:
 
 | Factor | Effect |

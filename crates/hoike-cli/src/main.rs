@@ -51,8 +51,9 @@ enum Commands {
         /// CRL file to ingest (DER or PEM)
         #[arg(long, required_unless_present = "crl_url", conflicts_with = "crl_url")]
         crl: Option<PathBuf>,
-        /// Fetch the CRL from this http:// or https:// URL instead of a file
-        /// (one fetch, 30 second limit, no cache)
+        /// Fetch the CRL from this URL instead of a file: http://, https://,
+        /// or (built with dogtag-sync) an ldap:// or ldaps:// URL read
+        /// anonymously over TLS (one fetch, 30 second limit, no cache)
         #[arg(long)]
         crl_url: Option<String>,
         /// Output bundle path
@@ -2493,6 +2494,45 @@ fn check_crl_urls(config: &hoike_core::Config, online: bool) {
                 }
             );
         }
+        if let Ok(directory) = hoike_sign::crl_ldap::LdapCrlUrl::parse(&settings.url) {
+            println!(
+                "    Directory: {} — {} at \"{}\"",
+                directory.server,
+                directory.attribute_name(),
+                directory.base_dn
+            );
+            let cleartext = settings.ldap.cleartext;
+            println!(
+                "    Transport: {}",
+                match (
+                    directory.implicit_tls,
+                    cleartext,
+                    settings.tls_roots.is_some()
+                ) {
+                    (false, true, _) =>
+                        "CLEARTEXT (ldap_tls = \"none\") — the CRL is signed, but the search \
+                         is readable on the wire",
+                    (true, _, true) => "TLS (ldaps), ca_cert only",
+                    (true, _, false) =>
+                        "TLS (ldaps), platform trust store (set ca_cert to pin the directory's CA)",
+                    (false, false, true) => "StartTLS before anything is sent, ca_cert only",
+                    (false, false, false) =>
+                        "StartTLS before anything is sent, platform trust store (set ca_cert \
+                         to pin the directory's CA)",
+                }
+            );
+            match (&settings.ldap.bind_dn, &settings.ldap.bind_password_env) {
+                (Some(dn), Some(variable)) => println!(
+                    "    Bind:      {dn} (password from ${variable}: {})",
+                    if std::env::var_os(variable).is_some() {
+                        "set"
+                    } else {
+                        "NOT SET in this environment"
+                    }
+                ),
+                _ => println!("    Bind:      anonymous"),
+            }
+        }
         println!(
             "    Limits:    {} s per fetch, {} bytes",
             settings.timeout.as_secs(),
@@ -3235,6 +3275,7 @@ fn run_sign(
                 min_interval: std::time::Duration::ZERO,
                 max_bytes: hoike_sign::crl_fetch::DEFAULT_MAX_BYTES,
                 tls_roots: None,
+                ldap: Default::default(),
             };
             hoike_sign::crl_fetch::fetch_once(&settings).unwrap_or_else(|e| {
                 eprintln!("Failed to fetch CRL from {url}: {e}");

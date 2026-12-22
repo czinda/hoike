@@ -216,6 +216,9 @@ pub fn crl_fetch_settings(
         fetch_timeout_secs,
         max_bytes,
         ca_cert,
+        ldap_bind_dn,
+        ldap_bind_password_env,
+        ldap_tls,
         ..
     }) = &ca_config.source
     else {
@@ -249,6 +252,11 @@ pub fn crl_fetch_settings(
         min_interval: std::time::Duration::from_secs(crate::crl_fetch::MIN_FETCH_INTERVAL),
         max_bytes: max_bytes.unwrap_or(crate::crl_fetch::DEFAULT_MAX_BYTES),
         tls_roots,
+        ldap: crate::crl_fetch::LdapOptions {
+            bind_dn: ldap_bind_dn.clone(),
+            bind_password_env: ldap_bind_password_env.clone(),
+            cleartext: ldap_tls.as_deref() == Some("none"),
+        },
     }))
 }
 

@@ -114,7 +114,15 @@ cargo run --bin hoike -- query --url http://localhost:2560 --serial 0A --issuer-
   (`url`): `crl_fetch.rs::CrlUrlSource` is a persistent source that does a conditional
   GET, caches the last accepted CRL in `state_db/crl-cache/`, falls back to the cache
   when the fetch fails, and refuses an unauthenticated or older CRL — everything after
-  the bytes arrive is still `CrlSource`. Partial completeness is the default; only
+  the bytes arrive is still `CrlSource`. An `ldap://` / `ldaps://` url reads the CRL
+  from a directory (`crl_ldap.rs`, RFC 4516 URL, feature `dogtag-sync`): only the
+  transport differs — `modifyTimestamp` stands in for the conditional GET (not kept
+  when younger than `SETTLE_SECS`), every value of the attribute is a candidate and
+  the newest that authenticates is taken, StartTLS is the default on `ldap://`, a
+  bind never goes over cleartext, and the exchange runs on a thread of its own (the
+  blocking `ldap3` client panics on a runtime thread). `tests/crl_ldap_live.rs` and
+  `scripts/crl-ldap-lab.sh` run it against 389 DS (`HOIKE_REQUIRE_389DS`, CI job
+  `dogtag-live`). Partial completeness is the default; only
   proven full directory snapshots may generate `authoritative-complete` bundles.
   Tests producing responses must use fresh source windows, not historic constants.
 - **Key rotation**: Monitors responder cert expiry, logs warnings, executes

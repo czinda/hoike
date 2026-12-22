@@ -1150,6 +1150,11 @@ fn crl_source_takes_exactly_one_of_path_and_url() {
         r#"url = "http://crl.example/ca.crl""#,
         "url = \"https://crl.example/ca.crl\"\nca_cert = \"/x/host-ca.pem\"\n\
          fetch_timeout_secs = 10\nmax_bytes = 1048576",
+        // A CRL in a directory: the URL's own parts are read by the signer.
+        r#"url = "ldaps://ds.example/cn=CA,o=pki?certificateRevocationList;binary""#,
+        "url = \"ldap://ds.example/cn=CA,o=pki\"\nca_cert = \"/x/ds-ca.pem\"\n\
+         ldap_bind_dn = \"uid=hoike,o=pki\"\nldap_bind_password_env = \"CRL_PW\"",
+        "url = \"ldap://ds.example/cn=CA,o=pki\"\nldap_tls = \"none\"",
     ] {
         parse(good).unwrap_or_else(|e| panic!("{good}: {e}"));
     }
@@ -1159,8 +1164,43 @@ fn crl_source_takes_exactly_one_of_path_and_url() {
             "path = \"/x/ca.crl\"\nurl = \"http://crl.example/ca.crl\"",
             "exactly one of path",
         ),
-        (r#"url = "ldap://crl.example/ca""#, "http:// or https://"),
-        (r#"url = "crl.example/ca.crl""#, "http:// or https://"),
+        (
+            r#"url = "ftp://crl.example/ca""#,
+            "http://, https://, ldap:// or ldaps://",
+        ),
+        (
+            r#"url = "crl.example/ca.crl""#,
+            "http://, https://, ldap:// or ldaps://",
+        ),
+        (
+            "url = \"ldap://ds.example/cn=CA\"\nldap_bind_dn = \"uid=hoike,o=pki\"",
+            "go together",
+        ),
+        (
+            "url = \"ldap://ds.example/cn=CA\"\nldap_tls = \"none\"\n\
+             ldap_bind_dn = \"uid=hoike,o=pki\"\nldap_bind_password_env = \"CRL_PW\"",
+            "never sent in cleartext",
+        ),
+        (
+            "url = \"ldap://ds.example/cn=CA\"\nldap_tls = \"none\"\nca_cert = \"/x/ca.pem\"",
+            "ca_cert pins TLS trust",
+        ),
+        (
+            "url = \"ldap://ds.example/cn=CA\"\nldap_tls = \"ldaps\"",
+            "not one of: starttls, none",
+        ),
+        (
+            "url = \"ldaps://ds.example/cn=CA\"\nldap_tls = \"starttls\"",
+            "ldaps:// is always TLS",
+        ),
+        (
+            "url = \"http://crl.example/ca.crl\"\nldap_bind_dn = \"uid=hoike,o=pki\"",
+            "apply to an ldap:// or ldaps:// crl url",
+        ),
+        (
+            "path = \"/x/ca.crl\"\nldap_tls = \"none\"",
+            "apply to a crl source with url",
+        ),
         (
             "url = \"http://crl.example/ca.crl\"\nca_cert = \"/x/host-ca.pem\"",
             "ca_cert pins the TLS trust of an https://",

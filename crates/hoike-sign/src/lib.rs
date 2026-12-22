@@ -1,5 +1,6 @@
 pub mod crl;
 pub mod crl_fetch;
+pub mod crl_ldap;
 pub mod crypto;
 #[cfg(feature = "dogtag-sync")]
 pub mod dogtag_sync;

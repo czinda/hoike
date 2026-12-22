@@ -21,12 +21,16 @@
 #
 #   DS_IMAGE   default docker.io/389ds/dirsrv:3.1
 #   BASE_PORT  default 15500 (uses BASE_PORT+1 … +3)
+#   DS_HOST    default localhost: the containers' host name, which the server
+#              puts in its certificate, and the host in the URLs written to
+#              WORKDIR/env. It must resolve to this machine's loopback.
 set -euo pipefail
 
 cmd="${1:?up or down}"
 WORK="$(mkdir -p "${2:?work directory}" && cd "$2" && pwd)"
 DS_IMAGE="${DS_IMAGE:-docker.io/389ds/dirsrv:3.1}"
 BASE_PORT="${BASE_PORT:-15500}"
+DS_HOST="${DS_HOST:-localhost}"
 MAIN="hoike-389ds-lab-main"
 PLAIN="hoike-389ds-lab-plain"
 SUFFIX="o=pki-lab-CA"
@@ -52,10 +56,10 @@ publish() { # publish HOSTPORT CONTAINERPORT
 # The server makes its own CA and a certificate naming its host name at first
 # start, so the host name is the one the tests connect to.
 # shellcheck disable=SC2046
-docker run -d --name "$MAIN" --hostname localhost -e DS_DM_PASSWORD="$DM_PW" \
+docker run -d --name "$MAIN" --hostname "$DS_HOST" -e DS_DM_PASSWORD="$DM_PW" \
     $(publish "$(p 1)" 3389) $(publish "$(p 2)" 3636) "$DS_IMAGE" >/dev/null
 # shellcheck disable=SC2046
-docker run -d --name "$PLAIN" --hostname localhost -e DS_DM_PASSWORD="$DM_PW" \
+docker run -d --name "$PLAIN" --hostname "$DS_HOST" -e DS_DM_PASSWORD="$DM_PW" \
     $(publish "$(p 3)" 3389) "$DS_IMAGE" >/dev/null
 
 in_ds() { local name="$1"; shift; docker exec -i "$name" "$@"; }
@@ -205,9 +209,9 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 7 \
 
 version="$(vendor_version "$MAIN")"
 cat > "$WORK/env" <<ENV
-export HOIKE_TEST_LDAP_URL="ldap://localhost:$(p 1)"
-export HOIKE_TEST_LDAPS_URL="ldaps://localhost:$(p 2)"
-export HOIKE_TEST_LDAP_PLAIN_URL="ldap://localhost:$(p 3)"
+export HOIKE_TEST_LDAP_URL="ldap://$DS_HOST:$(p 1)"
+export HOIKE_TEST_LDAPS_URL="ldaps://$DS_HOST:$(p 2)"
+export HOIKE_TEST_LDAP_PLAIN_URL="ldap://$DS_HOST:$(p 3)"
 export HOIKE_TEST_LDAP_SUFFIX="$SUFFIX"
 export HOIKE_TEST_LDAP_ADMIN_DN="cn=Directory Manager"
 export HOIKE_TEST_LDAP_ADMIN_PW="$DM_PW"
