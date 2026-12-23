@@ -641,6 +641,33 @@ issuer_cert = "/etc/hoike/issuer.der"
 # ca_cert = "/etc/hoike/crl-host-ca.pem"   # https only: the only CA trusted for the CRL host
 ```
 
+A CRL published in an LDAP directory is read the same way, from the RFC 4516
+URL a certificate's distribution point carries (build with `dogtag-sync`):
+
+```toml
+[ca.source]
+type = "crl"
+url = "ldaps://ldap.pki.example/cn=Example%20CA,o=pki?certificateRevocationList;binary"
+issuer_cert = "/etc/hoike/issuer.der"
+# ca_cert = "/etc/hoike/ldap-host-ca.pem"        # the only CA trusted for the directory
+# ldap_bind_dn = "uid=hoike,ou=services,o=pki"   # anonymous without it
+# ldap_bind_password_env = "HOIKE_CRL_LDAP_PASSWORD"   # a variable name, never the password
+# ldap_tls = "none"   # ldap:// only: stay in cleartext (default "starttls"); refused with a bind
+```
+
+- `ldaps://` is TLS from the start; `ldap://` upgrades with StartTLS before
+  anything is sent. The attribute is `certificateRevocationList` or
+  `authorityRevocationList`, with or without `;binary` (the default when the
+  URL names none); `deltaRevocationList` is refused. Scope and filter are taken
+  from the URL, base scope by default; at most 16 entries; referrals are not
+  followed.
+- The entry's `modifyTimestamp` is read first and the CRL only when it has
+  changed. Where the attribute holds several CRLs, the newest one that
+  verifies under `issuer_cert` is used.
+- The cache, the fallback while the directory is down, the refusal of an older
+  CRL, the metrics and the audit events below are the same as for HTTP.
+  `max_bytes` bounds what is kept: the LDAP client reads a whole answer first.
+
 - The fetched bytes go through the same checks as a file: issuer, signature,
   extensions and validity. Plain `http://` is acceptable for a CRL — it is
   signed. The URL is operator configuration, never taken from a request or a
@@ -1060,7 +1087,7 @@ are in [`docs/delivery-plans/`](docs/delivery-plans/README.md).
 | Signing | Delegated responder certificate, key-rotation monitoring | 0.2.0 | **Partly** | Five Linux client families validate EC and RSA delegated chains on pre-signed answers in CI; on live-signed answers, OpenSSL and Java with an EC chain only. Windows CryptoAPI, the client most sensitive to this, is untested. Rotation is not exercised against a real CA. Evidence: `crates/hoike-server/tests/e2e.rs`; `docs/interop-matrix.md`; CI: interop. | [#28](https://github.com/czinda/hoike/issues/28) |
 | Signing | `[crypto]` policy profiles | 0.3.1 | **No** | Enforced for signing and seal keys at `hoike check`, at startup and at each pass. Exercised by this project's tests only. Evidence: `crates/hoike-sign/tests/crypto_agility.rs`; `crates/hoike-sign/tests/signer_preflight.rs`; `crates/hoike-cli/tests/sign_materials.rs`. |  |
 | Signing | Response batching (`bucket_size`) | 0.2.0 | **No** | Library support only: no configuration key, and no published size curve. Evidence: `crates/hoike-sign/examples/bench_batching.rs`. | [#22](https://github.com/czinda/hoike/issues/22) |
-| Sources | CRL source: file or URL | 0.2.0 | **Partly** | Authenticates CRLs issued by OpenSSL and Bouncy Castle. Fetching by URL is unreleased and tested against a test HTTP server only: no real CA's CRL host, not over TLS. Evidence: `crates/hoike-sign/tests/crypto_agility.rs`; `crates/hoike-sign/tests/crl_fetch.rs`; CI: test; CI: pqc. | [#19](https://github.com/czinda/hoike/issues/19) |
+| Sources | CRL source: file or URL | 0.2.0 | **Partly** | Authenticates CRLs issued by OpenSSL and Bouncy Castle. Fetching by URL is unreleased. HTTP is tested against a test HTTP server only: no real CA's CRL host, not over TLS. LDAP is tested against 389 DS over LDAPS and StartTLS with CRLs the tests publish: no CA's own publisher, no directory other than 389 DS. Evidence: `crates/hoike-sign/tests/crypto_agility.rs`; `crates/hoike-sign/tests/crl_fetch.rs`; `crates/hoike-sign/tests/crl_ldap_live.rs`; `scripts/crl-ldap-lab.sh`; CI: test; CI: pqc; CI: dogtag-live (389 DS 2.5, 3.1). | [#19](https://github.com/czinda/hoike/issues/19) |
 | Sources | 389 DS retro changelog feed | 0.3.0 | **Partly** | Runs against 389 DS 2.5 and 3.1 in CI: incremental changes, deletions, a trimmed or broken changelog, a directory without the plugin, restart, TLS. The records are written by the tests in Dogtag's form; no Dogtag CA has been used. Scale beyond 2,500 records untested. Evidence: CI: dogtag-live (389 DS 2.5, 3.1); `crates/hoike-sign/tests/dogtag_live.rs`; `docs/qualification/389ds.md`. | [#24](https://github.com/czinda/hoike/issues/24) |
 | Sources | 389 DS `modifyTimestamp` feed | 0.3.0 | **Partly** | Runs against 389 DS 2.5 and 3.1 in CI: incremental changes, the same-second boundary, reconciliation of deletions, restart, TLS. Test-written Dogtag-form records; no Dogtag CA. Scale beyond 2,500 records untested. Evidence: CI: dogtag-live (389 DS 2.5, 3.1); `crates/hoike-sign/tests/dogtag_live.rs`; `docs/qualification/389ds.md`. | [#24](https://github.com/czinda/hoike/issues/24) |
 | Sources | 389 DS syncrepl (RFC 4533) feed | 0.2.0 | **Partly** | Runs against 389 DS 2.5 and 3.1 content synchronisation in CI. Needs the retro changelog to record `nsuniqueid:targetUniqueId`, and a bind without a size limit above 2,000 records. Test-written Dogtag-form records; no Dogtag CA. Evidence: CI: dogtag-live (389 DS 2.5, 3.1); `crates/hoike-sign/tests/dogtag_live.rs`; `docs/qualification/389ds.md`. | [#24](https://github.com/czinda/hoike/issues/24) |

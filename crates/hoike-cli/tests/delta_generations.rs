@@ -508,11 +508,21 @@ fn a_revocation_reaches_the_fleet_as_a_delta() {
         second,
         "the edge rebuilt the signer's bundle, byte for byte"
     );
-    assert_eq!(
-        fs::read(edge.delta()).unwrap(),
-        delta,
-        "the edge fetched the delta, not the bundle"
-    );
+    // A pulling node installs the generation first and keeps the delta file
+    // after, so the epoch can be seen a moment before the file is there.
+    let kept = {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match fs::read(edge.delta()) {
+                Ok(bytes) => break bytes,
+                Err(_) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(50))
+                }
+                Err(e) => panic!("the edge kept no delta: it fetched the bundle instead ({e})"),
+            }
+        }
+    };
+    assert_eq!(kept, delta, "the edge fetched the delta, not the bundle");
 
     // The same delta, carried by hand to a node that is not running.
     let out = carried.try_import(&signer.delta());

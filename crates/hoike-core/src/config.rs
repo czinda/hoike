@@ -860,9 +860,14 @@ impl CaConfig {
             fetch_timeout_secs,
             max_bytes,
             ca_cert,
+            ldap_bind_dn,
+            ldap_bind_password_env,
+            ldap_tls,
             ..
         }) = self.source.as_ref()
         {
+            let ldap_settings =
+                ldap_bind_dn.is_some() || ldap_bind_password_env.is_some() || ldap_tls.is_some();
             let fail = |what: String| {
                 Err(crate::error::CoreError::Config(format!(
                     "CA '{}': {what}",
@@ -876,10 +881,14 @@ impl CaConfig {
                         .into(),
                 ),
                 (Some(_), None) => {
-                    if fetch_timeout_secs.is_some() || max_bytes.is_some() || ca_cert.is_some() {
+                    if fetch_timeout_secs.is_some()
+                        || max_bytes.is_some()
+                        || ca_cert.is_some()
+                        || ldap_settings
+                    {
                         return fail(
-                            "fetch_timeout_secs, max_bytes and ca_cert apply to a crl source \
-                             with url, not path"
+                            "fetch_timeout_secs, max_bytes, ca_cert and the ldap_* settings \
+                             apply to a crl source with url, not path"
                                 .into(),
                         );
                     }
@@ -887,9 +896,59 @@ impl CaConfig {
                 }
                 (None, Some(url)) => {
                     let https = url.starts_with("https://");
+                    let ldaps = url.starts_with("ldaps://");
+                    let ldap = url.starts_with("ldap://");
+                    if *fetch_timeout_secs == Some(0) || *max_bytes == Some(0) {
+                        return fail("fetch_timeout_secs and max_bytes must be at least 1".into());
+                    }
+                    if ldap || ldaps {
+                        // The URL itself (DN, attribute, scope) is read by the
+                        // signer; `hoike check` reports what it finds.
+                        let cleartext = match ldap_tls.as_deref() {
+                            None | Some("starttls") => false,
+                            Some("none") => true,
+                            Some(other) => {
+                                return fail(format!(
+                                    "ldap_tls \"{other}\" is not one of: starttls, none"
+                                ));
+                            }
+                        };
+                        if ldaps && ldap_tls.is_some() {
+                            return fail(
+                                "ldap_tls applies to an ldap:// crl url; ldaps:// is always TLS"
+                                    .into(),
+                            );
+                        }
+                        if ldap_bind_dn.is_some() != ldap_bind_password_env.is_some() {
+                            return fail(
+                                "ldap_bind_dn and ldap_bind_password_env go together".into(),
+                            );
+                        }
+                        if cleartext && ldap_bind_dn.is_some() {
+                            return fail(
+                                "a bind password is never sent in cleartext: use ldaps://, \
+                                 leave ldap_tls at starttls, or bind anonymously"
+                                    .into(),
+                            );
+                        }
+                        if cleartext && ca_cert.is_some() {
+                            return fail(
+                                "ca_cert pins TLS trust; this crl url is set to ldap_tls = \
+                                 \"none\""
+                                    .into(),
+                            );
+                        }
+                        return Ok(());
+                    }
+                    if ldap_settings {
+                        return fail(
+                            "the ldap_* settings apply to an ldap:// or ldaps:// crl url".into(),
+                        );
+                    }
                     if !https && !url.starts_with("http://") {
                         return fail(format!(
-                            "crl url \"{url}\" must start with http:// or https://"
+                            "crl url \"{url}\" must start with http://, https://, ldap:// or \
+                             ldaps://"
                         ));
                     }
                     if ca_cert.is_some() && !https {
@@ -1069,17 +1128,29 @@ pub enum SourceConfig {
         /// A CRL file, PEM or DER, read on every pass. Exactly one of `path`
         /// and `url`.
         path: Option<PathBuf>,
-        /// An `http://` or `https://` URL the signer fetches the CRL from,
-        /// with a cache under `state_db/crl-cache/`.
+        /// A URL the signer fetches the CRL from, with a cache under
+        /// `state_db/crl-cache/`: `http://`, `https://`, or an RFC 4516
+        /// `ldap://` / `ldaps://` URL naming the entry and attribute that hold
+        /// the CRL in a directory (builds with `dogtag-sync`).
         url: Option<String>,
         issuer_cert: Option<PathBuf>,
         /// `url` only: total seconds allowed for one fetch (default 30).
         fetch_timeout_secs: Option<u64>,
         /// `url` only: largest CRL accepted, in bytes (default 256 MiB).
         max_bytes: Option<u64>,
-        /// `https` URLs only: the CA(s) the CRL host's certificate must chain
-        /// to, PEM or DER. Without it the public web roots are trusted.
+        /// `https`, `ldaps` and StartTLS `ldap` URLs: the CA(s) the host's
+        /// certificate must chain to, PEM or DER. Without it the public web
+        /// roots (https) or the platform's trust store (LDAP) are trusted.
         ca_cert: Option<PathBuf>,
+        /// LDAP URLs only: simple bind as this DN. Anonymous without it.
+        ldap_bind_dn: Option<String>,
+        /// LDAP URLs only: the *name* of the environment variable holding the
+        /// bind password. The password never appears in config.
+        ldap_bind_password_env: Option<String>,
+        /// `ldap://` URLs only: `"starttls"` (default) upgrades before
+        /// anything else is sent; `"none"` stays in cleartext and is refused
+        /// together with a bind.
+        ldap_tls: Option<String>,
     },
 
     /// RFC 4533 syncrepl against a Dogtag 389 DS certificate repository.

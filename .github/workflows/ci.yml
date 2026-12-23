@@ -526,6 +526,21 @@ jobs:
           # Thirteen tests; fail if any was skipped or filtered.
           test "$(grep -cE '^test [a-z0-9_]+ \.\.\. ok$' dogtag-live.txt)" -eq 13
           if grep -q 'SKIPPED' dogtag-live.txt; then exit 1; fi
+      - name: A CRL read from the live directory
+        env:
+          HOIKE_REQUIRE_389DS: "1"
+          CARGO_TERM_COLOR: never
+        run: |
+          cargo test -p hoike-sign --locked --features dogtag-sync --test crl_ldap_live -- --color never 2>&1 | tee crl-ldap-live.txt
+          test "${PIPESTATUS[0]}" -eq 0
+          # Six tests; fail if any was skipped or filtered.
+          test "$(grep -cE '^test [a-z0-9_]+ \.\.\. ok$' crl-ldap-live.txt)" -eq 6
+          if grep -q 'SKIPPED' crl-ldap-live.txt; then exit 1; fi
+      - name: A signer whose only source is a CRL in the directory
+        # Last: it stops and starts the directory.
+        run: |
+          cargo build --locked -p hoike-cli --features dogtag-sync
+          scripts/crl-ldap-lab.sh target/debug/hoike target/debug/ahu "$RUNNER_TEMP/crl-ldap"
       - name: Stop the directory lab
         if: always()
         run: scripts/389ds-lab.sh down "$RUNNER_TEMP/389ds"

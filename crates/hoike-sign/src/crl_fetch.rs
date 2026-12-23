@@ -19,6 +19,12 @@
 //! Plain `http://` is acceptable for a CRL: it is signed, and RFC 5280
 //! distribution points are normally HTTP. The URL is operator configuration,
 //! not request input.
+//!
+//! An `ldap://` or `ldaps://` URL reads the CRL from a directory instead
+//! (`crl_ldap`, feature `dogtag-sync`). Only the transport differs: the
+//! entry's `modifyTimestamp` stands in for the conditional GET, and an
+//! attribute holding several values offers several candidates, of which the
+//! newest that authenticates is taken.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -61,6 +67,20 @@ pub struct CrlFetchSettings {
     /// For `https` URLs: the only roots trusted, PEM (one or more) or DER.
     /// Without it the public web roots are trusted.
     pub tls_roots: Option<Vec<u8>>,
+    /// For `ldap://` and `ldaps://` URLs.
+    pub ldap: LdapOptions,
+}
+
+/// What an LDAP URL does not say: who to bind as and whether `ldap://` may
+/// stay in cleartext.
+#[derive(Debug, Clone, Default)]
+pub struct LdapOptions {
+    /// Simple bind as this DN; anonymous without it.
+    pub bind_dn: Option<String>,
+    /// The environment variable holding the bind password.
+    pub bind_password_env: Option<String>,
+    /// `ldap://` without StartTLS. Never with a bind.
+    pub cleartext: bool,
 }
 
 /// What the admin API, `hoike check` and the metrics report about a fetcher.
@@ -101,10 +121,12 @@ struct Cached {
     version: CrlVersion,
 }
 
-enum Fetched {
+pub(crate) enum Fetched {
     NotModified,
     Body {
-        bytes: Vec<u8>,
+        /// What the source offered: one CRL over HTTP, every value of the
+        /// attribute from a directory. Never empty.
+        candidates: Vec<Vec<u8>>,
         etag: Option<String>,
         last_modified: Option<String>,
     },
@@ -140,7 +162,7 @@ fn registry() -> &'static Mutex<BTreeMap<String, CrlFetchStatus>> {
 
 impl CrlUrlSource {
     pub fn new(settings: CrlFetchSettings) -> Result<Self> {
-        check_url(&settings.url)?;
+        check_settings(&settings)?;
         let status = CrlFetchStatus {
             url: settings.url.clone(),
             counts: FETCH_RESULTS.iter().map(|result| (*result, 0)).collect(),
@@ -301,33 +323,74 @@ impl CrlUrlSource {
                 return Some(e);
             }
         };
-        let (bytes, etag, last_modified) = match fetched {
+        let (candidates, etag, last_modified) = match fetched {
             Fetched::NotModified => {
                 self.record(state, now, "not_modified", None);
                 return None;
             }
             Fetched::Body {
-                bytes,
+                candidates,
                 etag,
                 last_modified,
-            } => (bytes, etag, last_modified),
+            } => (candidates, etag, last_modified),
         };
 
-        let sha256 = hex::encode(Sha256::digest(&bytes));
-        let accepted = CrlSource::from_bytes(bytes.clone())
-            .and_then(|crl| crl.with_issuer_certificate(&self.settings.issuer_cert))
-            .and_then(|crl| crl.snapshot(ca).map(|_| crl.version()));
-        let version = match accepted {
-            Ok(version) => version,
-            Err(e) => {
-                let problem = format!("fetched CRL refused: {e}");
-                tracing::warn!(target: "audit", event = "crl_fetch_rejected", ca = %label,
-                    url = %self.settings.url, sha256 = %sha256, reason = %e,
-                    "fetched CRL did not authenticate or is not valid now; not cached");
-                self.record(state, now, "rejected", Some(problem.clone()));
-                return Some(problem);
+        // The newest candidate that authenticates and is valid now. A
+        // directory attribute may hold the CRLs of several issuers, or an old
+        // CRL beside the current one; what does not verify is passed over.
+        let offered = candidates.len();
+        let mut best: Option<(Vec<u8>, CrlVersion)> = None;
+        let mut refusal: Option<(String, String)> = None;
+        for bytes in candidates {
+            let accepted = CrlSource::from_bytes(bytes.clone())
+                .and_then(|crl| crl.with_issuer_certificate(&self.settings.issuer_cert))
+                .and_then(|crl| crl.snapshot(ca).map(|_| crl.version()));
+            match accepted {
+                Ok(version) => {
+                    if best
+                        .as_ref()
+                        .is_none_or(|(_, held)| held.is_older_than(&version))
+                    {
+                        best = Some((bytes, version));
+                    }
+                }
+                Err(e) => {
+                    refusal.get_or_insert((hex::encode(Sha256::digest(&bytes)), e.to_string()));
+                }
             }
+        }
+        let Some((bytes, version)) = best else {
+            let (sha256, reason) = refusal.expect("a fetch returns at least one candidate");
+            let problem = if offered == 1 {
+                format!("fetched CRL refused: {reason}")
+            } else {
+                format!("none of the {offered} CRLs offered was accepted; the first: {reason}")
+            };
+            tracing::warn!(target: "audit", event = "crl_fetch_rejected", ca = %label,
+                url = %self.settings.url, sha256 = %sha256, reason = %reason, offered,
+                "fetched CRL did not authenticate or is not valid now; not cached");
+            self.record(state, now, "rejected", Some(problem.clone()));
+            return Some(problem);
         };
+        let sha256 = hex::encode(Sha256::digest(&bytes));
+        if let Some(cached) = state.cached.as_mut() {
+            if cached.meta.sha256 == sha256 {
+                // The source sent the CRL already held (no validator matched,
+                // or it offers none). Nothing new was accepted; remember the
+                // validators this answer came with.
+                if cached.meta.etag != etag || cached.meta.last_modified != last_modified {
+                    cached.meta.etag = etag;
+                    cached.meta.last_modified = last_modified;
+                    cached.meta.url = self.settings.url.clone();
+                    let (bytes, meta) = (cached.bytes.clone(), cached.meta.clone());
+                    if let Err(e) = self.store_cache(&bytes, &meta) {
+                        tracing::warn!(ca = %label, error = %e, "could not write the CRL cache");
+                    }
+                }
+                self.record(state, now, "not_modified", None);
+                return None;
+            }
+        }
         if let Some(cached) = &state.cached {
             if version.is_older_than(&cached.version) {
                 let problem = format!(
@@ -393,11 +456,65 @@ impl RevocationSource for CrlUrlSource {
 
 /// Fetch a CRL once with no cache: `hoike sign --crl-url`.
 pub fn fetch_once(settings: &CrlFetchSettings) -> std::result::Result<Vec<u8>, String> {
-    check_url(&settings.url).map_err(|e| e.to_string())?;
+    check_settings(settings).map_err(|e| e.to_string())?;
     match fetch(settings, None)? {
-        Fetched::Body { bytes, .. } => Ok(bytes),
+        Fetched::Body { mut candidates, .. } if candidates.len() == 1 => Ok(candidates.remove(0)),
+        Fetched::Body { candidates, .. } => Err(format!(
+            "the directory holds {} CRLs there; a source configured with issuer_cert picks \
+             the one that verifies, a single fetch cannot",
+            candidates.len()
+        )),
         Fetched::NotModified => Err("the server answered 304 to an unconditional request".into()),
     }
+}
+
+/// Whether `url` names a directory (`ldap://`, `ldaps://`).
+pub fn is_ldap_url(url: &str) -> bool {
+    let scheme = url.split("://").next().unwrap_or("").to_ascii_lowercase();
+    matches!(scheme.as_str(), "ldap" | "ldaps")
+}
+
+fn check_settings(settings: &CrlFetchSettings) -> Result<()> {
+    let ldap = &settings.ldap;
+    if !is_ldap_url(&settings.url) {
+        if ldap.bind_dn.is_some() || ldap.bind_password_env.is_some() || ldap.cleartext {
+            return Err(SignError::Config(
+                "the ldap_* settings apply to an ldap:// or ldaps:// CRL url".into(),
+            ));
+        }
+        return check_url(&settings.url);
+    }
+    let url = crate::crl_ldap::LdapCrlUrl::parse(&settings.url).map_err(SignError::Config)?;
+    if ldap.bind_dn.is_some() != ldap.bind_password_env.is_some() {
+        return Err(SignError::Config(
+            "ldap_bind_dn and ldap_bind_password_env go together".into(),
+        ));
+    }
+    if ldap.cleartext && url.implicit_tls {
+        return Err(SignError::Config(
+            "ldap_tls = \"none\" applies to an ldap:// url; ldaps:// is always TLS".into(),
+        ));
+    }
+    if ldap.cleartext && ldap.bind_dn.is_some() {
+        return Err(SignError::Config(
+            "a bind password is never sent in cleartext: use ldaps://, leave ldap_tls at \
+             starttls, or bind anonymously"
+                .into(),
+        ));
+    }
+    if ldap.cleartext && settings.tls_roots.is_some() {
+        return Err(SignError::Config(
+            "ca_cert pins TLS trust; this ldap:// url is set to ldap_tls = \"none\"".into(),
+        ));
+    }
+    if cfg!(not(feature = "dogtag-sync")) {
+        return Err(SignError::Config(format!(
+            "CRL url \"{}\": this build cannot read a directory (build with the dogtag-sync \
+             feature)",
+            settings.url
+        )));
+    }
+    Ok(())
 }
 
 fn check_url(url: &str) -> Result<()> {
@@ -405,7 +522,7 @@ fn check_url(url: &str) -> Result<()> {
         .map_err(|e| SignError::Config(format!("CRL url \"{url}\" is not a URL: {e}")))?;
     if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
         return Err(SignError::Config(format!(
-            "CRL url \"{url}\" must be an http:// or https:// URL"
+            "CRL url \"{url}\" must be an http://, https://, ldap:// or ldaps:// URL"
         )));
     }
     if !parsed.username().is_empty() || parsed.password().is_some() {
@@ -475,6 +592,12 @@ fn fetch(
     settings: &CrlFetchSettings,
     validators: Option<(Option<String>, Option<String>)>,
 ) -> std::result::Result<Fetched, String> {
+    if is_ldap_url(&settings.url) {
+        #[cfg(feature = "dogtag-sync")]
+        return crate::crl_ldap::fetch(settings, validators.and_then(|(_, modified)| modified));
+        #[cfg(not(feature = "dogtag-sync"))]
+        return Err("this build cannot read a directory (feature dogtag-sync)".into());
+    }
     let agent = agent(settings)?;
     let mut url = url::Url::parse(&settings.url).map_err(|e| e.to_string())?;
     let conditional = validators
@@ -516,7 +639,7 @@ fn fetch(
                     return Err("the server sent an empty CRL".into());
                 }
                 return Ok(Fetched::Body {
-                    bytes,
+                    candidates: vec![bytes],
                     etag,
                     last_modified,
                 });
