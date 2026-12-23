@@ -118,6 +118,16 @@ tracking = 17
 notes = "Off by default. Urgent passes only; one delta per generation, no chains; an edge rebuilds and admits the full bundle. Processes on loopback with a 300-certificate bundle."
 
 [[capability]]
+id = "signer.incremental-signing"
+area = "Bundles"
+title = "Incremental signing on scheduled passes (`incremental_signing`)"
+implemented = "main"
+qualified = "no"
+evidence = ["crates/hoike-sign/tests/incremental_signing.rs", "crates/hoike-sign/tests/signer_lease.rs", "crates/ahu/src/ops.rs (unit tests)"]
+tracking = 17
+notes = "Off by default. A pass keeps responses that still match the source and have half their validity left, and signs the rest; the bundle published is whole. Edges get at least half the validity, not all of it. One process, a list standing for the CA; not measured on a large CA or an HSM."
+
+[[capability]]
 id = "admission.anti-rollback"
 area = "Bundles"
 title = "Fail-closed admission, anti-rollback state, enclave import"

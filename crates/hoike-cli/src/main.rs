@@ -1402,6 +1402,8 @@ async fn run_signer_loop(
                 let gen_secs = gen_start.elapsed().as_secs_f64();
                 for s in &signed {
                     hoike_server::obs::record_signer_generation(&s.label, gen_secs);
+                    let (signed, kept) = s.signed_and_kept();
+                    hoike_server::obs::record_signer_certificates(&s.label, signed, kept);
                     // The completeness-downgrade audit event is emitted by
                     // orchestrate at the downgrade decision; the loop adds
                     // the operational log line and — like both admin sign
@@ -1417,6 +1419,8 @@ async fn run_signer_loop(
                         epoch = s.epoch,
                         bundle_id = %s.bundle_id,
                         entry_count = s.entry_count,
+                        signed,
+                        kept,
                         "produced bundle on schedule"
                     );
                 }

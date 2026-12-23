@@ -492,8 +492,8 @@ certificate the CRL has since released from hold — the next scheduled pass
 does both. It is `partial` if the generation before it was. The signer falls
 back to a whole generation when it holds no generation of its own to build
 on, when that one has under five minutes left, or when the responder
-certificate or algorithm changed. Scheduled and on-demand passes always sign
-whole generations.
+certificate or algorithm changed. Scheduled and on-demand passes sign whole
+generations unless `incremental_signing` is set (below).
 
 `hoike_bundle_delta_total{ca,result}` counts what a node did with each delta
 it saw (`applied`, `already_held`, `other_base`, `no_base`, `rejected`); audit
@@ -501,6 +501,64 @@ events `bundle_delta_materialized`, `bundle_delta_applied` and
 `bundle_delta_rejected`; the signer's `signer_generation` event carries
 `form` (`full` or `delta`), `bundle_bytes` and `delta_bytes`. The signer looks
 for new revocations every 300 seconds (`HOIKE_URGENT_POLL_SECS`).
+
+#### Incremental signing
+
+By default every scheduled and on-demand pass signs a response for every
+certificate. With `incremental_signing = true` on a `[[ca]]`, a pass keeps the
+responses of the generation the signer holds and signs only the rest:
+
+```toml
+[[ca]]
+label = "issuing-ca"
+incremental_signing = true     # default false
+batch_interval = 3600
+validity_secs = 86400
+```
+
+A certificate's responses are **kept** when the current generation has one for
+every form the certificate is served in, each says exactly what the source
+says now (good, or revoked at the same time for the same reason), and each has
+at least half of a new response's validity left. Everything else is **signed**:
+a status that changed, a certificate the generation does not have, a response
+in the second half of its validity. A certificate the source no longer lists
+is dropped. The result is an ordinary full bundle under a new epoch — edges
+admit and serve it like any other, and nothing on an edge changes.
+
+So that the work does not arrive all at once half a validity after a whole
+pass, each pass also signs the oldest responses it would otherwise keep, up to
+the share that renews everything once per half validity: with the settings
+above, one twelfth of the CA per hourly pass.
+
+What it costs and what it does not do:
+
+- **Outage tolerance is about half the validity, not all of it.** A generation
+  always has at least half of `validity_secs` ahead of it, and no more is
+  promised: with the defaults edges go on answering for at least about 12
+  hours after the signer stops, where whole passes give about 24. Raise
+  `validity_secs` if that matters more than the signing saved.
+- Each response is signed about twice as often as its validity strictly
+  requires. Against a whole pass every `batch_interval` that is still
+  `2 × batch_interval / validity_secs` of the signatures — a twelfth with the
+  defaults.
+- `batch_interval` must be under half of `validity_secs`; the configuration is
+  refused otherwise.
+- The signer signs a **whole** generation when it holds none of its own to
+  build on, when that one was signed by another key, responder certificate or
+  algorithm (one of its responses is verified against the signing key before
+  anything is kept), when a signer has just taken the lease, and when nothing
+  would be kept.
+- The source is still read in full and the whole bundle is still written and
+  transferred: this saves signatures, which is HSM time, not I/O. No delta
+  file is written for a scheduled pass.
+- Kept responses were checked against the source's current statuses, not
+  re-verified one by one against the signing key.
+
+`hoike_signer_certificates_total{ca,how}` counts certificates `signed` and
+`kept` by scheduled and on-demand passes, and the `signer_generation` audit
+event carries `signed` and `kept`. Tested in one process with a list standing
+for the CA (`crates/hoike-sign/tests/incremental_signing.rs`); not measured on
+a large CA or an HSM.
 
 #### Bundle distribution over gossip (pull-on-announce)
 
@@ -1079,6 +1137,7 @@ are in [`docs/delivery-plans/`](docs/delivery-plans/README.md).
 | Bundles | CMS seal, ML-DSA-44/65/87 and RSA | 0.3.2 | **Partly** | File keys only; no seal key on a PKCS#11 token. Evidence: testdata/wire-profile-0.1/ (seals made by OpenSSL); CI: pqc. | [#30](https://github.com/czinda/hoike/issues/30) |
 | Bundles | Delta bundles: `ahu apply`, `ahu diff` | 0.2.0 | **No** | Offline tooling. The server never serves a delta; see Delta generations for the ones it produces and applies. Evidence: crates/ahu/src/ops.rs (unit tests). | [#17](https://github.com/czinda/hoike/issues/17) |
 | Bundles | Delta generations on urgent revocation (`urgent_revocation = "delta"`) | main | **No** | Off by default. Urgent passes only; one delta per generation, no chains; an edge rebuilds and admits the full bundle. Processes on loopback with a 300-certificate bundle. Evidence: `crates/hoike-cli/tests/delta_generations.rs`; `crates/hoike-core/tests/installation.rs`; crates/ahu/src/ops.rs (unit tests). | [#17](https://github.com/czinda/hoike/issues/17) |
+| Bundles | Incremental signing on scheduled passes (`incremental_signing`) | main | **No** | Off by default. A pass keeps responses that still match the source and have half their validity left, and signs the rest; the bundle published is whole. Edges get at least half the validity, not all of it. One process, a list standing for the CA; not measured on a large CA or an HSM. Evidence: `crates/hoike-sign/tests/incremental_signing.rs`; `crates/hoike-sign/tests/signer_lease.rs`; crates/ahu/src/ops.rs (unit tests). | [#17](https://github.com/czinda/hoike/issues/17) |
 | Bundles | Fail-closed admission, anti-rollback state, enclave import | 0.2.0 | **Partly** | The process is killed at every step of an installation, and every state a power cut could leave under a strict POSIX model is checked. No run on a real block layer; the signer's write path and the SQL mirror are not covered. Evidence: `crates/hoike-core/tests/anti_rollback.rs`; `crates/hoike-core/tests/installation.rs`; `crates/hoike-cli/tests/crash_points.rs`; `crates/hoike-cli/tests/power_loss.rs`; `docs/qualification/durability.md`; CI: enclave; CI: platform; CI: durability. | [#27](https://github.com/czinda/hoike/issues/27) |
 | Signing | File keys: ECDSA P-256/P-384/P-521, RSA PKCS#1 and PSS | 0.3.1 | **Partly** | OpenSSL verifies every algorithm. P-256 alone since 0.2.0. Evidence: `crates/hoike-sign/tests/crypto_agility.rs`; CI: test. |  |
 | Signing | File keys: ML-DSA-44/65/87 | 0.2.0 | **Partly** | Responses verified by OpenSSL 3.5, Bouncy Castle 1.87, Go 1.27 and Python cryptography 51, from response files. Not NSS, GnuTLS, a Dogtag ML-DSA CA or any client over HTTP. Key files in OpenSSL's default encoding load from 0.3.2, not in 0.3.1 or earlier. Evidence: `crates/hoike-sign/tests/crypto_agility.rs`; `docs/qualification/pqc-verifiers.md`; CI: pqc. | [#29](https://github.com/czinda/hoike/issues/29) |
@@ -1107,7 +1166,7 @@ are in [`docs/delivery-plans/`](docs/delivery-plans/README.md).
 | Delivery | RPM spec | 0.3.0 | **No** | Targets RHEL 10 and later; RHEL 9 is not supported. Never built or installed. | [#15](https://github.com/czinda/hoike/issues/15) |
 | Delivery | NIAP, FIPS 140-3, STIG | — | **No** | Engineering self-assessments. hoike holds no certification or validation. Evidence: docs/security-target/ (self-assessment); `docs/niap-ppca-gap-matrix.md`. | [#33](https://github.com/czinda/hoike/issues/33) |
 
-37 capabilities: 2 qualified, 22 partly, 13 not.
+38 capabilities: 2 qualified, 22 partly, 14 not.
 
 <!-- status:end -->
 
@@ -1183,8 +1242,9 @@ changes, regression evidence, migration requirements, and remaining release gate
   directory restored from backup are untested.
 - **Delta generations are for urgent revocation only** — a signer with
   `urgent_revocation = "delta"` produces a delta beside the full bundle when a
-  revocation appears between passes; scheduled and on-demand passes do not,
-  and `hoike sign` has no `--delta`. Each delta applies to the one generation
+  revocation appears between passes; scheduled and on-demand passes do not
+  (with `incremental_signing` they sign less, but still publish a whole
+  bundle), and `hoike sign` has no `--delta` and no incremental mode. Each delta applies to the one generation
   before it: there are no chains, and a node that missed a generation needs
   the full bundle. A delta generation expires with the generation it was built
   on. The source is still read in full on every poll

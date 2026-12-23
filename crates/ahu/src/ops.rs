@@ -316,7 +316,8 @@ pub const EXT_TARGET_MANIFEST: &str = "ahu.delta.target-manifest";
 /// Manifest extension of a delta: the seal over that manifest.
 pub const EXT_TARGET_SEAL: &str = "ahu.delta.target-seal";
 
-type RecordKey = ([u8; 32], u16);
+/// What names a record in a bundle: its entry key and discriminator.
+pub type RecordKey = ([u8; 32], u16);
 
 fn scope_identities(
     manifest: &crate::Manifest,
@@ -402,6 +403,121 @@ pub fn overlay<F>(base: &Bundle, patch: &Bundle, seal_fn: F) -> Result<Vec<u8>>
 where
     F: FnOnce(&[u8]) -> Result<Vec<u8>>,
 {
+    check_same_responder_and_newer(base, patch)?;
+    let (b, p) = (&base.manifest.window, &patch.manifest.window);
+    if p.produced_at >= b.next_update_min {
+        return Err(AhuError::InvalidOperation(
+            "the base's responses are no longer valid".into(),
+        ));
+    }
+
+    let mut records = records_of(base)?;
+    records.extend(records_of(patch)?);
+
+    let mut manifest = patch.manifest.clone();
+    manifest.window = crate::Window {
+        produced_at: p.produced_at.max(b.produced_at),
+        this_update_min: p.this_update_min.min(b.this_update_min),
+        next_update_min: p.next_update_min.min(b.next_update_min),
+        next_update_max: p.next_update_max.max(b.next_update_max),
+    };
+    let mut builder = BundleBuilder::new(manifest);
+    for ((entry_key, discriminator), (flags, data)) in records {
+        builder.add_record(entry_key, discriminator, flags, data.to_vec());
+    }
+    builder.build(seal_fn)
+}
+
+/// The validity of the records [`carry_forward`] keeps, as their producer
+/// read it from the responses themselves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeptValidity {
+    /// Earliest `thisUpdate` among them.
+    pub this_update_min: u64,
+    /// Earliest `nextUpdate` among them.
+    pub next_update_min: u64,
+    /// Latest `nextUpdate` among them.
+    pub next_update_max: u64,
+}
+
+/// Build the full bundle that holds the records of `base` named in `keep`
+/// and every record of `patch`: the next generation of a CA when only some
+/// of its responses were signed again. A record of `base` not in `keep` is
+/// dropped; one that `patch` also carries is replaced.
+///
+/// `patch` is the newer generation and its manifest becomes the result's.
+/// The validity window covers both parts: `kept` is the validity of the
+/// records kept, which this crate cannot read (it does not parse OCSP) and
+/// the caller therefore states. The latest revocation time on record is the
+/// later of the two bundles'.
+///
+/// The caller authenticates both inputs and decides which records are still
+/// right to serve; `seal_fn` seals the result.
+pub fn carry_forward<F>(
+    base: &Bundle,
+    patch: &Bundle,
+    keep: &std::collections::BTreeSet<RecordKey>,
+    kept: KeptValidity,
+    seal_fn: F,
+) -> Result<Vec<u8>>
+where
+    F: FnOnce(&[u8]) -> Result<Vec<u8>>,
+{
+    check_same_responder_and_newer(base, patch)?;
+    let p = &patch.manifest.window;
+    let mut records = records_of(base)?;
+    records.retain(|key, _| keep.contains(key));
+    if records.len() != keep.len() {
+        return Err(AhuError::InvalidOperation(
+            "a record to keep is not in the base".into(),
+        ));
+    }
+    let kept_any = !records.is_empty();
+    if kept_any
+        && (kept.next_update_min <= p.produced_at
+            || kept.this_update_min > p.produced_at
+            || kept.next_update_max < kept.next_update_min)
+    {
+        return Err(AhuError::InvalidOperation(
+            "the records to keep are not valid at the new generation's time".into(),
+        ));
+    }
+    let signed_any = !patch.index.is_empty();
+    records.extend(records_of(patch)?);
+
+    let mut manifest = patch.manifest.clone();
+    manifest.window = match (kept_any, signed_any) {
+        (true, true) => crate::Window {
+            produced_at: p.produced_at,
+            this_update_min: p.this_update_min.min(kept.this_update_min),
+            next_update_min: p.next_update_min.min(kept.next_update_min),
+            next_update_max: p.next_update_max.max(kept.next_update_max),
+        },
+        (true, false) => crate::Window {
+            produced_at: p.produced_at,
+            this_update_min: kept.this_update_min,
+            next_update_min: kept.next_update_min,
+            next_update_max: kept.next_update_max,
+        },
+        (false, _) => p.clone(),
+    };
+    if let Some(newest) = base
+        .manifest
+        .newest_revocation()
+        .max(patch.manifest.newest_revocation())
+    {
+        manifest.set_newest_revocation(newest);
+    }
+    let mut builder = BundleBuilder::new(manifest);
+    for ((entry_key, discriminator), (flags, data)) in records {
+        builder.add_record(entry_key, discriminator, flags, data.to_vec());
+    }
+    builder.build(seal_fn)
+}
+
+/// What [`overlay`] and [`carry_forward`] both require of their inputs: two
+/// full bundles of one producer, CA and responder, the second the newer.
+fn check_same_responder_and_newer(base: &Bundle, patch: &Bundle) -> Result<()> {
     crate::verify_structure(base)?;
     crate::verify_structure(patch)?;
     if base.manifest.bundle_type != BundleType::Full
@@ -447,28 +563,7 @@ where
             "the newer bundle's epoch is not above the base's".into(),
         ));
     }
-    let (b, p) = (&base.manifest.window, &patch.manifest.window);
-    if p.produced_at >= b.next_update_min {
-        return Err(AhuError::InvalidOperation(
-            "the base's responses are no longer valid".into(),
-        ));
-    }
-
-    let mut records = records_of(base)?;
-    records.extend(records_of(patch)?);
-
-    let mut manifest = patch.manifest.clone();
-    manifest.window = crate::Window {
-        produced_at: p.produced_at.max(b.produced_at),
-        this_update_min: p.this_update_min.min(b.this_update_min),
-        next_update_min: p.next_update_min.min(b.next_update_min),
-        next_update_max: p.next_update_max.max(b.next_update_max),
-    };
-    let mut builder = BundleBuilder::new(manifest);
-    for ((entry_key, discriminator), (flags, data)) in records {
-        builder.add_record(entry_key, discriminator, flags, data.to_vec());
-    }
-    builder.build(seal_fn)
+    Ok(())
 }
 
 /// Build the delta that turns `base` into `target`: the records `target`
@@ -1042,6 +1137,76 @@ mod tests {
         reseal(&mut foreign);
         let err = build_delta(&base, &foreign, seal).unwrap_err();
         assert!(err.to_string().contains("same producer"), "{err}");
+    }
+
+    #[test]
+    fn carry_forward_keeps_what_it_is_told_to_and_drops_the_rest() {
+        let mut base = rich_bundle(4, b"old", &[1, 2, 3], &[(20, 21)]);
+        base.manifest.set_newest_revocation(70);
+        reseal(&mut base);
+        let mut patch = rich_bundle(5, b"new", &[2, 9], &[]);
+        patch.manifest.window.produced_at += 600;
+        patch.manifest.window.this_update_min += 600;
+        patch.manifest.window.next_update_min += 600;
+        patch.manifest.window.next_update_max += 600;
+        patch.manifest.set_newest_revocation(50);
+        reseal(&mut patch);
+
+        let records = |wanted: &[u8]| -> std::collections::BTreeSet<RecordKey> {
+            base.index
+                .iter()
+                .filter(|record| wanted.iter().any(|n| record.entry_key == key(*n)))
+                .map(|record| (record.entry_key, record.discriminator))
+                .collect()
+        };
+        let (b, p) = (base.manifest.window.clone(), patch.manifest.window.clone());
+        let kept = KeptValidity {
+            this_update_min: b.this_update_min,
+            next_update_min: b.next_update_min,
+            next_update_max: b.next_update_max,
+        };
+
+        // Keep 1 and the pair; 2 is replaced, 3 is dropped, 9 is new.
+        let keep = records(&[1, 20, 21]);
+        let merged =
+            Bundle::from_bytes(&carry_forward(&base, &patch, &keep, kept, seal).unwrap()).unwrap();
+        crate::verify_structure(&merged).unwrap();
+        assert_eq!(merged.manifest.ca_scopes[0].epoch, 5);
+        assert_eq!(merged.index.len(), keep.len() + patch.index.len());
+        for n in [1, 20, 21] {
+            assert_eq!(merged.lookup(&key(n)), base.lookup(&key(n)));
+        }
+        for n in [2, 9] {
+            assert_eq!(merged.lookup(&key(n)), patch.lookup(&key(n)));
+        }
+        assert_eq!(merged.lookup(&key(3)), None);
+        let w = &merged.manifest.window;
+        assert_eq!(w.produced_at, p.produced_at);
+        assert_eq!(w.this_update_min, b.this_update_min);
+        assert_eq!(w.next_update_min, b.next_update_min);
+        assert_eq!(w.next_update_max, p.next_update_max);
+        // The later of the two revocation times on record.
+        assert_eq!(merged.manifest.newest_revocation(), Some(70));
+
+        // Nothing kept: the result is the patch's records under its window.
+        let none = std::collections::BTreeSet::new();
+        let alone =
+            Bundle::from_bytes(&carry_forward(&base, &patch, &none, kept, seal).unwrap()).unwrap();
+        assert_eq!(alone.index.len(), patch.index.len());
+        assert_eq!(alone.manifest.window, p);
+
+        // A record that is not in the base cannot be kept.
+        let mut missing = keep.clone();
+        missing.insert((key(99), 0));
+        assert!(carry_forward(&base, &patch, &missing, kept, seal).is_err());
+        // Nor records that are not valid when the new generation is made.
+        let expired = KeptValidity {
+            next_update_min: p.produced_at,
+            ..kept
+        };
+        assert!(carry_forward(&base, &patch, &keep, expired, seal).is_err());
+        // Nor across epochs that do not rise.
+        assert!(carry_forward(&patch, &base, &none, kept, seal).is_err());
     }
 
     #[test]
