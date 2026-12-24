@@ -38,6 +38,9 @@ tests that consume these files are `crates/ahu/tests/wire_profile.rs`.
 | `rsa-seal-cert.der` | `e92a6b65e53c54be650465a9bce7c804f3242558363edbe81cb2b1d5a1a84091` |
 | `ml-dsa-sealed.ahu` | `2462fbd62a1e893d8fca6b13d87a3c7e1179b064f2a5ea636f196ef8162b33db` |
 | `ml-dsa-seal-cert.der` | `03fa6a77a6b7f3604cbfeab0b7f072678782986963db4de33676d408d7d885dc` |
+| `delta-base.ahu` | `0bf879ef6286981a34c2b4a638fc038e27311ba7cafcc140b6c59d3a928def1b` |
+| `delta-target.ahu` | `6e5daa43a9149b2fb0f0bae415442fe68e21048c48ed7e9585ea6f7686dde681` |
+| `delta.ahu` | `ecb05074b271481e7850de865251344c17fabb86acc515e50eb89df125e7a13a` |
 
 `gen/` is the standalone generator (see below). Payloads in the `.ahu` files
 are documented opaque placeholder octets — the container serves bytes
@@ -227,6 +230,49 @@ $GEN assemble 5 s5.der testdata/wire-profile-0.1/ml-dsa-sealed.ahu
 bundle id `…<id>`; `gen assemble <id> <seal.der> <out.ahu>` wraps a seal made
 over them into the hand-assembled container. Then update the checksums here
 and in `crates/ahu/tests/wire_profile.rs`.
+
+## Delta vectors — a generation, the next, and the delta between them
+
+`delta-base.ahu`, `delta-target.ahu` and `delta.ahu` exercise a delta that
+names its target (format spec §4.1). All three are hand-assembled by the
+generator and sealed with the P-256 seal certificate above; scope, window,
+producer and `created_at` are those of `minimal-full.ahu`. Applying
+`delta.ahu` to `delta-base.ahu` gives `delta-target.ahu`, byte for byte.
+
+| Field | `delta-base.ahu` | `delta-target.ahu` | `delta.ahu` |
+|---|---|---|---|
+| Size | 1173 bytes | 1174 bytes | 2132 bytes |
+| bundle_id | `…000000000006` | `…000000000007` | `…000000000008` |
+| bundle_type | 0 (full) | 0 (full) | 1 (delta) |
+| epoch | 1 | 2 | 2 |
+| Manifest section | offset 64, length 275 | offset 64, length 275 | offset 64, length 1264 |
+| Manifest SHA-256 | `e2005a2df989c0eb95edb4dd79e7e77d0b5245064305961e6197b2f7368926bc` | `5a1c68035e4f9432ee9e05cc8ecc74400d23789c58a1905d5da1047a10c8f2c3` | `085dcfcd29fa206cb7f71935e3803490d66bccec20f65d846a41ffdf1100a04c` |
+| Seal section | offset 339, length 587 | offset 339, length 587 | offset 1328, length 588 |
+| Index section | offset 926, 3 records | offset 926, 3 records | offset 1916, 3 records |
+| Data section | offset 1070, length 103 | offset 1070, length 104 | offset 2060, length 72 |
+| continuity | `{3: 0}` | `{3: 0}` | `{1: base, 2: base, 3: 1}`, base = the SHA-256 of `delta-base.ahu`'s manifest |
+
+Entry keys are SHA-256 of the preimage; all discriminators are 0.
+
+| Preimage | Entry key | In the base | In the target | In the delta |
+|---|---|---|---|---|
+| `wire-profile-0.1/delta/kept` | `02dc05ea…8407698e` | `…/kept/good` | the same | not carried |
+| `wire-profile-0.1/delta/removed` | `1b827f15…9b36d7a1` | `…/removed/good` | absent | record 0: flags `0x0004` (`TOMBSTONE`), offset 0, length 0 |
+| `wire-profile-0.1/delta/replaced` | `8d4c5bc5…7631934f` | `…/replaced/good` | `…/replaced/revoked` | record 1: `…/replaced/revoked`, offset 0, length 39 |
+| `wire-profile-0.1/delta/added` | `dd6236f9…d1ee83e0` | absent | `…/added/good` | record 2: `…/added/good`, offset 39, length 33 |
+
+Payloads are the octets `wire-profile-0.1/delta/` followed by the suffix
+shown. The delta's manifest has key 13 (extensions), a map of two byte
+strings in deterministic CBOR key order — the shorter key first:
+
+| Extension | Value |
+|---|---|
+| `ahu.delta.target-seal` | the 587-octet seal section of `delta-target.ahu` |
+| `ahu.delta.target-manifest` | the 275-octet manifest section of `delta-target.ahu` |
+
+The delta's own bundle id is a fixed value. The format leaves a delta's
+identity to its producer, and the reference writer derives its own, so the
+writer is compared with this vector on everything but that field.
 
 ## Generation instructions
 

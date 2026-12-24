@@ -38,14 +38,47 @@ What was built instead:
   chain policy are not needed. A node that missed a generation takes the full
   bundle.
 
-Not built, and still open on the issue: deltas for scheduled passes,
-`changes_since` in the sources (the source is still read in full), spec test
-vectors for a delta (§8), any measurement on a large bundle or a real network.
+Not built in that cut: deltas for scheduled passes, `changes_since` in the
+sources (the source is still read in full), spec test vectors for a delta
+(§8), any measurement on a large bundle or a real network.
 
 Evidence: `crates/hoike-cli/tests/delta_generations.rs`,
 `crates/hoike-core/tests/installation.rs`
 (`a_running_responder_follows_a_delta_file`), `crates/hoike-core/src/install.rs`
 and `crates/ahu/src/ops.rs` unit tests.
+
+**Added 2026-12-23.** What that cut left open, and where it stands:
+
+- **Scheduled passes** — `incremental_signing` makes a scheduled or on-demand
+  pass sign only what changed and its share of renewals, and carry the rest
+  of the committed generation forward. The bundle it publishes is whole; a
+  running signer still writes a delta file for urgent passes only.
+- **A delta by hand** — `ahu delta BASE TARGET -o OUT` builds the delta
+  between two full bundles without a key, and `hoike sign --config PATH
+  --delta-out FILE` runs one signing pass from a signer's configuration and
+  writes the delta from the generation the node held. This is the
+  air-gapped path. The enclave job signs a second generation with one more
+  revocation and carries only the delta; the edge rebuilds the signer's
+  bundle byte for byte and serves the revocation from it, and an edge
+  holding another generation refuses the delta and is unchanged.
+- **Spec vectors** — `testdata/wire-profile-0.1/delta-base.ahu`,
+  `delta-target.ahu` and `delta.ahu` (spec §8, vectors 6 to 8), assembled
+  independently of the writer. They found the writer encoding manifest
+  extensions out of canonical order.
+
+With that the exit criterion below is met. The enclave job's delta comes from
+a pass run by hand, not from a running signer's urgent pass: nothing connects
+an enclave's signer to its edge.
+
+Still not built: delta chains (each delta is from the generation before it);
+`changes_since` in the sources; a delta published or announced for a
+scheduled pass; any measurement on a large bundle or a real network
+([#31](https://github.com/czinda/hoike/issues/31)).
+
+Evidence added: `crates/hoike-cli/tests/sign_pass.rs`,
+`crates/hoike-sign/tests/incremental_signing.rs`,
+`crates/ahu/tests/wire_profile.rs`, `scripts/enclave-smoke.sh` (CI job
+`enclave`).
 
 ## What exists
 

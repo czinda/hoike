@@ -304,8 +304,13 @@ impl Manifest {
         }
 
         if let Some(exts) = &self.extensions {
-            let ext_map: Vec<(Value, Value)> = exts
-                .iter()
+            // RFC 8949 §4.2.1: map keys in the bytewise order of their
+            // encodings. For text keys that is shorter first, then by
+            // content — not the order a producer happened to add them in.
+            let mut sorted: Vec<&(String, Value)> = exts.iter().collect();
+            sorted.sort_by(|a, b| (a.0.len(), a.0.as_bytes()).cmp(&(b.0.len(), b.0.as_bytes())));
+            let ext_map: Vec<(Value, Value)> = sorted
+                .into_iter()
                 .map(|(k, v)| (Value::Text(k.clone()), v.clone()))
                 .collect();
             root.push((Value::Integer(13.into()), Value::Map(ext_map)));
@@ -700,6 +705,30 @@ mod tests {
         assert_eq!(manifest.window, decoded.window);
         assert_eq!(manifest.integrity, decoded.integrity);
         assert_eq!(manifest.continuity, decoded.continuity);
+    }
+
+    #[test]
+    fn extensions_are_written_in_canonical_key_order() {
+        use ciborium::Value;
+        let mut manifest = sample_manifest();
+        // Added longest first: the encoding must not follow that order.
+        manifest.extensions = Some(vec![
+            ("ahu.delta.target-manifest".into(), Value::Bytes(vec![1])),
+            ("ahu.delta.target-seal".into(), Value::Bytes(vec![2])),
+            ("ahu.a".into(), Value::Bytes(vec![3])),
+        ]);
+        let cbor = manifest.to_cbor();
+        let position = |name: &str| {
+            cbor.windows(name.len())
+                .position(|w| w == name.as_bytes())
+                .unwrap()
+        };
+        assert!(position("ahu.a") < position("ahu.delta.target-seal"));
+        assert!(position("ahu.delta.target-seal") < position("ahu.delta.target-manifest"));
+
+        let mut reordered = manifest.clone();
+        reordered.extensions.as_mut().unwrap().reverse();
+        assert_eq!(cbor, reordered.to_cbor());
     }
 
     #[test]

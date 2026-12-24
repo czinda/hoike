@@ -559,7 +559,8 @@ extensions (key 13):
 
 Such a delta has `chain_length = 1`, and `base_manifest_digest` and
 `prev_manifest_digest` both name the base. Its `ca_scopes`, epoch and window
-are the target's.
+are the target's. The two extension keys are map keys like any other
+(§2.2): `ahu.delta.target-seal`, the shorter, is encoded first.
 
 A reader holding the base **materializes** the target:
 
@@ -579,7 +580,10 @@ The output is then admitted exactly as if it had arrived whole (§3). The
 extensions are not trusted: a delta that names a manifest its records do not
 produce fails step 4, and one that names a manifest the reader's trust policy
 does not accept fails admission. The delta's own seal is not what the reader
-relies on, and a reader MAY ignore it.
+relies on, and a reader MAY ignore it. A producer that holds no seal key —
+one building the delta from two bundles it was handed — MAY leave it empty
+(`seal_length = 0`); such a delta is of use only to a reader that
+materializes the target.
 
 Because the target is one bundle with one manifest digest whichever way it
 reached a node, a fleet fed partly by deltas and partly by full bundles holds
@@ -742,9 +746,17 @@ Golden wire vectors for the frozen 0.1 profile are committed under
 5. `ml-dsa-sealed.ahu` — the same shape, sealed `ml-dsa-87` with the SHA-512
    digest.
 
-Vectors 1 and 2 are hand-assembled independently of the reference writer and
-sealed with a recorded synthetic P-256 seal certificate. Vectors 3 to 5 use
-the same hand-assembled container around a seal made by OpenSSL
+6. `delta-base.ahu`, 7. `delta-target.ahu`, 8. `delta.ahu` — a generation
+   at epoch 1, the generation after it at epoch 2, and the delta that names
+   its target (§4.1) between them. Of the base's three records one is kept,
+   one replaced and one removed, and the target adds one; the delta holds the
+   replacement, the addition and a `TOMBSTONE`, and in its extensions the
+   target's manifest and seal. Applying vector 8 to vector 6 gives vector 7,
+   byte for byte.
+
+Vectors 1, 2 and 6 to 8 are hand-assembled independently of the reference
+writer and sealed with a recorded synthetic P-256 seal certificate. Vectors 3
+to 5 use the same hand-assembled container around a seal made by OpenSSL
 (`openssl cms -sign`), so the reader's RSA and ML-DSA verification is held
 to a second implementation's bytes. The fixture README publishes SHA-256
 checksums, decoded field values, and generation instructions. Because they
@@ -752,8 +764,13 @@ are immutable vectors, verification against them uses a fixed test time
 inside the recorded seal-certificate window; production clocks stay real.
 The consuming tests live in `crates/ahu/tests/wire_profile.rs`.
 
-Vectors still to be supplied: multi-CA with divergent epochs; delta with
-add, replace, and tombstone; rollback attempt (epoch below high-water);
+The delta vectors hold the reference implementation both ways: its reader
+must rebuild vector 7 from 6 and 8, and its writer, given 6 and 7, must
+produce vector 8's manifest (bundle id apart, which the format leaves to the
+producer), index and data.
+
+Vectors still to be supplied: multi-CA with divergent epochs; a delta chain
+(§4, without a named target); rollback attempt (epoch below high-water);
 fork attempt (mismatched `prev_manifest_digest`, or equal epoch with a
 different manifest digest); truncated data section.
 

@@ -55,6 +55,18 @@ enum Commands {
         /// Second bundle
         b: PathBuf,
     },
+    /// Build the delta that carries one generation to a holder of the one
+    /// before it. Needs no key: what the delta produces is the target
+    /// bundle itself, under the seal it already has
+    Delta {
+        /// The generation the destination holds (a full bundle)
+        base: PathBuf,
+        /// The generation to carry there (a full bundle, later epoch)
+        target: PathBuf,
+        /// Output path for the delta
+        #[arg(short, long)]
+        output: PathBuf,
+    },
     /// Apply delta bundles to a base, producing a materialized full bundle
     Apply {
         /// Base full bundle
@@ -100,6 +112,11 @@ fn main() {
             output,
         } => ahu_commands::extract(&file, &certid, output.as_deref()),
         Commands::Diff { a, b } => ahu_commands::diff(&a, &b),
+        Commands::Delta {
+            base,
+            target,
+            output,
+        } => ahu_commands::delta(&base, &target, &output),
         Commands::Apply {
             base,
             deltas,

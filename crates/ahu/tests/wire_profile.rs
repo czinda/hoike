@@ -30,6 +30,17 @@ const DUAL_ALGORITHM_SHA256: &str =
     "9803d3feffa6bdbaef12cdd1d0f5e41402bad7866f669e519242158e2a58ea23";
 const SEAL_CERT_SHA256: &str = "64ed217c144a554dd25c7ba0ee86c8968aee3426ba72c90c7b76df5b73d4ea32";
 
+/// Vectors 6 to 8: a generation, the one after it, and the delta between
+/// them (§4.1).
+const DELTA_BASE_SHA256: &str = "0bf879ef6286981a34c2b4a638fc038e27311ba7cafcc140b6c59d3a928def1b";
+const DELTA_TARGET_SHA256: &str =
+    "6e5daa43a9149b2fb0f0bae415442fe68e21048c48ed7e9585ea6f7686dde681";
+const DELTA_SHA256: &str = "ecb05074b271481e7850de865251344c17fabb86acc515e50eb89df125e7a13a";
+const DELTA_BASE_MANIFEST_SHA256: &str =
+    "e2005a2df989c0eb95edb4dd79e7e77d0b5245064305961e6197b2f7368926bc";
+const DELTA_TARGET_MANIFEST_SHA256: &str =
+    "5a1c68035e4f9432ee9e05cc8ecc74400d23789c58a1905d5da1047a10c8f2c3";
+
 /// Externally sealed vectors: (file, SHA-256, bundle id octet, seal
 /// certificate, seal algorithm, manifest digest, signer key).
 const SEALED_VECTORS: [(&str, &str, u8, &str, &str, &str, &str); 3] = [
@@ -166,9 +177,208 @@ fn dual_algorithm_pairs_follow_documented_order() {
     }
 }
 
+/// The three delta vectors, checked against their recorded checksums.
+fn delta_vectors() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    let (base, target, delta) = (
+        fixture("delta-base.ahu"),
+        fixture("delta-target.ahu"),
+        fixture("delta.ahu"),
+    );
+    assert_eq!(hex_sha256(&base), DELTA_BASE_SHA256);
+    assert_eq!(hex_sha256(&target), DELTA_TARGET_SHA256);
+    assert_eq!(hex_sha256(&delta), DELTA_SHA256);
+    (base, target, delta)
+}
+
+#[test]
+fn delta_vector_decodes_as_documented() {
+    use ahu::{BundleType, IndexFlags};
+
+    let (base_bytes, target_bytes, delta_bytes) = delta_vectors();
+    let base = ahu::Bundle::from_bytes(&base_bytes).unwrap();
+    let target = ahu::Bundle::from_bytes(&target_bytes).unwrap();
+    let delta = ahu::Bundle::from_bytes(&delta_bytes).unwrap();
+    for bundle in [&base, &target, &delta] {
+        ahu::verify_structure(bundle).unwrap();
+    }
+    assert_eq!(hex_sha256(&base.manifest_bytes), DELTA_BASE_MANIFEST_SHA256);
+    assert_eq!(
+        hex_sha256(&target.manifest_bytes),
+        DELTA_TARGET_MANIFEST_SHA256
+    );
+    assert_eq!(base.manifest.ca_scopes[0].epoch, 1);
+    assert_eq!(target.manifest.ca_scopes[0].epoch, 2);
+
+    // The delta is the target's generation, marked as a delta on the base.
+    assert_eq!(delta.manifest.bundle_type, BundleType::Delta);
+    assert_eq!(delta.manifest.ca_scopes[0].epoch, 2);
+    let base_digest = ahu::manifest_digest(&base.manifest_bytes);
+    assert_eq!(delta.manifest.continuity.chain_length, 1);
+    assert_eq!(
+        delta.manifest.continuity.base_manifest_digest,
+        Some(base_digest)
+    );
+    assert_eq!(
+        delta.manifest.continuity.prev_manifest_digest,
+        Some(base_digest)
+    );
+    let link = ahu::delta_link(&delta).unwrap().expect("names its target");
+    assert_eq!(link.base, base_digest);
+    assert_eq!(link.target, ahu::manifest_digest(&target.manifest_bytes));
+
+    // Three records in index order: the removal, the replacement, the
+    // addition. The record that did not change is not carried.
+    let removed = sha256_of(b"wire-profile-0.1/delta/removed");
+    let replaced = sha256_of(b"wire-profile-0.1/delta/replaced");
+    let added = sha256_of(b"wire-profile-0.1/delta/added");
+    let kept = sha256_of(b"wire-profile-0.1/delta/kept");
+    assert_eq!(delta.manifest.entry_count, 3);
+    assert_eq!(
+        delta.index.iter().map(|r| r.entry_key).collect::<Vec<_>>(),
+        vec![removed, replaced, added]
+    );
+    assert!(delta.index.iter().all(|r| r.entry_key != kept));
+    assert_eq!(delta.index[0].flags, IndexFlags::TOMBSTONE);
+    assert_eq!(
+        (delta.index[0].data_offset, delta.index[0].data_length),
+        (0, 0)
+    );
+    assert_eq!(
+        delta.entry_bytes(&delta.index[1]).unwrap(),
+        b"wire-profile-0.1/delta/replaced/revoked".as_slice()
+    );
+    assert_eq!(
+        delta.entry_bytes(&delta.index[2]).unwrap(),
+        b"wire-profile-0.1/delta/added/good".as_slice()
+    );
+
+    // The same from the bytes: flags of the first record at index +44..46.
+    let index_offset = u64::from_be_bytes(delta_bytes[32..40].try_into().unwrap()) as usize;
+    assert_eq!(
+        u16::from_be_bytes(
+            delta_bytes[index_offset + 44..index_offset + 46]
+                .try_into()
+                .unwrap()
+        ),
+        0x0004
+    );
+
+    // Extensions (manifest key 13) in deterministic CBOR key order: the
+    // shorter key first. Each carries the target's section verbatim.
+    let find = |needle: &[u8]| {
+        delta
+            .manifest_bytes
+            .windows(needle.len())
+            .position(|w| w == needle)
+            .unwrap()
+    };
+    assert!(find(b"ahu.delta.target-seal") < find(b"ahu.delta.target-manifest"));
+    let carried_manifest = find(&target.manifest_bytes);
+    let carried_seal = find(&target.seal_bytes);
+    assert!(carried_seal < carried_manifest);
+}
+
+#[test]
+fn delta_vector_materializes_the_target_byte_for_byte() {
+    let (base_bytes, target_bytes, delta_bytes) = delta_vectors();
+    let base = ahu::Bundle::from_bytes(&base_bytes).unwrap();
+    let delta = ahu::Bundle::from_bytes(&delta_bytes).unwrap();
+
+    // The reader, given another implementation's base and delta, rebuilds
+    // that implementation's target exactly — layout, manifest and seal.
+    assert_eq!(ahu::materialize(&base, &delta).unwrap(), target_bytes);
+
+    // Not on any other bundle: the target itself, or an unrelated one.
+    let target = ahu::Bundle::from_bytes(&target_bytes).unwrap();
+    assert!(ahu::materialize(&target, &delta).is_err());
+    let unrelated = ahu::Bundle::from_bytes(&fixture("minimal-full.ahu")).unwrap();
+    assert!(ahu::materialize(&unrelated, &delta).is_err());
+}
+
+#[test]
+fn the_writer_builds_the_delta_vector() {
+    let (base_bytes, target_bytes, delta_bytes) = delta_vectors();
+    let base = ahu::Bundle::from_bytes(&base_bytes).unwrap();
+    let target = ahu::Bundle::from_bytes(&target_bytes).unwrap();
+    let vector = ahu::Bundle::from_bytes(&delta_bytes).unwrap();
+
+    let built = ahu::build_delta(&base, &target, |_| Ok(vector.seal_bytes.clone())).unwrap();
+    let built = ahu::Bundle::from_bytes(&built).unwrap();
+
+    // Everything but the bundle id, which the format leaves to the producer:
+    // the same manifest octets, the same index and the same data.
+    assert_ne!(built.manifest.bundle_id, vector.manifest.bundle_id);
+    let mut manifest = built.manifest.clone();
+    manifest.bundle_id = vector.manifest.bundle_id;
+    assert_eq!(manifest.to_cbor(), vector.manifest_bytes);
+    assert_eq!(built.index, vector.index);
+    let payloads = |bundle: &ahu::Bundle| -> Vec<Vec<u8>> {
+        bundle
+            .index
+            .iter()
+            .filter(|r| !r.is_tombstone())
+            .map(|r| bundle.entry_bytes(r).unwrap().to_vec())
+            .collect()
+    };
+    assert_eq!(payloads(&built), payloads(&vector));
+    assert_eq!(ahu::materialize(&base, &built).unwrap(), target_bytes);
+}
+
+#[test]
+fn a_delta_that_does_not_produce_its_manifest_is_refused() {
+    let (base_bytes, _, delta_bytes) = delta_vectors();
+    let base = ahu::Bundle::from_bytes(&base_bytes).unwrap();
+    let vector = ahu::Bundle::from_bytes(&delta_bytes).unwrap();
+
+    // The vector's manifest and extensions around records that differ by
+    // one payload octet: well formed, and naming a target it does not make.
+    let mut builder = ahu::BundleBuilder::new(vector.manifest.clone());
+    for record in &vector.index {
+        if record.is_tombstone() {
+            builder.add_tombstone(record.entry_key, record.discriminator);
+        } else {
+            let mut payload = vector.entry_bytes(record).unwrap().to_vec();
+            if record.entry_key == sha256_of(b"wire-profile-0.1/delta/added") {
+                payload[0] ^= 1;
+            }
+            builder.add_record(
+                record.entry_key,
+                record.discriminator,
+                record.flags,
+                payload,
+            );
+        }
+    }
+    let forged = builder.build(|_| Ok(vector.seal_bytes.clone())).unwrap();
+    let forged = ahu::Bundle::from_bytes(&forged).unwrap();
+    ahu::verify_structure(&forged).unwrap();
+    assert!(ahu::materialize(&base, &forged).is_err());
+}
+
 #[cfg(feature = "seal-verify")]
 mod seal_verified {
     use super::*;
+
+    #[test]
+    fn the_materialized_target_carries_the_pinned_seal() {
+        let (base_bytes, _, delta_bytes) = delta_vectors();
+        let seal_cert = fixture("seal-cert.der");
+        let base = ahu::Bundle::from_bytes(&base_bytes).unwrap();
+        let delta = ahu::Bundle::from_bytes(&delta_bytes).unwrap();
+        let target = ahu::materialize(&base, &delta).unwrap();
+        let target = ahu::Bundle::from_bytes(&target).unwrap();
+        // What a reader admits is the target, under the target's own seal.
+        // The delta's seal verifies too, and nothing relies on it.
+        for bundle in [&base, &target, &delta] {
+            ahu::verify_seal_with_pins(
+                &bundle.manifest_bytes,
+                &bundle.seal_bytes,
+                std::slice::from_ref(&seal_cert),
+                FIXED_TEST_TIME,
+            )
+            .unwrap();
+        }
+    }
 
     #[test]
     fn independent_0_1_vectors_decode() {

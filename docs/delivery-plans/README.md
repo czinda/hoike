@@ -34,7 +34,7 @@ Each plan has a build path and a retire path. "L / S" is build / retire.
 
 | ID | Item | Plan | Issue | Size | Decision needed |
 |---|---|---|---|---|---|
-| C1 | Delta generations — **built for urgent revocation** (signer signs only what changed; edges rebuild the full bundle); not for scheduled passes, no `changes_since`, loopback tests only | [C1-delta-generations.md](C1-delta-generations.md) | [czinda/hoike#17](https://github.com/czinda/hoike/issues/17) | L / S | Decided: build |
+| C1 | Delta generations — **built** (an urgent revocation travels as a delta; scheduled passes sign only what changed; a delta between any two generations by hand, carried across the air gap in the enclave job; edges rebuild the full bundle); a running signer publishes none for scheduled passes, no chains, no `changes_since`, nothing at scale | [C1-delta-generations.md](C1-delta-generations.md) | [czinda/hoike#17](https://github.com/czinda/hoike/issues/17) | L / S | Decided: build |
 | C2 | Dogtag/RHCS REST source | [C2-dogtag-rest-source.md](C2-dogtag-rest-source.md) | [czinda/hoike#18](https://github.com/czinda/hoike/issues/18) | L / S | **Decision 3** |
 | C3 | CRL source by URL — **built** (decision 4: build) | [C3-crl-http-fetch.md](C3-crl-http-fetch.md) | [czinda/hoike#19](https://github.com/czinda/hoike/issues/19) | M | **Decision 4** |
 | C4 | Signer election and fencing — **built** (phase A: standby, detection, chaining; phase B: SQL lease that issues the epoch); unqualified on clustered databases | [C4-signer-election.md](C4-signer-election.md) | [czinda/hoike#20](https://github.com/czinda/hoike/issues/20) | S then L | **Decision 2** |

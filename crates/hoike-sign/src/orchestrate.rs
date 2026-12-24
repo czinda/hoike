@@ -287,16 +287,30 @@ pub fn crl_fetch_settings(
 /// (DogtagSync) are created here; stateless sources (CRL) are resolved fresh at
 /// signing time. Each DogtagSync CA also gets its issuance mirror store opened
 /// once and registered alongside the source.
+pub fn create_persistent_sources(
+    config: &Config,
+) -> std::result::Result<PersistentSources, String> {
+    create_persistent_sources_for(config, |_| true)
+}
+
+/// [`create_persistent_sources`] for the CAs `wanted` picks, for a caller
+/// that signs some of them (`hoike sign --config --ca`). A CA left out has
+/// no directory connection, mirror or cache opened for it, and a source of
+/// its that cannot be set up is not this caller's failure.
 #[allow(unused_mut)]
 #[allow(unused_variables)]
 // Without `dogtag-sync`, the match reduces to `_ => continue` (all arms diverge),
 // making the trailing inserts unreachable. They ARE reached when the feature is on.
 #[cfg_attr(not(feature = "dogtag-sync"), allow(unreachable_code))]
-pub fn create_persistent_sources(
+pub fn create_persistent_sources_for(
     config: &Config,
+    wanted: impl Fn(&CaConfig) -> bool,
 ) -> std::result::Result<PersistentSources, String> {
     let mut sources = PersistentSources::new();
     for ca_config in &config.ca {
+        if !wanted(ca_config) {
+            continue;
+        }
         let source_config = match &ca_config.source {
             Some(s) => s,
             None => continue,
@@ -1179,9 +1193,12 @@ pub fn revoked_serials_for_scope(
         .collect())
 }
 
-/// Sign one CA scope by label, resolving its source, and write the resulting
-/// `.ahu` to the configured bundle directory. Used by the on-demand admin API.
-pub fn sign_and_write_scope(
+/// One CA scope, signed and sealed from the shared sources, and not written
+/// anywhere: [`sign_and_write_scope`] up to the bundle file. For a caller
+/// that installs the generation itself, so that nothing it has not admitted
+/// reaches the bundle directory (`hoike sign --config`). Under a lease the
+/// generation is confirmed before it is returned, as it is before a write.
+pub fn sign_scope(
     config: &Config,
     persistent_sources: &PersistentSources,
     ca_config: &CaConfig,
@@ -1191,6 +1208,17 @@ pub fn sign_and_write_scope(
     let lease = persistent_sources.lease().map(Arc::as_ref);
     let signed = sign_ca_scope_under(config, ca_config, source, lease)?;
     confirm_with_lease(lease, ca_config, &signed)?;
+    Ok(signed)
+}
+
+/// Sign one CA scope by label, resolving its source, and write the resulting
+/// `.ahu` to the configured bundle directory. Used by the on-demand admin API.
+pub fn sign_and_write_scope(
+    config: &Config,
+    persistent_sources: &PersistentSources,
+    ca_config: &CaConfig,
+) -> std::result::Result<SignedScope, String> {
+    let signed = sign_scope(config, persistent_sources, ca_config)?;
     let path = write_bundle(config, &signed.label, &signed.bytes)?;
     info!(
         ca = signed.label,

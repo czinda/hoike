@@ -28,6 +28,19 @@ delete the lines; `hoike check` names them.
 
 ### Fixed
 
+- **Manifest extensions are written in canonical order.** A manifest with two
+  or more extensions was encoded in the order the producer added them, not
+  the key order deterministic CBOR requires (format spec §2.2). Only deltas
+  that name their target carry two, and none has been released; a delta
+  written by an earlier build of `main` still applies. Found by assembling
+  the delta test vectors independently of the writer.
+- **A server that could not take the state directory wrote to the audit
+  file.** `hoike serve` opened the audit file and recorded its start before
+  it took the state directory's lock, so a second server started on a node
+  by mistake appended to the chain the first was extending, and `hoike audit
+  verify` reported a break from there. The file is now opened after the
+  lock; a process refused the lock writes nothing. `audit_log_opened`
+  carries `command` (`serve` or `sign`).
 - **A miss is answered from the generation being served**
   ([#59](https://github.com/czinda/hoike/issues/59)). Whether a serial with no
   entry may be called `unknown` was decided by the CA's *configured*
@@ -173,6 +186,41 @@ delete the lines; `hoike check` names them.
   be given a PostgreSQL or MariaDB issuance mirror without naming the
   dependency's feature. `cargo build --features mirror-postgres` now works,
   for the mirror and for the signer lease.
+- **A delta between any two generations, and one signing pass on demand**
+  ([#17](https://github.com/czinda/hoike/issues/17)). `ahu delta BASE TARGET
+  -o OUT` builds the delta that carries one full bundle to a holder of an
+  earlier one. It needs no key: the delta names the target's manifest and
+  seal, and applying it gives back the target itself. `hoike sign --config
+  PATH [--ca LABEL] [--delta-out FILE]` runs one signing pass from a signer's
+  configuration and exits — the pass a running signer runs, with its
+  sources, epoch numbering and `incremental_signing` — installs the
+  generation as `hoike import` would, so one the node's own trust policy
+  refuses is a failed pass and never reaches the bundle directory, and with
+  `--delta-out` writes the delta from the generation held before. With
+  `[audit]` the pass is in the audit file (`signer_generation`,
+  `trigger = "command"`). Together the two commands carry a later generation
+  to an air-gapped edge as only what changed; the enclave job now does this.
+  A delta between two whole generations is larger than the bundle: the
+  saving needs `incremental_signing`, and passes less than half a response's
+  validity apart. The format spec gains delta test vectors
+  (`testdata/wire-profile-0.1/delta*.ahu`), assembled independently of the
+  writer, and says that a delta which names its target may carry no seal of
+  its own.
+- **Incremental signing on scheduled passes**
+  ([#17](https://github.com/czinda/hoike/issues/17)). Off by default;
+  `incremental_signing = true` on a `[[ca]]`. A pass keeps a certificate's
+  responses when they still state the source's status and have half their
+  validity left, signs the rest and the oldest kept up to the pass's share,
+  and publishes a whole bundle. Needs `batch_interval` under half of
+  `validity_secs`. A new signing key, responder certificate or algorithm
+  means a whole generation. New: `hoike_signer_certificates_total{ca,how}`,
+  and `signed` / `kept` on `signer_generation`.
+- **CRL source from a directory**
+  ([#76](https://github.com/czinda/hoike/issues/76)). A `[ca.source]` CRL
+  `url` may be `ldap://` or `ldaps://` (RFC 4516; builds with
+  `dogtag-sync`). StartTLS is the default on `ldap://`, a bind never goes
+  over cleartext, and the fetched CRL is cached and authenticated exactly as
+  one fetched over HTTP. Run against 389 DS in the `dogtag-live` job.
 - **Delta generations for urgent revocation**
   ([#17](https://github.com/czinda/hoike/issues/17)). Off by default.
   `urgent_revocation = "delta"` on a `[[ca]]` makes the off-cycle pass sign

@@ -172,7 +172,9 @@ supply-chain-audit:
 # sealed file across a simulated gap, install it offline with `hoike import`,
 # and serve from it with no admin plane, no metrics listener, no revocation
 # source, no forwarding and no gossip. Built at default features on purpose —
-# an enclave edge is the build with no management plane at all.
+# an enclave edge is the build with no management plane at all. A second
+# signing host, run one pass at a time with `hoike sign --config`, then sends
+# a later generation of a larger CA to a second edge as a delta.
 enclave-deployment:
   stage: test
   image: rust:1.97-slim
