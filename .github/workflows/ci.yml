@@ -650,7 +650,8 @@ jobs:
           apt-get update
           apt-get install -y --no-install-recommends \
             ca-certificates curl git build-essential cmake pkg-config \
-            openssl libssl-dev libsqlite3-dev clang libclang-dev python3-venv
+            openssl libssl-dev libsqlite3-dev clang libclang-dev python3-venv \
+            openjdk-21-jdk-headless
           openssl version
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@master
@@ -675,15 +676,14 @@ jobs:
       # The other ML-DSA implementations (tests/pqc/): Bouncy Castle issues the
       # CA, responder certificate and CRL and verifies; Go's crypto/mldsa and
       # Python cryptography verify. Versions are pinned here and recorded in
-      # docs/qualification/pqc-verifiers.md.
+      # docs/qualification/pqc-verifiers.md. The JDK is Debian's own, installed
+      # with the build dependencies above, so the job does not wait on a JDK
+      # distributor's download service; ML-DSA here is Bouncy Castle's, not the
+      # JDK's.
       - uses: actions/setup-go@v5
         with:
           go-version-file: tests/pqc/go/go.mod
           cache: false
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: "21"
       - name: Install Bouncy Castle and Python cryptography
         shell: bash
         run: |
