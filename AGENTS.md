@@ -269,7 +269,10 @@ cargo run --bin hoike -- query --url http://localhost:2560 --serial 0A --issuer-
   (`audit_log.rs::Sink::finish`); forwarding is systemd-journal-upload, not hoike code,
   and `scripts/audit-journal-lab.sh` (CI job `audit-journal`) runs it with the collector
   away for part of it. A new audit event needs nothing but the `audit` target; anything
-  that writes a line to the file must go through `Sink::finish`.
+  that writes a line to the file must go through `Sink::finish`. The file is opened
+  by `main.rs::open_audit_file` only, and only by a process that already holds the
+  state directory's writer lock (`hoike serve`, `hoike sign --config`) — the lock is
+  what makes it the file's one writer; `hoike import` does not open it.
 - **Fleet freshness**: every gossip node re-announces what it holds every
   `gossip.reannounce_secs` (`pull::announce_held`, with a URL only when it publishes).
   `hoike_server::fleet::node_freshness` is the one reduction of the generation table to
@@ -321,6 +324,39 @@ cargo run --bin hoike -- query --url http://localhost:2560 --serial 0A --issuer-
   only when the announced URL carries `#delta-from=<the held digest>` —
   `publish::offer_url` / `delta_url_for`; the gossip message format is unchanged)
   and `hoike import`. `tests/delta_generations.rs` runs it across processes.
+  A delta is also built by hand: `ahu delta BASE TARGET -o OUT`
+  (`ahu_commands::delta`) from two full bundles, keyless — the delta's own seal
+  is empty, nothing relies on it — and refused unless `materialize` gives the
+  target back byte for byte. `testdata/wire-profile-0.1/delta*.ahu` are
+  independent vectors of base, target and delta; `ahu/tests/wire_profile.rs`
+  holds reader and writer to them. Manifest extensions are written in
+  canonical CBOR key order (`Manifest::to_cbor` sorts them): never rely on
+  insertion order.
+- **One signing pass without a running signer**: `hoike sign --config PATH
+  [--ca LABEL] [--delta-out FILE]` (`main.rs::run_sign_pass`): writer lock,
+  `open_audit_file`, state validation, `preflight_signer_material`,
+  `create_persistent_sources_for` (the CAs being signed, no others), then
+  per CA `orchestrate::sign_scope` (the pass of `sign_and_write_scope`,
+  minus the write) and `hoike_core::install_bundle` (the installation
+  `hoike import` runs). It
+  adds no signing or admission rule and must not grow one; it refuses
+  standby and lease configurations and an edge. **Never commit a pass with
+  `ResponderState::load`**: a server's loader goes back to the committed
+  generation when the file on disk is refused and returns `Ok`, which here
+  would report a generation the node never took and give its epoch away
+  twice. Installing also keeps unadmitted bytes out of the bundle directory
+  and, with the sources built for the selected CAs only, makes `--ca`
+  independent of the other CAs. The delta's base is the
+  committed snapshot (`StateStore::active_bundle_path`), not the bundle
+  file; a `--delta-out` file must be absent or a delta, is removed once the
+  lock is held, and exists afterwards only as that pass's delta. The pass
+  emits `signer_generation` / `signer_generation_failed` with
+  `trigger = "command"`. `incremental_signing` applies, which is what makes
+  the delta small.
+  `scripts/enclave-smoke.sh` (CI job `enclave`) carries such a delta across
+  the air gap; `hoike-cli/tests/sign_pass.rs` covers both commands. The flag
+  form of `hoike sign` is a separate, older path that signs whole
+  generations.
 - **Incremental signing**: off by default; `[[ca]] incremental_signing = true`
   (needs `batch_interval` under half of `validity_secs`). In `sign_ca_scope_under`,
   so scheduled and on-demand passes both use it. `orchestrate::plan_carry_forward`
@@ -420,12 +456,14 @@ cargo run --bin hoike -- query --url http://localhost:2560 --serial 0A --issuer-
   Two processes on one host with SIGSTOP as the outage;
   no clustered or managed database, no database failover, no network partition.
 - **Incremental signing remainder**: saves signatures only — the source is read in
-  full and the whole bundle written and transferred each pass; no delta file for a
-  scheduled pass; `hoike sign` has no incremental mode; never with the ML-DSA demo
+  full and the whole bundle written each pass; a running signer writes no delta
+  file for a scheduled pass (`hoike sign --config --delta-out` and `ahu delta` do);
+  the flag form of `hoike sign` has no incremental mode; never with the ML-DSA demo
   keys (no public key at hand); kept responses are not verified one by one; edges get
   half the validity as outage tolerance; not measured on a large CA or an HSM.
-- **Delta remainder**: urgent passes only — scheduled and on-demand passes publish
-  whole bundles and `hoike sign` has no `--delta`; one delta per generation, no chains,
+- **Delta remainder**: a running signer publishes and announces a delta for urgent
+  passes only — scheduled and on-demand passes publish whole bundles, and a delta
+  built by hand is carried by hand; one delta per generation, no chains,
   no `max_chain`; `RevocationSource::changes_since` still has no caller (the source is
   read in full each poll); a delta generation expires with its base and does not drop
   released holds; nothing measured at scale or across hosts.

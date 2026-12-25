@@ -100,12 +100,12 @@ notes = "File keys only; no seal key on a PKCS#11 token."
 [[capability]]
 id = "ahu.delta-read"
 area = "Bundles"
-title = "Delta bundles: `ahu apply`, `ahu diff`"
+title = "Delta bundles: `ahu apply`, `ahu diff`, `ahu delta`"
 implemented = "0.2.0"
 qualified = "no"
-evidence = ["crates/ahu/src/ops.rs (unit tests)"]
-tracking = 17
-notes = "Offline tooling. The server never serves a delta; see Delta generations for the ones it produces and applies."
+evidence = ["crates/ahu/src/ops.rs (unit tests)", "crates/ahu/tests/wire_profile.rs", "crates/hoike-cli/tests/sign_pass.rs"]
+tracking = 55
+notes = "Offline tooling; `ahu delta` is unreleased. The server never serves a delta; see Delta generations for the ones it produces and applies. A delta that names its target is held to independent wire vectors; a delta chain is not."
 
 [[capability]]
 id = "signer.delta-generations"
@@ -113,9 +113,9 @@ area = "Bundles"
 title = "Delta generations on urgent revocation (`urgent_revocation = \"delta\"`)"
 implemented = "main"
 qualified = "no"
-evidence = ["crates/hoike-cli/tests/delta_generations.rs", "crates/hoike-core/tests/installation.rs", "crates/ahu/src/ops.rs (unit tests)"]
-tracking = 17
-notes = "Off by default. Urgent passes only; one delta per generation, no chains; an edge rebuilds and admits the full bundle. Processes on loopback with a 300-certificate bundle."
+evidence = ["crates/hoike-cli/tests/delta_generations.rs", "crates/hoike-cli/tests/sign_pass.rs", "crates/hoike-core/tests/installation.rs", "crates/ahu/tests/wire_profile.rs", "testdata/wire-profile-0.1/", "CI: enclave"]
+tracking = 31
+notes = "Off by default. A running signer writes a delta on an urgent pass only; `hoike sign --config --delta-out` and `ahu delta` build one between any two generations. One delta per generation, no chains; an edge rebuilds and admits the full bundle. Held to independent wire vectors, and carried across the air gap in the enclave job. Processes on loopback with bundles of a few hundred certificates."
 
 [[capability]]
 id = "signer.incremental-signing"
@@ -123,9 +123,9 @@ area = "Bundles"
 title = "Incremental signing on scheduled passes (`incremental_signing`)"
 implemented = "main"
 qualified = "no"
-evidence = ["crates/hoike-sign/tests/incremental_signing.rs", "crates/hoike-sign/tests/signer_lease.rs", "crates/ahu/src/ops.rs (unit tests)"]
-tracking = 17
-notes = "Off by default. A pass keeps responses that still match the source and have half their validity left, and signs the rest; the bundle published is whole. Edges get at least half the validity, not all of it. One process, a list standing for the CA; not measured on a large CA or an HSM."
+evidence = ["crates/hoike-sign/tests/incremental_signing.rs", "crates/hoike-sign/tests/signer_lease.rs", "crates/hoike-cli/tests/sign_pass.rs", "crates/ahu/src/ops.rs (unit tests)", "CI: enclave"]
+tracking = 31
+notes = "Off by default. A pass keeps responses that still match the source and have half their validity left, and signs the rest; the bundle published is whole. Edges get at least half the validity, not all of it. Also in a single pass run by `hoike sign --config`. A few hundred certificates; not measured on a large CA or an HSM."
 
 [[capability]]
 id = "admission.anti-rollback"

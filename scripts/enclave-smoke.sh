@@ -8,6 +8,9 @@
 # that test: a signer side that never talks to the edge, a one-way transfer of
 # a single sealed file, and an edge that installs it offline and serves from
 # it with no management plane, no revocation source, and no gossip.
+# A second signing host then sends a later generation to a second edge as a
+# delta — only the records that changed — and that edge rebuilds the
+# signer's bundle from it.
 #
 # Everything is generated inside a scratch directory — no committed fixtures,
 # no shared state with the demo — so the run proves the flow end to end from
@@ -18,7 +21,9 @@
 # Environment:
 #   HOIKE_BIN  path to the `hoike` binary   (default: target/release/hoike)
 #   AHU_BIN    path to the `ahu` binary     (default: target/release/ahu)
-#   PORT       edge listen port             (default: 12660)
+#   PORT       edge listen port             (default: 12660; PORT+1 is the
+#              second edge's, and PORT+2 is named in a signer configuration
+#              that never listens)
 
 set -euo pipefail
 
@@ -231,10 +236,213 @@ step "Edge: the installed bundle verifies against the pin"
 grep -q "Bundle authenticated" "$WORK/verify.log" || fail "verify did not authenticate the bundle"
 pass "$(grep -m1 'Bundle authenticated' "$WORK/verify.log")"
 
-step "No signing key material reached the enclave"
-if grep -rlE -- "-----BEGIN (EC |)PRIVATE KEY-----" "$EDGE" "$TRANSFER" 2>/dev/null | grep -q .; then
-    fail "private key material found on the enclave side"
+# ──────────────────────────────────────────────────────────────────
+# A later generation crosses as a delta.
+#
+# A second signing host and a second enclave edge, for a CA with a few
+# hundred revoked certificates. The signer is a configuration run one pass
+# at a time (`hoike sign --config`), never left running; with
+# `incremental_signing` its second pass signs the new revocation and its
+# share of renewals and keeps every other response as it was. So the delta
+# between the two generations is a fraction of the bundle, and that is all
+# that crosses. The edge rebuilds the signer's bundle from it byte for
+# byte and admits that bundle under its own seal, like any other.
+# ──────────────────────────────────────────────────────────────────
+SIGNER2="$WORK/signer2"
+TRANSFER2="$WORK/transfer2"
+EDGE2="$WORK/edge2"
+PORT2=$((PORT + 1))
+REVOKED=240
+mkdir -p "$SIGNER2/bundles" "$SIGNER2/state" "$TRANSFER2" "$EDGE2/bundles" "$EDGE2/state"
+
+# Revoke serial $1 in a CRL database of its own. The database is written
+# directly: a CRL needs serials, not certificates.
+revoke2() {
+    printf 'R\t350101000000Z\t%s\t%s\tunknown\t/CN=enclave-%s.example\n' \
+        "$(date -u +%y%m%d%H%M%SZ)" "$1" "$1" >> "$SIGNER2/crl-index.txt"
+}
+gencrl2() {
+    openssl ca -config "$SIGNER2/crl.cnf" -gencrl -out "$SIGNER2/crl.pem" -crlexts crl_ext 2>/dev/null
+}
+
+step "Signer: an offline signing host with $REVOKED revoked certificates"
+(
+    cd "$SIGNER2"
+    # An OCSP signing key on disk, distinct from the seal key: the same key
+    # must sign both generations for the second to keep the first's responses.
+    openssl ecparam -genkey -name prime256v1 -noout -out ocsp-sec1.pem 2>/dev/null
+    openssl pkcs8 -topk8 -nocrypt -in ocsp-sec1.pem -out ocsp-key.p8
+    rm ocsp-sec1.pem
+    : > crl-index.txt
+    echo 01 > crl-serial.txt
+    sed "s|$SIGNER|$SIGNER2|g" "$SIGNER/crl.cnf" \
+        | sed "s|$SIGNER2/ca-|$SIGNER/ca-|g" > crl.cnf
+)
+for i in $(seq 1 "$REVOKED"); do
+    revoke2 "$(printf '%04X' $((0x1000 + i)))"
+done
+gencrl2
+cat > "$SIGNER2/hoike.toml" <<EOF
+# An offline signing host: a signer's configuration, run one pass at a
+# time. \`hoike sign\` never opens the listener.
+[server]
+mode = "signer"
+listen = "127.0.0.1:$((PORT + 2))"
+
+[storage]
+bundle_dir = "$SIGNER2/bundles"
+state_db = "$SIGNER2/state"
+seal_signer_pins = ["$SIGNER/seal-cert.pem"]
+
+[[ca]]
+label = "enclave-ca"
+seal_key = "$SIGNER/seal-key.p8"
+seal_cert = "$SIGNER/seal-cert.pem"
+incremental_signing = true
+
+[ca.source]
+type = "crl"
+path = "$SIGNER2/crl.pem"
+issuer_cert = "$SIGNER/ca-cert.pem"
+
+[ca.signing_key]
+type = "file"
+path = "$SIGNER2/ocsp-key.p8"
+
+# A host that is never left running has no other record of what it signed.
+[audit]
+path = "$SIGNER2/audit.jsonl"
+EOF
+"$HOIKE_BIN" init-state --config "$SIGNER2/hoike.toml" >/dev/null
+"$HOIKE_BIN" sign --config "$SIGNER2/hoike.toml" > "$WORK/sign2-first.log" 2>&1 \
+    || { cat "$WORK/sign2-first.log"; fail "first signing pass"; }
+cp "$SIGNER2/bundles/enclave-ca.ahu" "$SIGNER2/generation-1.ahu"
+FULL_BYTES=$(wc -c < "$SIGNER2/generation-1.ahu" | tr -d ' ')
+pass "first generation: $(grep -o 'epoch [0-9]*, [0-9]* entries' "$WORK/sign2-first.log"), $FULL_BYTES bytes"
+
+step "Air gap: the full bundle crosses once"
+cp "$SIGNER2/generation-1.ahu" "$TRANSFER2/"
+cat > "$EDGE2/hoike.toml" <<EOF
+[server]
+mode = "edge"
+listen = "127.0.0.1:$PORT2"
+max_request = 8192
+
+[storage]
+bundle_dir = "$EDGE2/bundles"
+state_db = "$EDGE2/state"
+seal_signer_pins = ["$TRANSFER/seal-cert.pem"]
+
+[[ca]]
+label = "enclave-ca"
+nonce_policy = "ignore"
+completeness = "partial"
+EOF
+"$HOIKE_BIN" init-state --config "$EDGE2/hoike.toml" >/dev/null
+"$HOIKE_BIN" import --bundle "$TRANSFER2/generation-1.ahu" --ca enclave-ca \
+    --config "$EDGE2/hoike.toml" > "$WORK/import2.log" 2>&1 \
+    || { cat "$WORK/import2.log"; fail "offline import of the first generation"; }
+pass "edge holds the first generation"
+
+step "Signer: one more revocation, and only the delta is carried"
+revoke2 2001
+gencrl2
+"$HOIKE_BIN" sign --config "$SIGNER2/hoike.toml" --ca enclave-ca \
+    --delta-out "$SIGNER2/generation-2.delta.ahu" > "$WORK/sign2-second.log" 2>&1 \
+    || { cat "$WORK/sign2-second.log"; fail "second signing pass"; }
+KEPT=$(sed -n 's/.* signed, \([0-9]*\) kept.*/\1/p' "$WORK/sign2-second.log")
+[[ "${KEPT:-0}" -gt $((REVOKED / 2)) ]] \
+    || { cat "$WORK/sign2-second.log"; fail "the second pass kept ${KEPT:-no} responses; it signed the CA again"; }
+DELTA_BYTES=$(wc -c < "$SIGNER2/generation-2.delta.ahu" | tr -d ' ')
+NEXT_BYTES=$(wc -c < "$SIGNER2/bundles/enclave-ca.ahu" | tr -d ' ')
+[[ "$DELTA_BYTES" -lt $((NEXT_BYTES / 2)) ]] \
+    || fail "the delta ($DELTA_BYTES bytes) is not under half the bundle ($NEXT_BYTES bytes)"
+# The same delta from the two bundles alone, with no key and no state: what
+# a transfer station holding both files can do.
+"$AHU_BIN" delta "$SIGNER2/generation-1.ahu" "$SIGNER2/bundles/enclave-ca.ahu" \
+    -o "$WORK/station.delta.ahu" > "$WORK/ahu-delta.log" 2>&1 \
+    || { cat "$WORK/ahu-delta.log"; fail "ahu delta"; }
+cmp -s "$WORK/station.delta.ahu" "$SIGNER2/generation-2.delta.ahu" \
+    || fail "ahu delta and hoike sign --delta-out built different deltas"
+cp "$SIGNER2/generation-2.delta.ahu" "$TRANSFER2/"
+pass "$KEPT responses kept; delta $DELTA_BYTES bytes against a bundle of $NEXT_BYTES"
+
+# Both passes are in the signer's audit file, on one chain.
+"$HOIKE_BIN" audit verify "$SIGNER2/audit.jsonl" > "$WORK/audit-verify.log" 2>&1 \
+    || { cat "$WORK/audit-verify.log"; fail "the signer's audit file does not verify"; }
+PASSES=$(grep -c '"event":"signer_generation"' "$SIGNER2/audit.jsonl" || true)
+[[ "$PASSES" -eq 2 ]] \
+    || fail "the signer's audit file records $PASSES signing passes, not 2"
+pass "both passes are in the signer's audit file: $(grep -m1 '^head:' "$WORK/audit-verify.log")"
+
+step "Edge: installing the delta offline"
+"$HOIKE_BIN" import --bundle "$TRANSFER2/generation-2.delta.ahu" --ca enclave-ca \
+    --config "$EDGE2/hoike.toml" > "$WORK/import-delta.log" 2>&1 \
+    || { cat "$WORK/import-delta.log"; fail "offline import of the delta"; }
+grep -q "Applying the delta" "$WORK/import-delta.log" \
+    || { cat "$WORK/import-delta.log"; fail "the import did not treat the file as a delta"; }
+grep -q "seal authenticated against configured trust policy" "$WORK/import-delta.log" \
+    || { cat "$WORK/import-delta.log"; fail "the rebuilt bundle was not authenticated against the pin"; }
+# The test's own check, not something an enclave could do: what the edge
+# rebuilt is the file the signer holds.
+cmp -s "$EDGE2/bundles/enclave-ca.ahu" "$SIGNER2/bundles/enclave-ca.ahu" \
+    || fail "the edge's rebuilt bundle differs from the signer's"
+pass "rebuilt the signer's bundle byte for byte and admitted it under the pinned seal"
+
+# Offered again, the delta is recognized as already applied; offered to the
+# first edge, which holds another generation of this CA, it is turned away.
+"$HOIKE_BIN" import --bundle "$TRANSFER2/generation-2.delta.ahu" --ca enclave-ca \
+    --config "$EDGE2/hoike.toml" > "$WORK/import-delta-again.log" 2>&1 \
+    || { cat "$WORK/import-delta-again.log"; fail "re-importing an applied delta failed"; }
+grep -q "Nothing to do" "$WORK/import-delta-again.log" \
+    || { cat "$WORK/import-delta-again.log"; fail "an applied delta was not recognized"; }
+kill "$SERVE_PID" 2>/dev/null || true
+wait "$SERVE_PID" 2>/dev/null || true
+SERVE_PID=""
+if "$HOIKE_BIN" import --bundle "$TRANSFER2/generation-2.delta.ahu" --ca enclave-ca \
+        --config "$EDGE/hoike.toml" > "$WORK/delta-other-base.log" 2>&1; then
+    cat "$WORK/delta-other-base.log"
+    fail "a delta was installed on a generation it does not apply to"
 fi
+cmp -s "$EDGE/bundles/enclave-ca.ahu" "$TRANSFER/enclave-epoch1.ahu" \
+    || fail "a refused delta changed the bundle it was offered to"
+pass "an applied delta is a no-op; one for another generation is refused and changes nothing"
+
+step "Edge: serving the generation the delta carried"
+"$HOIKE_BIN" serve --config "$EDGE2/hoike.toml" > "$WORK/serve2.log" 2>&1 &
+SERVE_PID=$!
+query2() {
+    "$HOIKE_BIN" query --url "http://127.0.0.1:$PORT2" --issuer "$TRANSFER/ca-cert.pem" "$@"
+}
+for _ in $(seq 1 40); do
+    if query2 --serial 1001 >/dev/null 2>&1; then
+        break
+    fi
+    sleep 0.25
+done
+kill -0 "$SERVE_PID" 2>/dev/null || { cat "$WORK/serve2.log"; fail "the second edge exited at startup"; }
+query2 --serial 2001 > "$WORK/q-new.log" 2>&1 || true
+grep -q "Status: REVOKED" "$WORK/q-new.log" \
+    || { cat "$WORK/q-new.log"; fail "serial 2001 not REVOKED after the delta"; }
+pass "serial 2001 → REVOKED (carried by the delta)"
+query2 --serial 10F0 > "$WORK/q-kept.log" 2>&1 || true
+grep -q "Status: REVOKED" "$WORK/q-kept.log" \
+    || { cat "$WORK/q-kept.log"; fail "serial 10F0 lost its status"; }
+pass "serial 10F0 → REVOKED (a response kept from the first generation)"
+
+step "No signing key material reached the enclave"
+# grep's own status, not a pipeline's: 0 is a file with a key in it, 1 is
+# none, and anything else is a search that did not look everywhere. (An
+# empty alternative, "(EC |)", is such an error to BSD grep: with its
+# message discarded, this step used to pass on macOS without searching.)
+SCAN=0
+LEAKED=$(grep -rlE -- "-----BEGIN ([A-Z]+ )*PRIVATE KEY-----" \
+    "$EDGE" "$TRANSFER" "$EDGE2" "$TRANSFER2" 2>&1) || SCAN=$?
+case "$SCAN" in
+    1) ;;
+    0) printf '%s\n' "$LEAKED"; fail "private key material found on the enclave side" ;;
+    *) printf '%s\n' "$LEAKED"; fail "the enclave directories could not be searched for key material" ;;
+esac
 pass "edge and transfer directories hold no private keys"
 
 printf '\nEnclave smoke test passed. Work directory: %s\n' "$WORK"

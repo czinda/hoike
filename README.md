@@ -155,7 +155,9 @@ The air-gapped deployment path has its own end-to-end test, run by both
 pipelines and by hand. It generates a CA, signs a sealed bundle, carries one
 file across a simulated gap, installs it with `hoike import`, serves from it
 and queries it — with no admin plane, no metrics listener, no revocation
-source and no gossip:
+source and no gossip. A second signing host, run one pass at a time, then
+sends a later generation of a larger CA across as a delta, and a second edge
+rebuilds the signer's bundle from it:
 
 ```bash
 cargo build --release --bin hoike --bin ahu
@@ -260,8 +262,26 @@ backup and restore, and what to do when an alert fires — is
 | `hoike init-state --config PATH` | Explicitly initialize a fresh state directory (refuses existing state) |
 | `hoike check --config PATH` | Read-only config and bundle trust checks; report cert expiry |
 | `hoike sign --ca LABEL --crl FILE [OPTIONS]` | Produce a signed ahu bundle from a CRL |
+| `hoike sign --config PATH [--ca LABEL] [--delta-out FILE]` | Run one signing pass from a signer's configuration and exit: the pass a running signer runs, for a signing host that is not left running. `--delta-out` also writes the delta from the generation held before |
 | `hoike import --bundle PATH --ca LABEL --config PATH` | Offline authenticated installation into the selected CA destination (fails while a server holds the writer lock) |
 | `hoike query --url URL [--cert FILE] --issuer FILE` | Query a running OCSP responder |
+
+**`hoike sign --config`** takes its sources, keys and settings from the
+configuration and numbers the generation from the state directory, as a
+running signer does; `incremental_signing` applies as it does there. It then
+installs the generation the way `hoike import` installs a bundle,
+authenticated against the node's own trust policy — so the signer must pin
+its own seal certificate, and a generation the node refuses is a failed pass
+that leaves the bundle directory and the state as they were. With `--ca` it
+signs that CA and depends on no other. With `[audit]` the pass is recorded in
+the audit file (`signer_generation`, `trigger = "command"`). The pass
+replaces the file `--delta-out` names: it does not start if something other
+than a delta is there, and it removes the file as soon as it holds the state
+directory, so afterwards the file is that pass's delta or it is not there.
+The command holds the state directory's writer lock, so it fails while `hoike
+serve` is running there, and it refuses a configuration with `signer.standby`
+or `[signer.lease]`. The options below belong to the other form and cannot be
+combined with it.
 
 **`hoike sign` options:**
 - `--signing-key PATH`: PKCS#8 PEM or DER signing key file (mutually exclusive with `--demo-key`)
@@ -312,6 +332,7 @@ distinct ephemeral seal pair for testing only. See
 | `ahu verify FILE --structure-only` | Check structure and digests without authenticating the bundle |
 | `ahu extract FILE --certid HEX` | Extract a single response by entry key |
 | `ahu diff A B` | Show differences between two generations |
+| `ahu delta BASE TARGET -o OUT` | Build the delta that carries the full bundle `TARGET` to a holder of the earlier `BASE`. Needs no key: the delta names the target's manifest and seal, and applying it gives back `TARGET` itself |
 | `ahu apply BASE DELTAS... -o OUT` | Apply delta bundles to a base, producing a materialized full bundle. A single delta that names its target gives back the producer's sealed bundle; otherwise `--seal-key`/`--seal-cert`/`--seal-alg` with `--input-signer-pin` seal the output |
 
 Verification requires an explicit mode. Bare `ahu verify FILE` fails; it does not
@@ -482,6 +503,17 @@ edge. A delta reaches a node three ways:
 - **`hoike import --bundle <label>.delta.ahu`** on a stopped node.
   `ahu apply BASE DELTA -o OUT` rebuilds the bundle without installing it.
 
+A delta does not have to come from an urgent pass. `ahu delta BASE TARGET -o
+OUT` builds one from any two generations of a CA, wherever both files are; it
+needs no key, because what the delta produces is `TARGET` under the seal
+`TARGET` already has. `hoike sign --config PATH --delta-out FILE` signs a
+pass and writes that delta in one step. This is how a later generation is
+carried to an air-gapped edge (see `docs/operations.md` §13). The delta is
+small only if most responses are the same in both bundles, which takes
+`incremental_signing` or an urgent delta pass: two whole generations signed
+at different times share no response, and their delta is larger than the
+bundle.
+
 A delta applies only to the generation immediately before it. A node that
 holds anything else ignores it and needs the full bundle, which is always
 published alongside.
@@ -549,8 +581,9 @@ What it costs and what it does not do:
   anything is kept), when a signer has just taken the lease, and when nothing
   would be kept.
 - The source is still read in full and the whole bundle is still written and
-  transferred: this saves signatures, which is HSM time, not I/O. No delta
-  file is written for a scheduled pass.
+  written: this saves signatures, which is HSM time, not I/O. A running
+  signer writes no delta file for a scheduled pass; `hoike sign --config
+  --delta-out`, or `ahu delta` on the two bundles, does.
 - Kept responses were checked against the source's current statuses, not
   re-verified one by one against the signing key.
 
@@ -1135,9 +1168,9 @@ are in [`docs/delivery-plans/`](docs/delivery-plans/README.md).
 | Bundles | `ahu` bundle format: read, write, verify, inspect | 0.2.0 | **Partly** | Golden vectors pin the wire form. No second implementation of the format exists. Evidence: `testdata/wire-profile-0.1/`; `crates/ahu/tests/`. |  |
 | Bundles | CMS seal, ECDSA P-256 | 0.2.0 | **Partly** | Verified across the 0.3.0 release and 0.3.2 in both directions. Evidence: `testdata/wire-profile-0.1/`; CI: enclave. |  |
 | Bundles | CMS seal, ML-DSA-44/65/87 and RSA | 0.3.2 | **Partly** | File keys only; no seal key on a PKCS#11 token. Evidence: testdata/wire-profile-0.1/ (seals made by OpenSSL); CI: pqc. | [#30](https://github.com/czinda/hoike/issues/30) |
-| Bundles | Delta bundles: `ahu apply`, `ahu diff` | 0.2.0 | **No** | Offline tooling. The server never serves a delta; see Delta generations for the ones it produces and applies. Evidence: crates/ahu/src/ops.rs (unit tests). | [#17](https://github.com/czinda/hoike/issues/17) |
-| Bundles | Delta generations on urgent revocation (`urgent_revocation = "delta"`) | main | **No** | Off by default. Urgent passes only; one delta per generation, no chains; an edge rebuilds and admits the full bundle. Processes on loopback with a 300-certificate bundle. Evidence: `crates/hoike-cli/tests/delta_generations.rs`; `crates/hoike-core/tests/installation.rs`; crates/ahu/src/ops.rs (unit tests). | [#17](https://github.com/czinda/hoike/issues/17) |
-| Bundles | Incremental signing on scheduled passes (`incremental_signing`) | main | **No** | Off by default. A pass keeps responses that still match the source and have half their validity left, and signs the rest; the bundle published is whole. Edges get at least half the validity, not all of it. One process, a list standing for the CA; not measured on a large CA or an HSM. Evidence: `crates/hoike-sign/tests/incremental_signing.rs`; `crates/hoike-sign/tests/signer_lease.rs`; crates/ahu/src/ops.rs (unit tests). | [#17](https://github.com/czinda/hoike/issues/17) |
+| Bundles | Delta bundles: `ahu apply`, `ahu diff`, `ahu delta` | 0.2.0 | **No** | Offline tooling; `ahu delta` is unreleased. The server never serves a delta; see Delta generations for the ones it produces and applies. A delta that names its target is held to independent wire vectors; a delta chain is not. Evidence: crates/ahu/src/ops.rs (unit tests); `crates/ahu/tests/wire_profile.rs`; `crates/hoike-cli/tests/sign_pass.rs`. | [#55](https://github.com/czinda/hoike/issues/55) |
+| Bundles | Delta generations on urgent revocation (`urgent_revocation = "delta"`) | main | **No** | Off by default. A running signer writes a delta on an urgent pass only; `hoike sign --config --delta-out` and `ahu delta` build one between any two generations. One delta per generation, no chains; an edge rebuilds and admits the full bundle. Held to independent wire vectors, and carried across the air gap in the enclave job. Processes on loopback with bundles of a few hundred certificates. Evidence: `crates/hoike-cli/tests/delta_generations.rs`; `crates/hoike-cli/tests/sign_pass.rs`; `crates/hoike-core/tests/installation.rs`; `crates/ahu/tests/wire_profile.rs`; `testdata/wire-profile-0.1/`; CI: enclave. | [#31](https://github.com/czinda/hoike/issues/31) |
+| Bundles | Incremental signing on scheduled passes (`incremental_signing`) | main | **No** | Off by default. A pass keeps responses that still match the source and have half their validity left, and signs the rest; the bundle published is whole. Edges get at least half the validity, not all of it. Also in a single pass run by `hoike sign --config`. A few hundred certificates; not measured on a large CA or an HSM. Evidence: `crates/hoike-sign/tests/incremental_signing.rs`; `crates/hoike-sign/tests/signer_lease.rs`; `crates/hoike-cli/tests/sign_pass.rs`; crates/ahu/src/ops.rs (unit tests); CI: enclave. | [#31](https://github.com/czinda/hoike/issues/31) |
 | Bundles | Fail-closed admission, anti-rollback state, enclave import | 0.2.0 | **Partly** | The process is killed at every step of an installation, and every state a power cut could leave under a strict POSIX model is checked. No run on a real block layer; the signer's write path and the SQL mirror are not covered. Evidence: `crates/hoike-core/tests/anti_rollback.rs`; `crates/hoike-core/tests/installation.rs`; `crates/hoike-cli/tests/crash_points.rs`; `crates/hoike-cli/tests/power_loss.rs`; `docs/qualification/durability.md`; CI: enclave; CI: platform; CI: durability. | [#27](https://github.com/czinda/hoike/issues/27) |
 | Signing | File keys: ECDSA P-256/P-384/P-521, RSA PKCS#1 and PSS | 0.3.1 | **Partly** | OpenSSL verifies every algorithm. P-256 alone since 0.2.0. Evidence: `crates/hoike-sign/tests/crypto_agility.rs`; CI: test. |  |
 | Signing | File keys: ML-DSA-44/65/87 | 0.2.0 | **Partly** | Responses verified by OpenSSL 3.5, Bouncy Castle 1.87, Go 1.27 and Python cryptography 51, from response files. Not NSS, GnuTLS, a Dogtag ML-DSA CA or any client over HTTP. Key files in OpenSSL's default encoding load from 0.3.2, not in 0.3.1 or earlier. Evidence: `crates/hoike-sign/tests/crypto_agility.rs`; `docs/qualification/pqc-verifiers.md`; CI: pqc. | [#29](https://github.com/czinda/hoike/issues/29) |
@@ -1244,7 +1277,9 @@ changes, regression evidence, migration requirements, and remaining release gate
   `urgent_revocation = "delta"` produces a delta beside the full bundle when a
   revocation appears between passes; scheduled and on-demand passes do not
   (with `incremental_signing` they sign less, but still publish a whole
-  bundle), and `hoike sign` has no `--delta` and no incremental mode. Each delta applies to the one generation
+  bundle). `hoike sign --config --delta-out` and `ahu delta` build a delta
+  between any two generations by hand; nothing publishes or announces those.
+  `hoike sign` without `--config` signs whole generations only. Each delta applies to the one generation
   before it: there are no chains, and a node that missed a generation needs
   the full bundle. A delta generation expires with the generation it was built
   on. The source is still read in full on every poll

@@ -45,11 +45,40 @@ enum Commands {
     },
     /// Produce a signed ahu bundle from a revocation source
     Sign {
-        /// CA label
-        #[arg(long)]
-        ca: String,
+        /// Run one signing pass from a signer's configuration and exit: the
+        /// pass a running signer runs, with its sources, keys, epoch
+        /// numbering and `incremental_signing`, installed in the node's
+        /// state as an import is. For a signer that is not left running (an
+        /// offline signing host). Every other option but --ca and
+        /// --delta-out belongs to the form without a configuration.
+        #[arg(
+            long,
+            value_name = "PATH",
+            conflicts_with_all = [
+                "crl", "crl_url", "output", "issuer", "epoch", "certid_compat",
+                "good_serials", "sig_alg", "issuer_name_b64", "issuer_key_b64",
+                "signing_key", "seal_key", "seal_cert", "seal_alg", "dual_alg",
+                "pq_signing_key", "demo_key",
+            ]
+        )]
+        config: Option<PathBuf>,
+        /// With --config: also write the delta from the generation held
+        /// before the pass to the one it produced, for carrying to a node
+        /// that holds the earlier one. The pass replaces the file: one
+        /// already there must be a delta, and after a pass that wrote no
+        /// delta it is not there
+        #[arg(long, value_name = "PATH", requires = "config")]
+        delta_out: Option<PathBuf>,
+        /// CA label (with --config: sign this CA only; default every CA
+        /// that has a source)
+        #[arg(long, required_unless_present = "config")]
+        ca: Option<String>,
         /// CRL file to ingest (DER or PEM)
-        #[arg(long, required_unless_present = "crl_url", conflicts_with = "crl_url")]
+        #[arg(
+            long,
+            required_unless_present_any = ["crl_url", "config"],
+            conflicts_with = "crl_url"
+        )]
         crl: Option<PathBuf>,
         /// Fetch the CRL from this URL instead of a file: http://, https://,
         /// or (built with dogtag-sync) an ldap:// or ldaps:// URL read
@@ -214,6 +243,14 @@ fn main() {
             run_check(config, online);
         }
         Commands::Sign {
+            config: Some(config),
+            delta_out,
+            ca,
+            ..
+        } => run_sign_pass(config, ca, delta_out),
+        Commands::Sign {
+            config: None,
+            delta_out: _,
             ca,
             crl,
             crl_url,
@@ -234,7 +271,7 @@ fn main() {
             demo_key,
         } => {
             run_sign(
-                ca,
+                ca.expect("clap requires --ca without --config"),
                 crl,
                 crl_url,
                 output,
@@ -410,6 +447,33 @@ fn audit_options(
     })
 }
 
+/// Open the audit file `[audit]` names, if it names one, and record this
+/// start in it; `Ok(true)` when its checkpoints are signed. Call this
+/// holding the state directory's writer lock. The file has one writer, and
+/// the lock is what makes this process that one: opened before the lock, a
+/// second process started by mistake would write its start into a chain
+/// the first is still extending, and `hoike audit verify` would report the
+/// break from then on.
+fn open_audit_file(config: &hoike_core::Config, command: &'static str) -> Result<bool, String> {
+    let Some(audit) = config.audit.as_ref() else {
+        return Ok(false);
+    };
+    let options = audit_options(config, audit).map_err(|e| format!("Configuration error: {e}"))?;
+    let signs = options.checkpoint_key.is_some();
+    hoike_server::audit_log::open(&audit.path, options)
+        .map_err(|e| format!("Failed to open audit file {}: {e}", audit.path.display()))?;
+    hoike_server::obs::audit!(
+        event = "audit_log_opened",
+        path = %audit.path.display(),
+        version = env!("CARGO_PKG_VERSION"),
+        command,
+        "audit file opened"
+    );
+    // Now, which signs for whatever an earlier run left unsigned.
+    hoike_server::audit_log::checkpoint();
+    Ok(signs)
+}
+
 async fn run_server(config_path: PathBuf) {
     let config = hoike_core::Config::from_file(&config_path).unwrap_or_else(|e| {
         eprintln!("Failed to load config from {}: {e}", config_path.display());
@@ -419,40 +483,6 @@ async fn run_server(config_path: PathBuf) {
     if let Err(e) = config.validate_transport(cfg!(feature = "tls"), cfg!(feature = "metrics")) {
         eprintln!("Configuration error: {e}");
         std::process::exit(1);
-    }
-
-    // The audit file, before anything worth recording happens. A node told
-    // to keep one and unable to does not start.
-    if let Some(audit) = config.audit.as_ref() {
-        let options = audit_options(&config, audit).unwrap_or_else(|e| {
-            eprintln!("Configuration error: {e}");
-            std::process::exit(1);
-        });
-        let signs = options.checkpoint_key.is_some();
-        if let Err(e) = hoike_server::audit_log::open(&audit.path, options) {
-            eprintln!("Failed to open audit file {}: {e}", audit.path.display());
-            std::process::exit(1);
-        }
-        hoike_server::obs::audit!(
-            event = "audit_log_opened",
-            path = %audit.path.display(),
-            version = env!("CARGO_PKG_VERSION"),
-            "audit file opened"
-        );
-        if signs {
-            // Now, which signs for whatever an earlier run left unsigned,
-            // and then for as long as the node runs.
-            hoike_server::audit_log::checkpoint();
-            let every = std::time::Duration::from_secs(audit.checkpoint_secs);
-            tokio::spawn(async move {
-                let mut tick = tokio::time::interval(every);
-                tick.tick().await;
-                loop {
-                    tick.tick().await;
-                    hoike_server::audit_log::checkpoint();
-                }
-            });
-        }
     }
 
     // F04: hold the exclusive writer lock on the state directory for the
@@ -467,6 +497,27 @@ async fn run_server(config_path: PathBuf) {
             std::process::exit(1);
         }),
     );
+
+    // The audit file, before anything worth recording happens and after the
+    // lock: the file is this process's to write only once it holds the state
+    // directory. A node told to keep one and unable to does not start.
+    let signs_checkpoints = open_audit_file(&config, "serve").unwrap_or_else(|e| {
+        eprintln!("{e}");
+        std::process::exit(1);
+    });
+    if let (true, Some(audit)) = (signs_checkpoints, config.audit.as_ref()) {
+        // Signed at the start for whatever an earlier run left unsigned, and
+        // from here for as long as the node runs.
+        let every = std::time::Duration::from_secs(audit.checkpoint_secs);
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(every);
+            tick.tick().await;
+            loop {
+                tick.tick().await;
+                hoike_server::audit_log::checkpoint();
+            }
+        });
+    }
 
     // Validate existing state before any preflight, signing, or source
     // mutation. State is never initialized implicitly: a missing or incomplete
@@ -3217,6 +3268,342 @@ fn check_trusted_channels(config: &hoike_core::Config) {
     if hard_fail {
         std::process::exit(1);
     }
+}
+
+/// Whether two paths name one file, whether or not the file is there yet.
+/// `canonicalize` answers only for what exists: for the rest, the nearest
+/// directory that does exist is resolved and the names below it are taken as
+/// written. Paths that cannot be resolved are not the same file.
+fn names_one_file(a: &std::path::Path, b: &std::path::Path) -> bool {
+    fn resolved(path: &std::path::Path) -> Option<PathBuf> {
+        let path = std::path::absolute(path).ok()?;
+        let mut below = Vec::new();
+        let mut at = path.as_path();
+        loop {
+            if let Ok(real) = std::fs::canonicalize(at) {
+                return Some(
+                    below
+                        .iter()
+                        .rev()
+                        .fold(real, |whole, name| whole.join(name)),
+                );
+            }
+            below.push(at.file_name()?);
+            at = at.parent()?;
+        }
+    }
+    matches!((resolved(a), resolved(b)), (Some(a), Some(b)) if a == b)
+}
+
+#[cfg(test)]
+mod names_one_file_tests {
+    use super::names_one_file;
+
+    #[test]
+    fn a_file_is_itself_whether_or_not_it_is_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir(root.join("bundles")).unwrap();
+        std::fs::write(root.join("bundles/there.ahu"), b"x").unwrap();
+        let roundabout = root.join("bundles/../bundles");
+
+        assert!(names_one_file(
+            &root.join("bundles/there.ahu"),
+            &roundabout.join("there.ahu")
+        ));
+        // Not there yet, in a directory that is.
+        assert!(names_one_file(
+            &root.join("bundles/later.ahu"),
+            &roundabout.join("later.ahu")
+        ));
+        // Not there yet, and neither is its directory.
+        assert!(names_one_file(
+            &root.join("new/later.ahu"),
+            &root.join("bundles/../new/later.ahu")
+        ));
+
+        assert!(!names_one_file(
+            &root.join("bundles/there.ahu"),
+            &root.join("bundles/later.ahu")
+        ));
+        assert!(!names_one_file(
+            &root.join("bundles/later.ahu"),
+            &root.join("new/later.ahu")
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_the_directory_names_the_same_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir(root.join("bundles")).unwrap();
+        std::os::unix::fs::symlink(root.join("bundles"), root.join("link")).unwrap();
+
+        assert!(names_one_file(
+            &root.join("bundles/later.ahu"),
+            &root.join("link/later.ahu")
+        ));
+        assert!(names_one_file(
+            &root.join("bundles/new/later.ahu"),
+            &root.join("link/new/later.ahu")
+        ));
+    }
+}
+
+/// `hoike sign --config`: one signing pass from a signer's configuration,
+/// and then exit.
+///
+/// Nothing here signs or admits by a rule of its own. The generation is
+/// signed by `orchestrate::sign_scope`, the pass a running signer runs — so
+/// the epoch comes from the state store, and `incremental_signing` keeps
+/// what it keeps there — and installed by `hoike_core::install_bundle`, the
+/// installation `hoike import` runs. Not `ResponderState::load`: a server
+/// that finds its bundle refused goes back to the generation it committed
+/// before and starts, and here that would report a generation this node
+/// never took. Installing also means the bundle directory only ever holds a
+/// generation this node admitted. The delta is the keyless one `ahu delta`
+/// builds, from the generation committed before the pass.
+fn run_sign_pass(config_path: PathBuf, only: Option<String>, delta_out: Option<PathBuf>) {
+    /// Say why, sign for what the audit file holds, and stop.
+    fn die(message: impl std::fmt::Display) -> ! {
+        eprintln!("{message}");
+        hoike_server::audit_log::checkpoint();
+        std::process::exit(1);
+    }
+    let config = hoike_core::Config::from_file(&config_path).unwrap_or_else(|e| {
+        die(format!(
+            "Failed to load config from {}: {e}",
+            config_path.display()
+        ))
+    });
+    if !config.server.mode.signs() {
+        die(format!(
+            "server.mode = \"{}\" does not sign; `hoike sign --config` needs a signer or combined configuration.",
+            config.server.mode.as_str()
+        ));
+    }
+    if config.signer.standby || config.signer.lease.is_some() {
+        die(
+            "This configuration takes its turn to sign from `signer.standby` or `[signer.lease]`, \
+             which only a running node can hold. Run `hoike serve`.",
+        );
+    }
+    let selected: Vec<&hoike_core::config::CaConfig> = config
+        .ca
+        .iter()
+        .filter(|ca| ca.source.is_some())
+        .filter(|ca| only.as_ref().is_none_or(|label| *label == ca.label))
+        .collect();
+    if selected.is_empty() {
+        die(match &only {
+            Some(label) => format!("No CA '{label}' with a revocation source is configured."),
+            None => "No CA with a revocation source is configured.".to_string(),
+        });
+    }
+    if delta_out.is_some() && selected.len() != 1 {
+        die("--delta-out writes one delta: name the CA with --ca.");
+    }
+    if let (Some(path), [ca]) = (&delta_out, selected.as_slice()) {
+        // The pass removes the named file before it signs and writes it
+        // again only if there is a delta. So the file is never the bundle
+        // (there yet or not: the pass writes the bundle first, and the
+        // delta would go over it), and what is already there is a delta or
+        // the pass does not start.
+        if config
+            .bundle_destination(&ca.label)
+            .is_ok_and(|bundle| names_one_file(path, &bundle))
+        {
+            die(format!(
+                "--delta-out {} is the bundle of CA '{}': the delta is a file of its own.",
+                path.display(),
+                ca.label
+            ));
+        }
+        match std::fs::read(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => die(format!("--delta-out {}: {e}", path.display())),
+            Ok(there) => {
+                let is_delta = ahu::Bundle::from_bytes(&there)
+                    .is_ok_and(|b| b.manifest.bundle_type == ahu::BundleType::Delta);
+                if !is_delta {
+                    die(format!(
+                        "--delta-out {} exists and is not a delta. The pass replaces the file \
+                         it names: name another, or remove this one.",
+                        path.display()
+                    ));
+                }
+            }
+        }
+    }
+
+    // The exclusive writer lock, as for every command that writes state.
+    let guard =
+        hoike_core::StateDirectoryLock::acquire(&config.storage.state_db).unwrap_or_else(|e| {
+            die(format!(
+                "Failed to lock state directory {}: {e}\n\
+                 A running `hoike serve` holds it; it signs on its own schedule.",
+                config.storage.state_db.display()
+            ))
+        });
+    // From here on the named file is this pass's delta, or it is not there:
+    // what an earlier pass left would be carried as if it were this one's.
+    // (Not before the lock: the process that holds it may be writing there.)
+    if let Some(path) = &delta_out {
+        match std::fs::remove_file(path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => die(format!("--delta-out {}: {e}", path.display())),
+        }
+    }
+    // The audit file has one writer, and holding the lock is what makes this
+    // process that one. A pass told to keep the file and unable to does not
+    // sign.
+    if let Err(e) = open_audit_file(&config, "sign") {
+        die(e);
+    }
+
+    // What this node holds for the CA: the generation the pass builds on,
+    // and the one a delta is from. The committed snapshot, not the file in
+    // the bundle directory.
+    let held: Vec<Option<Vec<u8>>> = {
+        let store = hoike_core::StateStore::open(&config.storage.state_db.join("state.json"))
+            .unwrap_or_else(|e| die(format!("State directory validation failed: {e}")));
+        selected
+            .iter()
+            .map(|ca| {
+                delta_out.as_ref()?;
+                let path = store.active_bundle_path(&ca.label)?;
+                Some(std::fs::read(path).unwrap_or_else(|e| {
+                    die(format!(
+                        "The generation this node holds for CA '{}' cannot be read ({}): {e}",
+                        ca.label,
+                        path.display()
+                    ))
+                }))
+            })
+            .collect()
+    };
+    for ca in &selected {
+        if let Err(e) = hoike_sign::orchestrate::preflight_signer_material(ca, &config.crypto) {
+            die(format!(
+                "Signing material preflight failed for {}: {e}",
+                ca.label
+            ));
+        }
+    }
+    // The sources of the CAs this pass signs, and no others: a pass for one
+    // CA opens nothing of another's and does not fail on it.
+    let sources = hoike_sign::orchestrate::create_persistent_sources_for(&config, |ca| {
+        selected.iter().any(|picked| picked.label == ca.label)
+    })
+    .unwrap_or_else(|e| die(format!("Revocation source: {e}")));
+
+    for (ca, previous) in selected.iter().zip(held) {
+        let signed =
+            hoike_sign::orchestrate::sign_scope(&config, &sources, ca).unwrap_or_else(|e| {
+                hoike_server::obs::audit!(
+                    event = "signer_generation_failed",
+                    ca = %ca.label,
+                    trigger = "command",
+                    error = %e,
+                    "signing pass failed"
+                );
+                die(format!("Signing pass failed for CA '{}': {e}", ca.label))
+            });
+        // Commit: authenticate and install what was signed, as an import
+        // does. Refused, nothing of it is in the bundle directory.
+        let installed = hoike_core::install_bundle(&config, &ca.label, &signed.bytes, &guard)
+            .unwrap_or_else(|e| {
+                hoike_server::obs::audit!(
+                    event = "signer_generation_failed",
+                    ca = %ca.label,
+                    trigger = "command",
+                    epoch = signed.epoch,
+                    bundle_id = %signed.bundle_id,
+                    error = %e,
+                    "generation signed and not installed"
+                );
+                die(format!(
+                    "CA '{}': the generation was signed and this node did not install it: {e}\n\
+                     Carry nothing from this pass. A signer admits its own bundles: if the seal \
+                     was refused, `seal_signer_pins` / `seal_trust_anchors` must cover its own \
+                     seal certificate.",
+                    ca.label
+                ))
+            });
+        let (signed_now, kept) = signed.signed_and_kept();
+        hoike_server::obs::audit!(
+            event = "signer_generation",
+            ca = %signed.label,
+            trigger = "command",
+            epoch = signed.epoch,
+            bundle_id = %signed.bundle_id,
+            entry_count = signed.entry_count,
+            signed = signed_now,
+            kept,
+            bundle_bytes = signed.bytes.len(),
+            "produced bundle on command"
+        );
+        if let Some(warning) = &installed.publication_warning {
+            // Committed, and the file an operator would carry is the old one.
+            die(format!(
+                "CA '{}': epoch {} is committed, but {warning}\n\
+                 Carry nothing from the bundle directory until a pass has written it.",
+                signed.label, signed.epoch
+            ));
+        }
+        println!(
+            "CA '{}': epoch {}, {} entries ({} certificates signed, {} kept), {} bytes\n  {}",
+            signed.label,
+            signed.epoch,
+            signed.entry_count,
+            signed_now,
+            kept,
+            signed.bytes.len(),
+            installed.destination.display()
+        );
+        let Some(delta_path) = &delta_out else {
+            continue;
+        };
+        let Some(previous) = previous else {
+            println!(
+                "  No delta: this node held no generation before the pass. Carry the full bundle."
+            );
+            continue;
+        };
+        let delta = ahu::Bundle::from_bytes(&previous)
+            .and_then(|base| {
+                let target = ahu::Bundle::from_bytes(&signed.bytes)?;
+                let delta = ahu::build_delta(&base, &target, |_| Ok(Vec::new()))?;
+                let rebuilt = ahu::materialize(&base, &ahu::Bundle::from_bytes(&delta)?)?;
+                if rebuilt != signed.bytes {
+                    return Err(ahu::AhuError::InvalidOperation(
+                        "applying the delta does not give back the bundle".into(),
+                    ));
+                }
+                Ok(delta)
+            })
+            .unwrap_or_else(|e| {
+                die(format!(
+                    "The generation is signed and committed, but no delta could be built: {e}\n\
+                     Carry the full bundle."
+                ))
+            });
+        hoike_sign::orchestrate::write_bundle_atomic(delta_path, &delta).unwrap_or_else(|e| die(e));
+        println!(
+            "  Delta from the previous generation: {} bytes\n  {}",
+            delta.len(),
+            delta_path.display()
+        );
+        if delta.len() >= signed.bytes.len() {
+            println!(
+                "  Note: the delta is no smaller than the bundle. With this little kept, carry \
+                 the bundle."
+            );
+        }
+    }
+    hoike_server::audit_log::checkpoint();
 }
 
 #[allow(clippy::too_many_arguments)]

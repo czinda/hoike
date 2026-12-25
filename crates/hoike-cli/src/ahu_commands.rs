@@ -434,6 +434,84 @@ pub fn diff(a_path: &Path, b_path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// `ahu delta`: the delta between two full bundles, for carrying the newer
+/// one to a node that holds the older. No key is involved. The delta names
+/// the target's manifest and seal, and a reader that applies it gets the
+/// target bundle back byte for byte and admits that; the delta's own seal
+/// is left empty because nothing relies on it (format spec §4.1).
+pub fn delta(base_path: &Path, target_path: &Path, output_path: &Path) -> Result<()> {
+    // The delta is a file of its own: written over an input, the bundle a
+    // node without the base needs would be gone.
+    for (input, role) in [(base_path, "base"), (target_path, "target")] {
+        if let (Ok(input), Ok(output)) = (
+            std::fs::canonicalize(input),
+            std::fs::canonicalize(output_path),
+        ) {
+            if input == output {
+                return Err(format!("the output file is the {role} bundle").into());
+            }
+        }
+    }
+    let base = Bundle::from_file(base_path)?;
+    let target_bytes = std::fs::read(target_path)?;
+    let target = Bundle::from_bytes(&target_bytes)?;
+
+    let bytes = ahu::build_delta(&base, &target, |_| Ok(Vec::new()))?;
+
+    // Prove it before anything is written: the destination will rebuild the
+    // target from this delta and must arrive at these exact bytes. A target
+    // laid out differently from the way this tool writes bundles cannot be
+    // carried as a delta.
+    let built = Bundle::from_bytes(&bytes)?;
+    if ahu::materialize(&base, &built)? != target_bytes {
+        return Err(
+            "applying the delta to the base does not give back the target byte for byte; \
+             transfer the full bundle instead"
+                .into(),
+        );
+    }
+
+    let (mut changed, mut removed) = (0usize, 0usize);
+    for record in &built.index {
+        if record.is_tombstone() {
+            removed += 1;
+        } else {
+            changed += 1;
+        }
+    }
+    hoike_sign::orchestrate::write_bundle_atomic(output_path, &bytes)
+        .map_err(std::io::Error::other)?;
+    println!(
+        "Wrote delta: {} ({} bytes; the full bundle is {} bytes)",
+        output_path.display(),
+        bytes.len(),
+        target_bytes.len()
+    );
+    println!(
+        "  Records: {changed} added or changed, {removed} removed, of {} in the target",
+        target.index.len()
+    );
+    println!(
+        "  Applies to manifest {}",
+        hex::encode(ahu::manifest_digest(&base.manifest_bytes))
+    );
+    println!(
+        "  Produces manifest   {}",
+        hex::encode(ahu::manifest_digest(&target.manifest_bytes))
+    );
+    if bytes.len() >= target_bytes.len() {
+        println!(
+            "  Note: the delta is no smaller than the full bundle (it carries the target's manifest \
+             and seal); with this little unchanged, carry the bundle."
+        );
+    }
+    println!(
+        "The destination installs it with `hoike import`, which rebuilds the target and admits\n\
+         it under the target's own seal. A node that holds another generation needs the full bundle."
+    );
+    Ok(())
+}
+
 pub fn apply(
     base_path: &Path,
     delta_paths: &[std::path::PathBuf],

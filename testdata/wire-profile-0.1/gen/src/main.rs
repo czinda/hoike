@@ -320,11 +320,46 @@ struct Entry {
     entry_key: [u8; 32],
     discriminator: u16,
     payload: Vec<u8>,
+    /// A delta's removal marker: flags 0x0004, no payload (§2.4, §4).
+    tombstone: bool,
+}
+
+impl Entry {
+    fn new(preimage: &[u8], discriminator: u16, payload: &[u8]) -> Self {
+        Entry {
+            entry_key: sha256(preimage),
+            discriminator,
+            payload: payload.to_vec(),
+            tombstone: false,
+        }
+    }
+
+    fn tombstone(preimage: &[u8], discriminator: u16) -> Self {
+        Entry {
+            entry_key: sha256(preimage),
+            discriminator,
+            payload: Vec::new(),
+            tombstone: true,
+        }
+    }
+}
+
+/// What makes a bundle a delta that names its target (§4.1).
+struct DeltaOf {
+    /// SHA-256 of the base bundle's manifest.
+    base_manifest_digest: [u8; 32],
+    /// The target bundle's manifest and seal, as they appear in it.
+    target_manifest: Vec<u8>,
+    target_seal: Vec<u8>,
 }
 
 struct BundleSpec {
     bundle_id: [u8; 16],
+    /// The one CA scope's epoch.
+    epoch: u64,
     entries: Vec<Entry>,
+    /// `None` for a full bundle.
+    delta: Option<DeltaOf>,
 }
 
 fn sha256(b: &[u8]) -> [u8; 32] {
@@ -360,7 +395,7 @@ fn encode_manifest(spec: &BundleSpec, index_digest: [u8; 32], data_digest: [u8; 
     scope.extend_from_slice(&cbor_uint(3));
     scope.extend_from_slice(&cbor_bstr(&issuer_key_hash));
     scope.extend_from_slice(&cbor_uint(4));
-    scope.extend_from_slice(&cbor_uint(1)); // epoch
+    scope.extend_from_slice(&cbor_uint(spec.epoch)); // epoch
     scope.extend_from_slice(&cbor_uint(5));
     let mut rid = cbor_map(2);
     rid.extend_from_slice(&cbor_uint(1));
@@ -397,13 +432,29 @@ fn encode_manifest(spec: &BundleSpec, index_digest: [u8; 32], data_digest: [u8; 
     integrity.extend_from_slice(&cbor_uint(2));
     integrity.extend_from_slice(&cbor_bstr(&data_digest));
 
-    // continuity = { 3: chain_length }  (no prev/base digests)
-    let mut continuity = cbor_map(1);
-    continuity.extend_from_slice(&cbor_uint(3));
-    continuity.extend_from_slice(&cbor_uint(0));
+    // continuity = { 3: chain_length }  (no prev/base digests) for a full
+    // bundle; { 1: prev, 2: base, 3: 1 } for a delta, both naming the base.
+    let continuity = match &spec.delta {
+        None => {
+            let mut c = cbor_map(1);
+            c.extend_from_slice(&cbor_uint(3));
+            c.extend_from_slice(&cbor_uint(0));
+            c
+        }
+        Some(delta) => {
+            let mut c = cbor_map(3);
+            c.extend_from_slice(&cbor_uint(1));
+            c.extend_from_slice(&cbor_bstr(&delta.base_manifest_digest));
+            c.extend_from_slice(&cbor_uint(2));
+            c.extend_from_slice(&cbor_bstr(&delta.base_manifest_digest));
+            c.extend_from_slice(&cbor_uint(3));
+            c.extend_from_slice(&cbor_uint(1));
+            c
+        }
+    };
 
-    // Root map: keys 1..10.
-    let mut m = cbor_map(10);
+    // Root map: keys 1..10, and 13 (extensions) on a delta.
+    let mut m = cbor_map(if spec.delta.is_some() { 11 } else { 10 });
     m.extend_from_slice(&cbor_uint(1)); // 1: format_version
     m.extend_from_slice(&cbor_uint(1));
     m.extend_from_slice(&cbor_uint(2)); // 2: bundle_id
@@ -412,8 +463,8 @@ fn encode_manifest(spec: &BundleSpec, index_digest: [u8; 32], data_digest: [u8; 
     m.extend_from_slice(&cbor_text(PRODUCER_ID));
     m.extend_from_slice(&cbor_uint(4)); // 4: created_at
     m.extend_from_slice(&cbor_uint(CREATED_AT));
-    m.extend_from_slice(&cbor_uint(5)); // 5: bundle_type (0 = full)
-    m.extend_from_slice(&cbor_uint(0));
+    m.extend_from_slice(&cbor_uint(5)); // 5: bundle_type (0 = full, 1 = delta)
+    m.extend_from_slice(&cbor_uint(u64::from(spec.delta.is_some())));
     m.extend_from_slice(&cbor_uint(6)); // 6: ca_scopes
     m.extend_from_slice(&cbor_array(1));
     m.extend_from_slice(&ca_scope);
@@ -425,6 +476,17 @@ fn encode_manifest(spec: &BundleSpec, index_digest: [u8; 32], data_digest: [u8; 
     m.extend_from_slice(&cbor_uint(spec.entries.len() as u64));
     m.extend_from_slice(&cbor_uint(10)); // 10: continuity
     m.extend_from_slice(&continuity);
+    if let Some(delta) = &spec.delta {
+        // 13: { tstr => any }. Deterministic CBOR orders map keys by their
+        // encodings, so the 21-character key (head 0x75) comes before the
+        // 25-character one (head 0x78 0x19).
+        m.extend_from_slice(&cbor_uint(13));
+        m.extend_from_slice(&cbor_map(2));
+        m.extend_from_slice(&cbor_text("ahu.delta.target-seal"));
+        m.extend_from_slice(&cbor_bstr(&delta.target_seal));
+        m.extend_from_slice(&cbor_text("ahu.delta.target-manifest"));
+        m.extend_from_slice(&cbor_bstr(&delta.target_manifest));
+    }
     m
 }
 
@@ -458,13 +520,18 @@ fn build_bundle_with(spec: &BundleSpec, seal: impl FnOnce(&[u8]) -> Vec<u8>) -> 
     let mut data_section = Vec::new();
     let mut index_records = Vec::new();
     for e in &entries {
-        let offset = data_section.len() as u64;
+        // A tombstone has no payload: offset 0, length 0, flag bit 2.
+        let offset = if e.tombstone {
+            0
+        } else {
+            data_section.len() as u64
+        };
         data_section.extend_from_slice(&e.payload);
         let mut rec = Vec::with_capacity(48);
         rec.extend_from_slice(&e.entry_key);
         put_u64(&mut rec, offset);
         put_u32(&mut rec, e.payload.len() as u32);
-        put_u16(&mut rec, 0); // flags
+        put_u16(&mut rec, if e.tombstone { 0x0004 } else { 0 }); // flags
         put_u16(&mut rec, e.discriminator);
         assert_eq!(rec.len(), 48);
         index_records.push(rec);
@@ -528,11 +595,13 @@ fn sealed_spec(id: u8) -> BundleSpec {
             0x01, 0x93, 0x9f, 0x6e, 0xb0, 0x00, 0x70, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00,
             0x00, id,
         ],
-        entries: vec![Entry {
-            entry_key: sha256(b"wire-profile-0.1/sealed/certid"),
-            discriminator: 0,
-            payload: b"wire-profile-0.1/sealed/response".to_vec(),
-        }],
+        epoch: 1,
+        entries: vec![Entry::new(
+            b"wire-profile-0.1/sealed/certid",
+            0,
+            b"wire-profile-0.1/sealed/response",
+        )],
+        delta: None,
     }
 }
 
@@ -581,11 +650,13 @@ fn main() {
             0x01, 0x93, 0x9f, 0x6e, 0xb0, 0x00, 0x70, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00,
             0x00, 0x01,
         ],
-        entries: vec![Entry {
-            entry_key: sha256(b"wire-profile-0.1/minimal/certid"),
-            discriminator: 0,
-            payload: b"wire-profile-0.1/minimal/response".to_vec(),
-        }],
+        epoch: 1,
+        entries: vec![Entry::new(
+            b"wire-profile-0.1/minimal/certid",
+            0,
+            b"wire-profile-0.1/minimal/response",
+        )],
+        delta: None,
     };
 
     let dual = BundleSpec {
@@ -593,18 +664,97 @@ fn main() {
             0x01, 0x93, 0x9f, 0x6e, 0xb0, 0x00, 0x70, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00,
             0x00, 0x02,
         ],
+        epoch: 1,
         entries: vec![
-            Entry {
-                entry_key: sha256(b"wire-profile-0.1/dual/certid"),
-                discriminator: 0,
-                payload: b"wire-profile-0.1/dual/response/ecdsa".to_vec(),
-            },
-            Entry {
-                entry_key: sha256(b"wire-profile-0.1/dual/certid"),
-                discriminator: 4,
-                payload: b"wire-profile-0.1/dual/response/mldsa87".to_vec(),
-            },
+            Entry::new(
+                b"wire-profile-0.1/dual/certid",
+                0,
+                b"wire-profile-0.1/dual/response/ecdsa",
+            ),
+            Entry::new(
+                b"wire-profile-0.1/dual/certid",
+                4,
+                b"wire-profile-0.1/dual/response/mldsa87",
+            ),
         ],
+        delta: None,
+    };
+
+    // Vectors 6 to 8: a base generation, the generation after it, and the
+    // delta that carries the second to a holder of the first (§4.1). Between
+    // them one record is kept, one replaced, one removed and one added.
+    let id = |last: u8| {
+        [
+            0x01, 0x93, 0x9f, 0x6e, 0xb0, 0x00, 0x70, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, last,
+        ]
+    };
+    let delta_base = BundleSpec {
+        bundle_id: id(0x06),
+        epoch: 1,
+        entries: vec![
+            Entry::new(
+                b"wire-profile-0.1/delta/kept",
+                0,
+                b"wire-profile-0.1/delta/kept/good",
+            ),
+            Entry::new(
+                b"wire-profile-0.1/delta/replaced",
+                0,
+                b"wire-profile-0.1/delta/replaced/good",
+            ),
+            Entry::new(
+                b"wire-profile-0.1/delta/removed",
+                0,
+                b"wire-profile-0.1/delta/removed/good",
+            ),
+        ],
+        delta: None,
+    };
+    let delta_target = BundleSpec {
+        bundle_id: id(0x07),
+        epoch: 2,
+        entries: vec![
+            Entry::new(
+                b"wire-profile-0.1/delta/kept",
+                0,
+                b"wire-profile-0.1/delta/kept/good",
+            ),
+            Entry::new(
+                b"wire-profile-0.1/delta/replaced",
+                0,
+                b"wire-profile-0.1/delta/replaced/revoked",
+            ),
+            Entry::new(
+                b"wire-profile-0.1/delta/added",
+                0,
+                b"wire-profile-0.1/delta/added/good",
+            ),
+        ],
+        delta: None,
+    };
+    let target_manifest = manifest_of(&delta_target);
+    let delta = BundleSpec {
+        bundle_id: id(0x08),
+        epoch: 2,
+        entries: vec![
+            Entry::new(
+                b"wire-profile-0.1/delta/replaced",
+                0,
+                b"wire-profile-0.1/delta/replaced/revoked",
+            ),
+            Entry::new(
+                b"wire-profile-0.1/delta/added",
+                0,
+                b"wire-profile-0.1/delta/added/good",
+            ),
+            Entry::tombstone(b"wire-profile-0.1/delta/removed", 0),
+        ],
+        delta: Some(DeltaOf {
+            base_manifest_digest: sha256(&manifest_of(&delta_base)),
+            target_seal: build_seal(&target_manifest, &key, &cert_der),
+            target_manifest,
+        }),
     };
 
     let out_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -613,6 +763,9 @@ fn main() {
     for (name, spec) in [
         ("minimal-full.ahu", &minimal),
         ("dual-algorithm.ahu", &dual),
+        ("delta-base.ahu", &delta_base),
+        ("delta-target.ahu", &delta_target),
+        ("delta.ahu", &delta),
     ] {
         let bytes = build_bundle(spec, &key, &cert_der);
         std::fs::write(out_dir.join(name), &bytes).expect("write fixture");
@@ -650,22 +803,44 @@ fn main() {
             "data offset      : {data_off}  length: {}",
             bytes.len() - data_off
         );
-        for (i, e) in spec.entries.iter().enumerate() {
+        println!("epoch            : {}", spec.epoch);
+        println!(
+            "bundle_type      : {}",
+            if spec.delta.is_some() {
+                "1 (delta)"
+            } else {
+                "0 (full)"
+            }
+        );
+        if let Some(delta) = &spec.delta {
             println!(
-                "record[{i}]        : key {} disc {} offset {} len {} flags 0x0000",
-                hex::encode(e.entry_key),
-                e.discriminator,
-                if i == 0 {
-                    0
-                } else {
-                    spec.entries[0].payload.len()
-                },
-                e.payload.len()
+                "base manifest    : {}",
+                hex::encode(delta.base_manifest_digest)
             );
             println!(
-                "  payload         : {}",
-                String::from_utf8_lossy(&e.payload)
+                "target manifest  : {}",
+                hex::encode(sha256(&delta.target_manifest))
             );
+        }
+        // The records as the file holds them, in index order.
+        for (i, rec) in bytes[index_off..index_off + index_len]
+            .chunks(48)
+            .enumerate()
+        {
+            let offset = u64::from_be_bytes(rec[32..40].try_into().unwrap()) as usize;
+            let len = u32::from_be_bytes(rec[40..44].try_into().unwrap()) as usize;
+            let flags = u16::from_be_bytes(rec[44..46].try_into().unwrap());
+            let disc = u16::from_be_bytes(rec[46..48].try_into().unwrap());
+            println!(
+                "record[{i}]        : key {} disc {disc} offset {offset} len {len} flags 0x{flags:04x}",
+                hex::encode(&rec[..32]),
+            );
+            if flags & 0x0004 == 0 {
+                println!(
+                    "  payload         : {}",
+                    String::from_utf8_lossy(&bytes[data_off + offset..data_off + offset + len])
+                );
+            }
         }
         println!();
     }

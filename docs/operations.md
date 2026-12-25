@@ -226,8 +226,9 @@ Obsolete snapshots are deleted when a new generation commits, so
 `generations/` normally holds one file per active CA. Expect the state
 directory to be roughly the size of your bundles.
 
-**One writer per state directory.** `serve`, `init-state` and `import` each
-hold an exclusive `flock` on `.writer.lock` for their whole lifetime. A second
+**One writer per state directory.** `serve`, `init-state`, `import` and
+`sign --config` each hold an exclusive `flock` on `.writer.lock` for their
+whole lifetime. A second
 writer fails immediately and says so:
 
 ```
@@ -367,7 +368,8 @@ entry count, certificates `signed` and `kept`, and `bundle_id`, and records
 `hoike_signer_generation_duration_seconds` and
 `hoike_signer_certificates_total{ca,how}`. A pass that fails logs
 `signer_generation_failed` with its `trigger` (`startup`, `scheduled`,
-`urgent`, `on_demand`, `on_demand_all`) and counts in
+`urgent`, `on_demand`, `on_demand_all`; `command` for a pass run by `hoike
+sign --config`, which has no metrics) and counts in
 `hoike_signer_generation_failures_total{trigger}`; the node keeps serving the
 generation it has, and the loop tries again at the next `batch_interval`.
 
@@ -952,7 +954,14 @@ path = "/var/log/hoike/audit.jsonl"
 With this, every audit event is also appended to a file of its own, one JSON
 record per line, whatever `RUST_LOG` says. The shipped units create
 `/var/log/hoike`. A node that cannot open the file does not start. Each
-start writes an `audit_log_opened` record.
+start writes an `audit_log_opened` record, whose `command` is `serve`.
+
+`hoike sign --config` writes the same file: a pass opens it, records its
+start (`command` is `sign`), the installation and the `signer_generation`,
+signs a checkpoint if there is a key, and exits. On a signing host that is
+never left running, that is the whole record of what it signed. A pass that
+cannot open the file does not sign. `hoike import` does not write the file:
+its `bundle_install` records are in the command's own log output only.
 
 ```json
 {"event":"bundle_install","fields":{"ca":"issuing-ca","epoch":7,"message":"..."},"prev":"9f2c…","seq":42,"time_unix_ms":1797800000000}
@@ -1005,8 +1014,12 @@ Operating it:
   happens and is not forced to disk, so a power loss can lose the last few.
   A record cut short by a crash stays in the file; the next start writes
   past it and `verify` reports that one line.
-- **One writer.** The file belongs to one node. Two processes appending to
-  it produce two chains interleaved, which `verify` reports as broken.
+- **One writer.** The file belongs to one node. `hoike serve` and `hoike
+  sign --config` open it only once they hold the state directory's lock, so
+  one that is refused the lock — a second server started by mistake, a pass
+  run while the server is up — writes nothing. Two nodes given the same
+  path, or any other process appending to it, produce two chains
+  interleaved, which `verify` reports as broken.
 
 ### Signed checkpoints
 
@@ -1724,6 +1737,70 @@ pipelines. The flow:
 Replaying an older bundle across the gap — the classic sneakernet failure — is
 refused with `reason="rollback"`. That is the mechanism working; see §7.
 
+**Carrying only what changed.** After the first bundle, a later generation
+can cross as a delta. The same script exercises this with a second signing
+host and a second edge.
+
+1. Run the signer as a configuration, one pass at a time, with
+   `incremental_signing = true` on the CA and the same signing key from pass
+   to pass:
+
+   ```bash
+   hoike sign --config /etc/hoike/signer.toml --ca demo-ca \
+     --delta-out /media/transfer/demo-ca.delta.ahu
+   ```
+
+   The pass signs what changed and its share of renewals, keeps the rest,
+   installs the generation as `hoike import` would and writes the delta from
+   the generation the node held before. The signer's configuration must pin
+   its own seal certificate, since it admits what it signs; a generation it
+   refuses is a failed pass, and nothing of it is in the bundle directory.
+   The pass replaces the `--delta-out` file — it will not start if the file
+   there is anything but a delta — so after a pass the file is that pass's
+   delta or is not there. The first pass has nothing to build on and says
+   so: carry `bundle_dir/<label>.ahu` that once. With `[audit]` each pass is
+   in the signer's audit file (§6, "The audit file"). A key on a token takes
+   its PIN from `pin_env`, as on a running signer: the pass does not prompt.
+2. Carry the delta. It holds no key and needs none to build: `ahu delta OLD
+   NEW -o FILE` makes the same file from two bundles, on any host that has
+   both.
+3. On the edge, with the server stopped, `hoike import --bundle
+   /media/transfer/demo-ca.delta.ahu --ca demo-ca --config …`. The edge
+   rebuilds the signer's bundle byte for byte and admits it under its own
+   seal. The delta is not trusted and not served.
+
+A delta applies to exactly one generation. If the edge holds another — it
+missed a transfer, or was restored — the import fails, says so, and changes
+nothing: carry the full bundle. Applied twice, the second import is a no-op.
+Keep each full bundle on the signer side until the next has crossed.
+
+The delta is small only when the pass kept most responses, and the pass says
+how many it kept. A response is kept while it still states what the source
+states and has at least half of a new response's validity ahead of it. So
+every response is signed again once in half its validity, and over that time
+the deltas add up to about one bundle however the passes are spaced. For a
+signer run by hand that means:
+
+- `validity_secs` well over twice the longest gap you will leave between
+  passes: the longer it is against the gap, the smaller each delta. With a
+  CRL source it is counted from the CRL's `thisUpdate`, so the CRL's age when
+  you sign comes off it, and the CRL's `nextUpdate` has to be as far out: a
+  response does not outlive the CRL it was signed from. The default, a day
+  of validity, keeps nothing across passes more than half a day apart.
+- `batch_interval` set to the gap you usually leave. It sizes each pass's
+  share of renewals — certificates × `batch_interval` ÷ half the validity —
+  and that share is in every delta, whether or not anything was revoked.
+  Left at an hour with passes a day apart, the deltas are small until the
+  responses of one pass come due together, and that delta is most of the
+  bundle.
+
+A pass that reports `0 kept` signed the whole CA: its delta is larger than
+the bundle, the pass says so, and the bundle is what to carry. Besides a gap
+that was too long, that happens when the signing key, responder certificate
+or algorithm changed, when less than two batch intervals of validity are left
+to sign for, and when the source gives the certificates another status or
+revocation time than before.
+
 An enclave configuration has no admin listener, no metrics listener, no
 revocation source, no `forward_to` and no gossip. If you need any of those,
 you are not running an enclave.
@@ -1824,6 +1901,8 @@ Collected from the sections above, for the person reading this at 3 a.m.:
   the bundle it produces and installs as that bundle. For any other delta the
   default `ahu apply` output is an unsigned intermediate: authenticate the
   inputs and re-seal with a real authorised seal before installing one.
-- **Delta generations.** Urgent revocation only, one generation back, and
-  no longer-lived than the generation they were built on. Run between
-  processes on one host with a small bundle; no measurement at scale.
+- **Delta generations.** A running signer writes one for an urgent
+  revocation only; `hoike sign --config --delta-out` and `ahu delta` build
+  one by hand between any two generations. One generation back, and an
+  urgent one lives no longer than the generation it was built on. Run
+  between processes on one host with small bundles; no measurement at scale.
