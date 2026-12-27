@@ -29,8 +29,9 @@ use hoike_sign::{sign_and_write_scope, verify_ocsp_response_signature_with_polic
 
 mod pkcs11_support;
 use pkcs11_support::{
-    Token, assert_live_nonce_signing, hsm_scope, openssl_verifies, responses, run,
-    token_certificate, tool_available,
+    Token, assert_live_nonce_signing, assert_token_sealed_pass, hsm_scope, hsm_seal_scope,
+    openssl_verifies, preflight_error, responses, run, token_certificate, token_seal_certificate,
+    tool_available,
 };
 
 const PIN: &str = "648219";
@@ -528,4 +529,57 @@ fn softhsm_token_signs_every_supported_algorithm() {
     let err = hoike_sign::orchestrate::preflight_signer_material(&config.ca[0], &config.crypto)
         .unwrap_err();
     assert!(err.contains("forbids SHA-1 CertIDs"), "{err}");
+
+    // --- The seal key on the token ---------------------------------------
+    token.keygen("EC:prime256v1", "seal-p256", "08");
+    token.keygen("rsa:2048", "seal-rsa", "09");
+    token.keygen("EC:prime256v1", "seal-private", "0a");
+    let p256_seal = token_seal_certificate(&token, "ecdsa-p256", "seal-p256");
+    let rsa_seal = token_seal_certificate(&token, "rsa-pkcs1-sha384", "seal-rsa");
+    // Its certificate is made while the token still holds the public object,
+    // which is then deleted: seal_cert alone must establish the public key.
+    let private_seal = token_seal_certificate(&token, "ecdsa-p256", "seal-private");
+    token.pkcs11_tool(&["--delete-object", "--type", "pubkey", "--id", "0a"]);
+
+    // Signing key and seal key on one token, under one module and login.
+    for (seal_label, seal_cert, seal_alg) in [
+        ("seal-p256", &p256_seal, None),
+        ("seal-private", &private_seal, None),
+        ("seal-rsa", &rsa_seal, Some("rsa-pkcs1-sha384")),
+    ] {
+        let (mut config, sources, bundle_path) =
+            hsm_seal_scope(&token, "ecdsa-p256", "p256", seal_label, seal_cert);
+        config.ca[0].seal_alg = seal_alg.map(str::to_string);
+        assert_token_sealed_pass(&config, &sources, &bundle_path);
+    }
+
+    // The signing key under the seal role is still one key.
+    let signing_as_seal = token_seal_certificate(&token, "ecdsa-p256", "p256");
+    let (config, sources, bundle_path) =
+        hsm_seal_scope(&token, "ecdsa-p256", "p256", "p256", &signing_as_seal);
+    let err = preflight_error(&config);
+    assert!(err.contains("are the same key"), "{err}");
+    assert!(sign_and_write_scope(&config, &sources, &config.ca[0]).is_err());
+    assert!(!bundle_path.exists());
+
+    // A certificate for another key, with and without a public object on the
+    // token; a key that is not there; a policy and a key type that cannot
+    // seal.
+    let (config, _, _) = hsm_seal_scope(&token, "ecdsa-p256", "p256", "seal-p256", &private_seal);
+    let err = preflight_error(&config);
+    assert!(err.contains("seal material preflight"), "{err}");
+    let (config, _, _) = hsm_seal_scope(&token, "ecdsa-p256", "p256", "seal-private", &p256_seal);
+    let err = preflight_error(&config);
+    assert!(err.contains("cannot establish the public key"), "{err}");
+    let (config, _, _) = hsm_seal_scope(&token, "ecdsa-p256", "p256", "absent", &p256_seal);
+    let err = preflight_error(&config);
+    assert!(err.contains("seal_signing_key"), "{err}");
+    assert!(err.contains("no PKCS#11 signing key matches"), "{err}");
+    let (mut config, _, _) = hsm_seal_scope(&token, "ecdsa-p256", "p256", "seal-p256", &p256_seal);
+    config.crypto.policy = "pqc-only".into();
+    assert!(preflight_error(&config).contains("policy"));
+    let p384_seal = token_seal_certificate(&token, "ecdsa-p384", "p384");
+    let (config, _, _) = hsm_seal_scope(&token, "ecdsa-p256", "p256", "p384", &p384_seal);
+    let err = preflight_error(&config);
+    assert!(err.contains("cannot seal bundles"), "{err}");
 }

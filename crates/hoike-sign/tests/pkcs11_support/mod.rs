@@ -265,7 +265,54 @@ pub fn fresh_seal_cert(key: &p256::ecdsa::SigningKey) -> Vec<u8> {
     cert.to_der().unwrap()
 }
 
-/// A configured signer scope whose signing key is on the token.
+/// A seal certificate for a key on the token, under a name of its own so
+/// that it outlives the next [`token_certificate`] for the same algorithm.
+pub fn token_seal_certificate(token: &Token, sig_alg: &str, key_label: &str) -> PathBuf {
+    let signer = token
+        .signer(key_label, sig_alg)
+        .unwrap_or_else(|e| panic!("seal key {key_label}: {e}"));
+    let (_, der) = token_certificate(token.dir.path(), sig_alg, &signer);
+    let path = token.dir.path().join(format!("{key_label}.seal.der"));
+    std::fs::rename(der, &path).unwrap();
+    path
+}
+
+/// A configured signer scope whose signing key and seal key are both on the
+/// token: two `[ca.*]` key blocks, no private key on disk.
+pub fn hsm_seal_scope(
+    token: &Token,
+    sig_alg: &str,
+    key_label: &str,
+    seal_key_label: &str,
+    seal_cert: &Path,
+) -> (hoike_core::Config, PersistentSources, PathBuf) {
+    let seal_block = format!(
+        r#"[ca.seal_signing_key]
+type = "pkcs11"
+module = "{module}"
+token_label = "{token_label}"
+pin = "{pin}"
+key_label = "{seal_key_label}"
+session_pool_size = 2
+"#,
+        module = token.module,
+        token_label = token.label,
+        pin = token.pin,
+    );
+    scope(
+        token,
+        &format!("{sig_alg}-{key_label}-{seal_key_label}"),
+        sig_alg,
+        key_label,
+        None,
+        seal_cert,
+        "",
+        &seal_block,
+    )
+}
+
+/// A configured signer scope whose signing key is on the token and whose seal
+/// key is a file.
 pub fn hsm_scope(
     token: &Token,
     sig_alg: &str,
@@ -279,19 +326,44 @@ pub fn hsm_scope(
     std::fs::write(&seal_key_path, seal_key.to_pkcs8_der().unwrap().as_bytes()).unwrap();
     let seal_cert_path = dir.join("seal.der");
     std::fs::write(&seal_cert_path, fresh_seal_cert(&seal_key)).unwrap();
-    let bundle_path = dir.join(format!("{sig_alg}-{key_label}.ahu"));
+    scope(
+        token,
+        &format!("{sig_alg}-{key_label}"),
+        sig_alg,
+        key_label,
+        responder_cert,
+        &seal_cert_path,
+        &format!("seal_key = \"{}\"", seal_key_path.display()),
+        "",
+    )
+}
+
+/// `seal_field` goes into the `[[ca]]` table, `seal_block` after it.
+#[allow(clippy::too_many_arguments)]
+fn scope(
+    token: &Token,
+    name: &str,
+    sig_alg: &str,
+    key_label: &str,
+    responder_cert: Option<&Path>,
+    seal_cert: &Path,
+    seal_field: &str,
+    seal_block: &str,
+) -> (hoike_core::Config, PersistentSources, PathBuf) {
+    let dir = token.dir.path();
+    let bundle_path = dir.join(format!("{name}.ahu"));
     let responder = responder_cert
         .map(|p| format!("responder_cert = \"{}\"\n", p.display()))
         .unwrap_or_default();
-    let config_path = dir.join(format!("{sig_alg}-{key_label}.toml"));
+    let config_path = dir.join(format!("{name}.toml"));
     std::fs::write(
         &config_path,
         format!(
             r#"
 [server]
 [storage]
-bundle_dir = "{dir}/bundles-{alg}-{key_label}"
-state_db = "{dir}/state-{alg}-{key_label}"
+bundle_dir = "{dir}/bundles-{name}"
+state_db = "{dir}/state-{name}"
 seal_signer_pins = ["{seal_cert}"]
 [[ca]]
 label = "test"
@@ -300,7 +372,7 @@ issuer_key_bytes_b64 = "a2V5"
 bundle_file = "{bundle}"
 sig_alg = "{alg}"
 certid_compat = "sha256"
-seal_key = "{seal_key}"
+{seal_field}
 seal_cert = "{seal_cert}"
 {responder}
 [ca.signing_key]
@@ -310,11 +382,11 @@ token_label = "{token_label}"
 pin = "{pin}"
 key_label = "{key_label}"
 session_pool_size = 2
+{seal_block}
 "#,
             dir = dir.display(),
             alg = sig_alg,
-            seal_cert = seal_cert_path.display(),
-            seal_key = seal_key_path.display(),
+            seal_cert = seal_cert.display(),
             bundle = bundle_path.display(),
             module = token.module,
             token_label = token.label,
@@ -330,6 +402,30 @@ session_pool_size = 2
     let mut sources = PersistentSources::new();
     sources.insert("test".to_string(), Box::new(MockSource));
     (config, sources, bundle_path)
+}
+
+/// Sign a scope whose seal key is on the token and check the result as an
+/// edge would: the bundle is admitted by the pinned loader.
+pub fn assert_token_sealed_pass(
+    config: &hoike_core::Config,
+    sources: &PersistentSources,
+    bundle_path: &Path,
+) {
+    let ca = &config.ca[0];
+    hoike_sign::orchestrate::preflight_signer_material(ca, &config.crypto)
+        .unwrap_or_else(|e| panic!("preflight: {e}"));
+    let signed = hoike_sign::sign_and_write_scope(config, sources, ca)
+        .unwrap_or_else(|e| panic!("sign: {e}"));
+    assert_eq!(signed.entry_count, 2);
+    let bundle = ahu::Bundle::from_file(bundle_path).unwrap();
+    hoike_core::admission::authenticate_bundle(&bundle, &config.storage, unix_now().unwrap())
+        .unwrap_or_else(|e| panic!("bundle admission: {e}"));
+}
+
+/// The message a scope's preflight fails with.
+pub fn preflight_error(config: &hoike_core::Config) -> String {
+    hoike_sign::orchestrate::preflight_signer_material(&config.ca[0], &config.crypto)
+        .expect_err("preflight must fail")
 }
 
 /// Live nonce signing with the scope's configured key: the response carries

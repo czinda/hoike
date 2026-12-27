@@ -95,7 +95,17 @@ implemented = "0.3.2"
 qualified = "partial"
 evidence = ["testdata/wire-profile-0.1/ (seals made by OpenSSL)", "CI: pqc"]
 tracking = 30
-notes = "File keys only; no seal key on a PKCS#11 token."
+notes = "File keys; for token keys see the next row."
+
+[[capability]]
+id = "ahu.seal-pkcs11"
+area = "Bundles"
+title = "CMS seal with the key on a PKCS#11 token (`seal_signing_key`)"
+implemented = "main"
+qualified = "no"
+evidence = ["crates/hoike-sign/tests/pkcs11_softhsm.rs", "crates/hoike-sign/tests/pkcs11_kryoptic.rs", "CI: test", "CI: pqc"]
+tracking = 30
+notes = "Software tokens only: ECDSA P-256 and RSA on SoftHSM2, ML-DSA-65 on Kryoptic. No vendor HSM."
 
 [[capability]]
 id = "ahu.delta-read"

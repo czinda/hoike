@@ -268,7 +268,8 @@ shipped RPM template deliberately does not start: it has no CA scope, so
 2. **Provision trust.** For a signer: `issuer_cert` (independently obtained —
    never taken from the CRL), the signing key (`signing_key.type = "file"` with
    a `path`, or `"pkcs11"`), and a seal key/certificate pair distinct from the
-   signing key. For an edge: `seal_signer_pins` (exact signer certificates) or
+   signing key (`seal_key`, or `seal_signing_key` for a key on a token, with
+   `seal_cert`). For an edge: `seal_signer_pins` (exact signer certificates) or
    `seal_trust_anchors`, plus `seal_authorizations` if you want to restrict
    which producer may claim which CA scope. With no configured trust there is
    no authenticated admission — do not treat certificates embedded in a bundle
@@ -1519,7 +1520,8 @@ matters.
    `seal_authorizations`, add an entry for the new signer's certificate
    fingerprint for each producer/CA scope — an authorization names a
    certificate, and the new one is a different certificate.
-3. **Switch the signer.** Set `seal_key`, `seal_cert` (and `seal_alg` for an
+3. **Switch the signer.** Set `seal_key` (or `[ca.seal_signing_key]` for a
+   key on a PKCS#11 token, removing `seal_key`), `seal_cert` (and `seal_alg` for an
    RSA key that should not use the `rsa-pss-sha256` default), run
    `hoike check` — it loads the key, makes a seal, verifies it against the
    certificate, applies `[crypto] policy`, and prints the algorithm — then

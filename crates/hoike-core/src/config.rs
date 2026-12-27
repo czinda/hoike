@@ -829,14 +829,20 @@ pub struct CaConfig {
     /// Demo signing may omit both (a distinct ephemeral pair is generated),
     /// but configuring exactly one of the two is always an error.
     pub seal_key: Option<PathBuf>,
+    /// The seal key on a PKCS#11 token instead of in a file: the same fields
+    /// as `signing_key` with `type = "pkcs11"` (no other type is accepted).
+    /// Mutually exclusive with `seal_key`, and requires `seal_cert`, whose
+    /// public key selects the seal algorithm and must be the token key's.
+    pub seal_signing_key: Option<SigningKeyConfig>,
     /// Path to the DER/PEM certificate for the seal signer.
-    /// Required together with `seal_key` for production signing keys;
-    /// a half-configured pair is always an error.
+    /// Required together with `seal_key` for production signing keys, and
+    /// with `seal_signing_key`; a half-configured pair is always an error.
     pub seal_cert: Option<PathBuf>,
     /// Seal signature algorithm, one of [`SEAL_ALGORITHMS`]. Optional: an
     /// ECDSA P-256 or ML-DSA seal key has exactly one algorithm, and an RSA
     /// seal key defaults to `rsa-pss-sha256`. Set it to choose another RSA
-    /// padding or digest; it must fit the key in `seal_key`.
+    /// padding or digest; it must fit the key in `seal_key` or
+    /// `seal_signing_key`.
     pub seal_alg: Option<String>,
 }
 
@@ -1613,6 +1619,16 @@ impl Config {
                     ca.label
                 )));
             }
+            if let Some(SigningKeyConfig::Pkcs11 {
+                session_pool_size: Some(0),
+                ..
+            }) = &ca.seal_signing_key
+            {
+                return Err(crate::error::CoreError::Config(format!(
+                    "CA '{}': seal_signing_key: session_pool_size must be at least 1",
+                    ca.label
+                )));
+            }
             if !ca.is_legacy_sig_alg() && valid_sig_algs.contains(&ca.sig_alg.as_str()) {
                 // Demo keys exist only for ECDSA P-256 and ML-DSA. Refuse,
                 // rather than substitute, anything else.
@@ -1690,6 +1706,27 @@ impl Config {
                 // pair. Demo signing may generate a distinct ephemeral seal
                 // pair only when neither seal input is supplied; a
                 // half-configured pair is always an error.
+                if let Some(seal_signing_key) = &ca.seal_signing_key {
+                    let problem = if ca.seal_key.is_some() {
+                        Some("seal_key and seal_signing_key are mutually exclusive")
+                    } else if !matches!(seal_signing_key, SigningKeyConfig::Pkcs11 { .. }) {
+                        Some(
+                            "seal_signing_key must be type = \"pkcs11\" (use seal_key for a \
+                             key file)",
+                        )
+                    } else if ca.seal_cert.is_none() {
+                        Some("seal_signing_key requires seal_cert")
+                    } else {
+                        None
+                    };
+                    if let Some(problem) = problem {
+                        return Err(crate::error::CoreError::Config(format!(
+                            "CA '{}': {problem}",
+                            ca.label
+                        )));
+                    }
+                }
+                let has_seal_key = ca.seal_key.is_some() || ca.seal_signing_key.is_some();
                 if let Some(seal_alg) = &ca.seal_alg {
                     if !SEAL_ALGORITHMS.contains(&seal_alg.as_str()) {
                         return Err(crate::error::CoreError::Config(format!(
@@ -1699,33 +1736,33 @@ impl Config {
                             SEAL_ALGORITHMS.join(", ")
                         )));
                     }
-                    if ca.seal_key.is_none() {
+                    if !has_seal_key {
                         return Err(crate::error::CoreError::Config(format!(
-                            "CA '{}': seal_alg is set but no seal_key is configured — it \
-                             selects the algorithm of a configured seal key",
+                            "CA '{}': seal_alg is set but no seal_key or seal_signing_key is \
+                             configured — it selects the algorithm of a configured seal key",
                             ca.label
                         )));
                     }
                 }
-                match (&ca.seal_key, &ca.seal_cert) {
-                    (None, None) => {
+                match (has_seal_key, ca.seal_cert.is_some()) {
+                    (false, false) => {
                         if !matches!(&ca.signing_key, Some(SigningKeyConfig::Demo)) {
                             return Err(crate::error::CoreError::Config(format!(
                                 "CA '{}': production signing requires a persistent seal_key \
-                                 and seal_cert pair — configure both, or use the demo signing \
-                                 key for testing",
+                                 (or seal_signing_key) and seal_cert pair — configure both, or \
+                                 use the demo signing key for testing",
                                 ca.label
                             )));
                         }
                     }
-                    (Some(_), None) | (None, Some(_)) => {
+                    (true, false) | (false, true) => {
                         return Err(crate::error::CoreError::Config(format!(
                             "CA '{}': seal_key and seal_cert must be configured together — a \
                              half-configured seal pair is always an error",
                             ca.label
                         )));
                     }
-                    (Some(_), Some(_)) => {}
+                    (true, true) => {}
                 }
             }
             if self.ca.is_empty() {

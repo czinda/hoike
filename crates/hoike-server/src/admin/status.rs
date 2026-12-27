@@ -336,7 +336,7 @@ pub async fn get_config(State(state): State<AppState>, auth: Authenticated) -> i
             "validity_secs": ca.validity_secs,
             "has_signing_key": ca.signing_key.is_some(),
             "has_responder_cert": ca.responder_cert.is_some(),
-            "has_seal_key": ca.seal_key.is_some(),
+            "has_seal_key": ca.seal_key.is_some() || ca.seal_signing_key.is_some(),
             "source_type": ca.source.as_ref().map(|s| match s {
                 hoike_core::config::SourceConfig::Crl { .. } => "crl",
                 hoike_core::config::SourceConfig::DogtagSync { .. } => "dogtag-sync",

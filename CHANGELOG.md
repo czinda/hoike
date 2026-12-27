@@ -157,6 +157,15 @@ delete the lines; `hoike check` names them.
 
 ### Added
 
+- **Seal key on a PKCS#11 token.** `[ca.seal_signing_key]` (`type = "pkcs11"`,
+  the fields of `[ca.signing_key]`) replaces the `seal_key` file, so a signer
+  needs no private key on disk. It requires `seal_cert`, is mutually
+  exclusive with `seal_key`, and is held to the same policy, pair preflight
+  and signing-key separation check. ECDSA P-256, RSA and ML-DSA as far as the
+  token offers them; no fallback when the token is unavailable. Tests:
+  `crates/hoike-sign/tests/pkcs11_softhsm.rs`, `pkcs11_kryoptic.rs`
+  (ML-DSA-65).
+
 - **Signer lease: automatic failover between signer hosts**
   ([#20](https://github.com/czinda/hoike/issues/20)). Off by default.
   `[signer.lease]` (`backend = "postgres"` or `"mariadb"`, `dsn_env`,
