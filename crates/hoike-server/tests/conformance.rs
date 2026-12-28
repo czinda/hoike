@@ -583,6 +583,88 @@ async fn conformance_http_etag() {
     );
 }
 
+/// The stored response goes out byte for byte, and its ETag is its own
+/// SHA-256 (RFC 9919 §7.2), on the first request for a certificate and on
+/// every later one.
+#[tokio::test]
+async fn conformance_http_etag_is_the_sha256_of_the_stored_response() {
+    let (port, dir) = start_conformance_server().await;
+    let bundle = ahu::Bundle::from_file(&dir.path().join("conformance.ahu")).unwrap();
+
+    for serial in [1u8, 10, 2, 1, 10] {
+        let cert_id = build_certid_conformance(serial);
+        let entry_key: [u8; 32] = Sha256::digest(cert_id.to_der().unwrap()).into();
+        let stored = bundle.lookup(&entry_key).expect("serial is in the bundle");
+
+        let resp = post_ocsp(port, &build_request(&cert_id)).await;
+        let etag = resp.headers()["etag"].to_str().unwrap().to_string();
+        let body = resp.bytes().await.unwrap();
+
+        assert_eq!(&body[..], stored, "serial {serial}");
+        assert_eq!(
+            etag,
+            format!("\"{}\"", hex::encode(Sha256::digest(stored))),
+            "serial {serial}"
+        );
+    }
+}
+
+/// `Last-Modified` is the generation's thisUpdate and `Expires` its
+/// nextUpdate, as HTTP dates (RFC 9919 §7.2).
+#[tokio::test]
+async fn conformance_http_dates_are_the_bundle_window() {
+    let (port, dir) = start_conformance_server().await;
+    let window = ahu::Bundle::from_file(&dir.path().join("conformance.ahu"))
+        .unwrap()
+        .manifest
+        .window;
+    let http_date = |seconds: u64| {
+        httpdate::fmt_http_date(std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds))
+    };
+
+    for _ in 0..2 {
+        let resp = post_ocsp(port, &build_request(&build_certid_conformance(1))).await;
+        assert_eq!(
+            resp.headers()["last-modified"].to_str().unwrap(),
+            http_date(window.this_update_min)
+        );
+        assert_eq!(
+            resp.headers()["expires"].to_str().unwrap(),
+            http_date(window.next_update_min)
+        );
+    }
+}
+
+/// The whole `Cache-Control` value: `max-age` is half the window by default
+/// and never more than the time left; nothing else in it varies.
+#[tokio::test]
+async fn conformance_http_cache_control_is_exact() {
+    let (port, dir) = start_conformance_server().await;
+    let window = ahu::Bundle::from_file(&dir.path().join("conformance.ahu"))
+        .unwrap()
+        .manifest
+        .window;
+
+    let before = current_time();
+    let resp = post_ocsp(port, &build_request(&build_certid_conformance(1))).await;
+    let after = current_time();
+
+    let value = resp.headers()["cache-control"].to_str().unwrap();
+    let max_age: u64 = value
+        .strip_prefix("max-age=")
+        .and_then(|rest| rest.strip_suffix(", public, no-transform, must-revalidate"))
+        .unwrap_or_else(|| panic!("unexpected Cache-Control: {value}"))
+        .parse()
+        .unwrap();
+    let half = (window.next_update_min - window.this_update_min) / 2;
+    let most = half.min(window.next_update_min - before);
+    let least = half.min(window.next_update_min - after);
+    assert!(
+        (least..=most).contains(&max_age),
+        "max-age {max_age} outside {least}..={most}"
+    );
+}
+
 #[tokio::test]
 async fn conformance_error_no_caching() {
     let (port, _dir) = start_conformance_server().await;

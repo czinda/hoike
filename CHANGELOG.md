@@ -26,6 +26,13 @@ settings that never did anything are removed. **A configuration that sets
 `issuer_name_hash` or `issuer_key_hash` under `[[ca]]` no longer loads** —
 delete the lines; `hoike check` names them.
 
+A node also does less work for each request it answers from a bundle
+([#31](https://github.com/czinda/hoike/issues/31)): about 2.0 µs of its own
+time where it took 4.6 µs (ECDSA P-256) or 6.6 µs (ML-DSA-87), and 18
+allocations where it made 62, measured in process on one laptop. What it
+sends is unchanged, octet for octet. Two metric labels changed on the way —
+see "Changed" and "Security".
+
 ### Fixed
 
 - **Manifest extensions are written in canonical order.** A manifest with two
@@ -137,6 +144,30 @@ delete the lines; `hoike check` names them.
   `hoike_nonce_requests_total{outcome="forwarded"}` instead.
 - `GET /api/admin/status` reports `configured_completeness` next to
   `completeness` for each bundle; `completeness` is now the value in force.
+- **The request path does less for each request**
+  ([#31](https://github.com/czinda/hoike/issues/31)). For a stored response
+  a node no longer decodes the response to label the request counter (what
+  each record states is found once and kept for the generation), no longer
+  formats `ETag`, `Cache-Control`, `Last-Modified` and `Expires` with
+  allocations of their own (the two dates are rendered when the bundle goes
+  into service), copies the response once and not twice, and, for bundles
+  whose responses average 1,024 octets or more (ML-DSA), hashes a response
+  once a generation and not once a request. Header values and bodies are
+  unchanged. On one core of a laptop, in process: 4.6 → 2.0 µs and 62 → 18
+  allocations a request for P-256, 6.6 → 2.0 µs for ML-DSA-87; over a
+  loopback socket 29,500 → 34,600 requests a second on one connection and
+  182,600 → 227,700 on sixteen. Method, limits and what is left:
+  [`docs/performance.md`](docs/performance.md). The kept state is one octet
+  for each index record of a bundle, and 32 more where responses are large.
+- **`hoike_requests_total{status}` for a response that covers several
+  certificates** is `good`, `revoked` or `unknown`, as the response says of
+  the certificate that was asked for. Such responses were all counted as
+  `served`. `served` remains for a stored answer the node cannot read as an
+  OCSP response.
+- **`hoike_certid_hash_alg_total{alg}` is `other` for a digest hoike has no
+  name for** (see "Security"). The OIDs of SHA-1, SHA-224, SHA-256, SHA-384
+  and SHA-512 are reported as before, so the `HoikeSha1CertIdsPersist` alert
+  and the dashboard's digest panel read what they read.
 - **A chained full bundle may skip generations.** A full bundle that names a
   predecessor (`prev_manifest_digest`) and is more than one epoch above the
   reader's high-water mark is admitted on its epoch and seal; until now any
@@ -147,6 +178,18 @@ delete the lines; `hoike check` names them.
 
 ### Security
 
+- **A metric label no longer takes its value from requests.**
+  `hoike_certid_hash_alg_total{alg}` was the CertID digest's OID exactly as
+  a request carried it, including for requests answered `unauthorized`,
+  which anyone who reaches the responder can send. Every distinct OID
+  became a time series that the node held until it was restarted and that
+  every scrape repeated, so a client sending CertIDs under made-up OIDs
+  could grow a node's memory without limit. Builds with `metrics` are
+  affected, which the released binaries and image are. The label is now one
+  of six values. Found while measuring the request path; the rule — a label
+  of a per-request series comes from the configuration or a literal — is in
+  `AGENTS.md`, and `crates/hoike-server/tests/request_metrics.rs` holds the
+  digest label to it.
 - The container image's base, `gcr.io/distroless/cc-debian13`, carries
   `libc6 2.41-12+deb13u6`, which the image scan reports for CVE-2026-146838
   (glibc, CP1255 character set; HIGH) as of 2026-12-18. Debian 13 has no

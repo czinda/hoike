@@ -58,6 +58,10 @@ mod imp {
 
     /// Install the global Prometheus recorder. Idempotent: a second call while a
     /// recorder is already installed returns `false` and changes nothing.
+    ///
+    /// The recorder is built without an idle timeout: a series, once
+    /// registered, is never dropped. The per-thread handles in `kept`
+    /// depend on that.
     pub fn install() -> bool {
         if HANDLE.get().is_some() {
             return false;
@@ -216,14 +220,97 @@ mod imp {
         );
     }
 
+    /// The handles of the series every request touches, as each thread has
+    /// resolved them.
+    ///
+    /// `counter!` with a label that is not a literal builds the series' key
+    /// and looks it up in the recorder on every call: several allocations
+    /// and a shared lock, three times a request. A handle resolved once is
+    /// an atomic add. Each thread keeps its own, so finding one shares
+    /// nothing between cores.
+    ///
+    /// A handle is kept for the life of its thread. That is sound only while
+    /// the recorder never drops a series ([`install`] sets no idle timeout):
+    /// a handle to a dropped series would go on counting where no scrape
+    /// reads. Nothing is kept before the recorder is installed, when a
+    /// handle would lead nowhere.
+    mod kept {
+        use std::cell::RefCell;
+        use std::collections::HashMap;
+
+        /// The most CA labels a thread keeps handles for. Labels come from
+        /// the configuration, plus `unknown`; past this many a series is
+        /// still counted, through the recorder.
+        const CA_LABELS: usize = 1024;
+
+        /// One CA's series. The keys of the lists are literals of this
+        /// program, so a list is as long as the program has literals for it.
+        #[derive(Default)]
+        pub(super) struct CaSeries {
+            pub(super) duration: Option<metrics::Histogram>,
+            /// By method and status.
+            pub(super) requests: Vec<((&'static str, &'static str), metrics::Counter)>,
+            /// By digest name.
+            pub(super) certid_algs: Vec<(&'static str, metrics::Counter)>,
+        }
+
+        thread_local! {
+            static BY_CA: RefCell<HashMap<Box<str>, CaSeries>> = RefCell::new(HashMap::new());
+        }
+
+        /// Run `with` on what this thread keeps for `ca`. `None`, with
+        /// `with` not run, when nothing can be kept for it: the caller
+        /// counts through the recorder.
+        pub(super) fn for_ca<R>(ca: &str, with: impl FnOnce(&mut CaSeries) -> R) -> Option<R> {
+            // Not before the recorder is installed.
+            super::HANDLE.get()?;
+            BY_CA
+                .try_with(|by_ca| {
+                    let mut by_ca = by_ca.try_borrow_mut().ok()?;
+                    if !by_ca.contains_key(ca) {
+                        if by_ca.len() >= CA_LABELS {
+                            return None;
+                        }
+                        by_ca.insert(ca.into(), CaSeries::default());
+                    }
+                    by_ca.get_mut(ca).map(with)
+                })
+                .ok()
+                .flatten()
+        }
+
+        /// The handle a list holds for `key`, resolved and added if new.
+        pub(super) fn handle<K: PartialEq, H>(
+            list: &mut Vec<(K, H)>,
+            key: K,
+            resolve: impl FnOnce() -> H,
+        ) -> &H {
+            let at = match list.iter().position(|(held, _)| *held == key) {
+                Some(at) => at,
+                None => {
+                    list.push((key, resolve()));
+                    list.len() - 1
+                }
+            };
+            &list[at].1
+        }
+    }
+
     pub fn record_request(ca: &str, method: &'static str, status: &'static str) {
-        metrics::counter!(
-            "hoike_requests_total",
-            "ca" => ca.to_string(),
-            "method" => method,
-            "status" => status,
-        )
-        .increment(1);
+        let resolve = || {
+            metrics::counter!(
+                "hoike_requests_total",
+                "ca" => ca.to_string(),
+                "method" => method,
+                "status" => status,
+            )
+        };
+        let counted = kept::for_ca(ca, |series| {
+            kept::handle(&mut series.requests, (method, status), resolve).increment(1)
+        });
+        if counted.is_none() {
+            resolve().increment(1);
+        }
     }
 
     pub fn record_lease_renew_failure() {
@@ -269,17 +356,40 @@ mod imp {
     }
 
     pub fn record_request_duration(ca: &str, seconds: f64) {
-        metrics::histogram!("hoike_request_duration_seconds", "ca" => ca.to_string())
-            .record(seconds);
+        let resolve =
+            || metrics::histogram!("hoike_request_duration_seconds", "ca" => ca.to_string());
+        let timed = kept::for_ca(ca, |series| {
+            series.duration.get_or_insert_with(resolve).record(seconds)
+        });
+        if timed.is_none() {
+            resolve().record(seconds);
+        }
     }
 
+    /// The `alg` label of a CertID digest that has no name here.
+    const UNNAMED_DIGEST: &str = "other";
+
+    /// Count a request's CertID digest, given as a dotted-decimal OID.
+    ///
+    /// The OID is whatever the request said, and requests that are answered
+    /// `unauthorized` are counted too. So the label is the OID for the
+    /// digests a CertID is expected to use and `other` for the rest: what a
+    /// client sends cannot add a series.
     pub fn record_certid_alg(ca: &str, alg: &str) {
-        metrics::counter!(
-            "hoike_certid_hash_alg_total",
-            "ca" => ca.to_string(),
-            "alg" => alg.to_string(),
-        )
-        .increment(1);
+        let alg = hoike_core::certid::digest_name(alg).unwrap_or(UNNAMED_DIGEST);
+        let resolve = || {
+            metrics::counter!(
+                "hoike_certid_hash_alg_total",
+                "ca" => ca.to_string(),
+                "alg" => alg,
+            )
+        };
+        let counted = kept::for_ca(ca, |series| {
+            kept::handle(&mut series.certid_algs, alg, resolve).increment(1)
+        });
+        if counted.is_none() {
+            resolve().increment(1);
+        }
     }
 
     pub fn record_nonce(ca: &str, policy: &str, outcome: &'static str) {

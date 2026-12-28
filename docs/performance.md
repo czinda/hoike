@@ -12,13 +12,17 @@ closed.
 - **One laptop, loopback.** Driver and responder share a 12-core Apple M3 Pro
   (36 GB, macOS 26.7); they compete for cores, and no network is involved.
   These are not capacity figures for a server.
-- **One run each.** No repetition, no variance.
+- **macOS only.** Nothing here was run on Linux, where the allocator, the
+  scheduler and the network stack are different ones. "Threads" under
+  "Request path" names one place where that is known to matter.
+- **One run each**, except under "Request path", where every figure is the
+  median of three runs taken in turn with the build it is compared against.
 - **HTTP/1.1, plain TCP.** No TLS, no HTTP/2, no load balancer.
 - **Software keys.** No PKCS#11, no HSM, no RSA.
 - **A synthetic population.** Random 16-octet serials, 2 % revoked, filled
   into a SQLite mirror; no directory and no CA.
-- **Not measured yet:** allocations per request, reload pause, cold page
-  cache, 10⁷ entries, ML-DSA-87, live nonce signing, a soak.
+- **Not measured yet:** reload pause, cold page cache, 10⁷ entries, ML-DSA-87
+  anywhere but the in-process request path, live nonce signing, a soak.
 
 ## Method
 
@@ -48,6 +52,9 @@ thread. An earlier version used the async runtime's timer, which has
 millisecond resolution and rounds up; it reported 1.5 ms per request against
 a responder that answers in 29 µs. Any driver that paces with a millisecond
 timer has this error.
+
+`request-path` drives the responder in process, with no socket; it is
+described with its figures under "Request path" below.
 
 ## Signer pass (commit `201abeb` plus this branch)
 
@@ -185,3 +192,198 @@ Measured after the change, default 15 s poll, same bundle:
 - **Latency:** not compared. The machine was busy with other processes
   during these runs (load average 8–10) and the rounds disagreed with each
   other by more than the effect being measured.
+
+## Request path (`hoike-perf request-path`)
+
+`load` measures what a client sees, and over a socket most of that is the
+kernel and the HTTP stack: about 30 µs a request on one connection, of which
+the responder's own code is a few. A change to the responder shows there as
+one number, with nothing to say which piece of work it came from.
+`request-path` drives the router `hoike serve` binds, in process, and
+reports time and allocations per request. The same loop also runs against a
+router whose handlers answer with nothing; the difference is the
+responder's own work, "own" below.
+
+```bash
+cargo build --release -p hoike-perf --features hoike-perf/metrics
+cargo build --release -p hoike-cli --features metrics
+
+target/release/hoike-perf signer-pass --entries 1000000 --out /var/tmp/p256
+target/release/hoike-perf signer-pass --entries 100000 --alg ml-dsa-87 \
+    --out /var/tmp/mldsa87
+target/release/hoike init-state --config /var/tmp/p256/hoike.toml
+
+target/release/hoike-perf request-path --config /var/tmp/p256/hoike.toml \
+    --corpus /var/tmp/p256/requests.corpus --metrics
+```
+
+Time is the median of 20 batch means over a million requests a thread.
+Allocations are counted by the benchmark's own global allocator, on the
+thread that served the request; they do not depend on the machine.
+`--metrics` installs the Prometheus recorder as `hoike serve` does in a
+released build. The harness alone costs about 0.6 µs and 19 allocations for
+a POST.
+
+Two bundles: ECDSA P-256 with 10⁶ entries (343 MiB, 311-octet responses) and
+ML-DSA-87 with 10⁵ entries (469 MiB, 4,870-octet responses). Machine as
+above, other processes running (load average 3–7).
+
+### Before and after the hot-path changes
+
+Issue 31, part B. One thread, POST unless stated. Each cell: the responder's
+own nanoseconds per request · allocations · octets requested from the
+allocator.
+
+| Bundle | Metrics | Before | After |
+|---|---|---|---|
+| P-256 | on | 4,599 · 62.0 · 6,569 | 1,965 · 18.5 · 2,948 |
+| P-256 | off | 2,994 · 41.0 · 4,609 | 1,764 · 18.0 · 2,873 |
+| ML-DSA-87 | on | 6,610 · 62.0 · 24,803 | 1,963 · 18.5 · 7,844 |
+| ML-DSA-87 | off | 4,805 · 41.0 · 13,728 | 1,707 · 18.0 · 7,433 |
+| P-256, GET | on | 4,798 · 63.0 · 6,680 | 2,288 · 19.5 · 3,059 |
+| P-256, 10 % misses | on | 4,528 · 60.5 · 6,302 | 2,064 · 19.5 · 2,931 |
+| P-256, 90 % misses | on | 3,167 · 48.5 · 4,176 | 2,301 · 26.9 · 2,775 |
+
+With the harness included, one thread answers 382,000 requests a second in
+process where it answered 192,000 (P-256), and 375,000 where it answered
+138,000 (ML-DSA-87). The size of the signature no longer shows in the time.
+
+About half an allocation a request in the "After" column is the first
+request for a record (see B2 below). With every record served once before
+measuring (`--warmup 1000000`) it is 18.0 allocations, and 4 % less time
+than the same session's default run: 2,038 ns against 2,124 for P-256,
+1,932 against 2,031 for ML-DSA-87.
+
+**Over a socket** the same two builds, as `hoike serve` with metrics, on the
+P-256 bundle: POST, closed loop, 15 s, median of three. (Not comparable with
+the table under "Edge" above, which is an older build without metrics.)
+
+| Connections | | Requests/s | p50 | p99 | p99.9 |
+|---|---|---|---|---|---|
+| 1 | before | 29,500 | 33 µs | 47 µs | 57 µs |
+| 1 | after | 34,600 | 28 µs | 42 µs | 51 µs |
+| 16 | before | 182,600 | 83 µs | 171 µs | 205 µs |
+| 16 | after | 227,700 | 66 µs | 141 µs | 172 µs |
+
+The three runs of each row agree within 2 %. The gain per request is larger
+here than in process: about 5 µs on one connection against 2.6 µs. Why was
+not investigated; allocations and cache misses plausibly cost more with a
+socket read between two requests than in a tight loop.
+
+### What each change is worth
+
+Each change was put back on its own in an otherwise final build and run in
+turn with that build (one thread, metrics on; the final build measured
+2,124 ns for P-256 and 2,031 ns for ML-DSA-87 in that session).
+
+| Put back | P-256 | ML-DSA-87 |
+|---|---|---|
+| B2: the stored response decoded for every request, to label the request counter | +1,432 ns, +14.5 allocations | +1,715 ns, +14.5 |
+| B1: the response hashed for every request, for the `ETag` | still done, see below | +1,513 ns |
+| B1: `ETag`, `Cache-Control` and the two dates formatted for every request | +650 ns, +11 | +662 ns, +11 |
+| B3: the response copied a second time into the body | within noise (−38 ns), +1 | +66 ns, +1 (4,870 octets) |
+| The three metric series looked up by label for every request | +139 ns, +9 | not run |
+| The signature-preference extension's OID parsed from text for every request | +58 ns | not run |
+
+The rest of the difference (some 350 ns for P-256) is the per-request copies
+of the CA's label and settings, a scope key built by joining the two issuer
+hashes, the digest OID written out as text and a second clock read; these
+were not measured apart.
+
+- **B2.** A record's status is found the first time the record is served and
+  kept with it for the generation: one octet a record. It is read by
+  `hoike_sign::status_for_cert`, for the certificate the request names, so a
+  response that covers several certificates is counted as what it says about
+  that one; such responses were all counted as `served` before. Only a
+  build with metrics asks.
+- **B1, headers.** The two dates are a property of the bundle's window and
+  are rendered when the bundle goes into service. `ETag` and `Cache-Control`
+  are written into buffers on the stack. The values are unchanged, octet for
+  octet (`conformance_http_*` in `crates/hoike-server/tests/conformance.rs`).
+- **B1, digest.** The digest is kept with the record — 32 octets — only for
+  bundles whose responses average 1,024 octets or more. That is 0.7 % more
+  memory for ML-DSA-87 and saves 1.5 µs a request. For P-256 it would be
+  9 % more memory (32 MB a million entries): measured, keeping it saves
+  165 ns a request, 8 % of the responder's own time and under 1 % of a
+  request over a socket. So **a P-256 response is still hashed for every
+  request**, by decision; the threshold is
+  `hoike_core::served::KEPT_DIGEST_MIN_MEAN_RESPONSE`.
+- **B3.** One copy, not none. The body could borrow the bundle's memory, but
+  the OCSP listener is plain HTTP with no write timeout, and a client that
+  stops reading would then hold a whole replaced generation in memory for
+  as long as it likes. Going by the second copy put back, a copy costs one
+  allocation and, at 4,870 octets, 66 ns. Borrowing waits for a bound on
+  how long a response may take to send; it belongs with the memory-map
+  decision (plan Q8, part C).
+- **Metric handles.** `hoike_requests_total`,
+  `hoike_request_duration_seconds` and `hoike_certid_hash_alg_total` are
+  counted through handles each thread keeps (`obs.rs::kept`), in place of a
+  registry lookup with freshly built label strings for every request. With
+  six threads leaving them out costs 164 ns a request and 8 % of the
+  throughput. This was not in the plan; the profile put it there.
+
+Measuring found one defect. The `alg` label of
+`hoike_certid_hash_alg_total` was the digest OID as the request carried it,
+also for requests answered `unauthorized`, which anyone can send: every
+distinct OID became a time series the node kept until it was restarted. The
+label is now the OID for SHA-1 and SHA-224/256/384/512 and `other` for
+anything else.
+
+### Threads
+
+P-256, metrics on unless stated. Requests a second are all threads together,
+in process, harness included.
+
+| Threads | Own, before | Own, after | Requests/s, before | Requests/s, after |
+|---|---|---|---|---|
+| 1 | 4,599 ns | 1,965 ns | 192,000 | 382,000 |
+| 2 | 6,802 ns | 2,950 ns | 239,000 | 443,000 |
+| 4 | 8,997 ns | 3,642 ns | 370,000 | 770,000 |
+| 6 | 7,620 ns | 3,763 ns | 660,000 | 1,203,000 |
+| 6, metrics off | 5,019 ns | 3,389 ns | 915,000 | 1,276,000 |
+| 6, ML-DSA-87 | 10,423 ns | 3,604 ns | 494,000 | 1,266,000 |
+
+Nothing here waits on I/O, so a second thread should double the throughput
+and does not: the harness alone goes from 0.6 µs a request on one thread to
+1.6 µs on two. A program that does nothing but allocate and free 19 blocks
+in a loop shows the same shape on this machine (412 ns on one thread, 1,082
+on two, 1,662 on four, 715 on six), so most of this is the macOS allocator
+and says little about Linux. Until this is run there, read the multi-thread
+rows as a lower bound and the allocation counts as the figure that carries
+over: 44 fewer for every request.
+
+### What is left
+
+A profile of the final build (P-256, one thread, metrics on) puts the
+responder's time in:
+
+| Share | Work |
+|---|---|
+| 27 % | Parsing the request: the owned `x509-ocsp` decode, re-encoding the CertID, hashing it for the entry key — about 10 allocations |
+| 22 % | The index search: 20 probes of a binary search across a million records |
+| 21 % | Hashing the response, which is also the first touch of the record's memory; the hash alone is 8 % |
+| 10 % | Building the response: 7 allocations (body, header map, four header values) |
+| 5 % | The three metric series |
+| 4 % | Two clock reads for the latency histogram and one for the validity window |
+
+Candidates, none of them taken here:
+
+- **A borrowed request parser.** The largest share and about 10 of the 18
+  allocations. It is the code that reads untrusted input; replacing it is a
+  change to review on its own.
+- **The index search.** Entry keys are SHA-256 outputs and so uniformly
+  distributed; a prefix table over the sorted index would replace most of
+  the probes. The layout matters to the memory-map decision, so it belongs
+  there.
+- **The miss path.** A request for a serial the bundle does not hold now
+  costs more than a hit — about 2.3 µs and 28 allocations against 2.0 µs
+  and 18.5 — because the CertID is decoded twice more, for the key under
+  the other NULL-parameter encoding and for the scope's parameter check. A
+  bundle built from a CRL alone holds the revoked certificates, so there
+  most requests are misses. Every such answer also writes a
+  `request_rejected` audit event, which this benchmark does not see
+  (nothing subscribes).
+- **Shared counters.** Each request clones the server's state, which is
+  four to six `Arc`s, and on POST takes the request's header map by value
+  (the harness figure carries that one too). Whether the shared counters
+  limit scaling is a question for a Linux run.

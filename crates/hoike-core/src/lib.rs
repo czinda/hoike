@@ -8,6 +8,7 @@ pub mod lease;
 pub mod request;
 pub mod response;
 pub mod router;
+pub mod served;
 pub mod state;
 pub mod storage;
 
@@ -22,5 +23,6 @@ pub use router::{
     CaReadiness, CommittedBundle, DeltaFileResult, LookupResult, MissScope, ReadyState, Resolution,
     ResponderState, ScopeDetail,
 };
+pub use served::{HttpDate, ServedStatus};
 pub use state::StateStore;
 pub use storage::{StateDirectoryLock, WRITER_LOCK_FILE};

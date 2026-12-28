@@ -53,7 +53,7 @@ Each plan has a build path and a retire path. "L / S" is build / retire.
 | Q5 | Client interoperability matrix | [Q-client-interop-matrix.md](Q-client-interop-matrix.md) | [czinda/hoike#28](https://github.com/czinda/hoike/issues/28) | L | — |
 | Q6 | PQC interop beyond OpenSSL and Kryoptic | [Q-pqc-interop.md](Q-pqc-interop.md) | [czinda/hoike#29](https://github.com/czinda/hoike/issues/29) | M + lab | RHCS 11 access |
 | Q7 | ML-DSA and RSA bundle seals | [Q-ml-dsa-seal-configuration.md](Q-ml-dsa-seal-configuration.md) | [czinda/hoike#30](https://github.com/czinda/hoike/issues/30) | file keys done; +M for HSM-held seal keys | PKCS#11 seal keys: when |
-| Q8 | Performance at scale | [Q-performance-at-scale.md](Q-performance-at-scale.md) | [czinda/hoike#31](https://github.com/czinda/hoike/issues/31) | L | mmap on the serving path, after data |
+| Q8 | Performance at scale — **harness and hot-path cleanup built** (parts A and B); no figures at scale, on Linux or on server hardware | [Q-performance-at-scale.md](Q-performance-at-scale.md) | [czinda/hoike#31](https://github.com/czinda/hoike/issues/31) | L | mmap on the serving path, after data; whether small responses keep their digest |
 | Q9 | Web UI tests | [Q-webui-tests.md](Q-webui-tests.md) | [czinda/hoike#32](https://github.com/czinda/hoike/issues/32) | M | — |
 | Q10 | Certification | [Q-certification-roadmap.md](Q-certification-roadmap.md) | [czinda/hoike#33](https://github.com/czinda/hoike/issues/33) | programme | Which to pursue, who sponsors |
 | G1 | Implemented × qualified matrix | [G1-implemented-vs-qualified-matrix.md](G1-implemented-vs-qualified-matrix.md) | [czinda/hoike#34](https://github.com/czinda/hoike/issues/34) | S | — |

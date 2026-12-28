@@ -30,7 +30,7 @@ cargo run --bin hoike -- query --url http://localhost:2560 --serial 0A --issuer-
 | `hoike-sign` | CRL + syncrepl adapters, OCSP response generation, CMS seal creation, live nonce, PKCS#11, ML-DSA bridge, key rotation | GPL-3.0+ |
 | `hoike-gossip` | SWIM membership via foca, generation gossip | GPL-3.0+ |
 | `hoike-cli` | `hoike` and `ahu` binaries | GPL-3.0+ |
-| `hoike-perf` | Performance harness: signer-pass breakdown, open-loop load driver (`docs/performance.md`); never shipped | GPL-3.0+ |
+| `hoike-perf` | Performance harness: signer-pass breakdown, open-loop load driver, in-process request path (`docs/performance.md`); never shipped | GPL-3.0+ |
 
 ## Key dependency notes
 
@@ -152,6 +152,27 @@ cargo run --bin hoike -- query --url http://localhost:2560 --serial 0A --issuer-
   returns a `ForwardOutcome` — the request status label is what the client was sent.
   `[[ca]] issuer_name_hash` / `issuer_key_hash` are retired and refused
   (`config::RetiredIssuerHash`); routing comes from manifest scopes only.
+- **Serving path**: a bundle in service is a `hoike_core::served::ServedBundle`
+  (`Deref<Target = Bundle>`): the window as two pre-rendered HTTP dates (`HttpDate`), one
+  `AtomicU8` of state per index record and — only when the mean stored response is at
+  least `KEPT_DIGEST_MIN_MEAN_RESPONSE` (1024 octets) — the record's SHA-256. All of it is
+  filled on first use and goes with the generation; no `unsafe`, no locks; a record's
+  state is changed by read-modify-write operations only, which is what lets a reader that
+  sees the digest flag trust the digest words. `LookupResult` carries the response (one
+  copy), its digest (the `ETag`), the two dates and, from
+  `ResponderState::resolve_classified`, what the response states (`ServedStatus`), asked
+  of the caller's classifier once per record: the classifier must depend on nothing but
+  the response and the certificate. `hoike-core` still parses no OCSP response — the
+  server's classifier is `hoike_sign::status_for_cert`, and only a `metrics` build asks.
+  `LookupResult` / `MissScope` borrow the CA's label and settings from
+  `ResponderState::config` (`ScopeEntry::ca_index`), and `ScopeTable` finds a scope by
+  comparing the two issuer hashes as a pair, never joined. The body is one copy of the
+  record **by decision**: the OCSP listener is plaintext with no write timeout, so a
+  body that borrowed the bundle would let one stalled client keep a replaced generation
+  in memory — do not hand out a slice of the bundle before that is bounded (plan Q8,
+  Part C). `handlers::ocsp_success_response` checks the window itself as well as its
+  caller. A change to this path is measured with `hoike-perf request-path` (time and
+  allocations per request, in process; `docs/performance.md`).
 - **`server.mode`** is the closed enum `hoike_core::config::ServerMode`; compare with
   `signs()` / `is_combined()`, never with strings.
 - **ML-DSA post-quantum signing**: ML-DSA-44/65/87 via PKCS#8 key loading with
@@ -242,7 +263,13 @@ cargo run --bin hoike -- query --url http://localhost:2560 --serial 0A --issuer-
   `--features metrics`) covering requests, latency, CertID algs, nonce outcomes, bundle
   freshness/epoch/load-failures, signer-generation latency, and gossip membership. Facade
   in `hoike-server/src/obs.rs` compiles to no-ops without the feature. Structured audit
-  log on the `audit` tracing target (always on).
+  log on the `audit` tracing target (always on). The three series every request touches
+  (`hoike_requests_total`, `hoike_request_duration_seconds`,
+  `hoike_certid_hash_alg_total`) are counted through handles each thread keeps
+  (`obs.rs::kept`); that is sound only while the recorder never drops a series, so
+  `install` must not gain an idle timeout. A label of a per-request series comes from
+  the configuration or a literal, never from the request: `alg` is the OID for the
+  digests `hoike_core::certid::digest_name` knows and `other` for the rest.
 - **Revocation propagation**: `generate.rs` writes the latest revocation time of a
   generation into the manifest extension `ahu::EXT_NEWEST_REVOCATION` (advisory; no
   admission rule may read it). `ResponderState::serve` is the one place a working set
@@ -467,6 +494,13 @@ cargo run --bin hoike -- query --url http://localhost:2560 --serial 0A --issuer-
   no `max_chain`; `RevocationSource::changes_since` still has no caller (the source is
   read in full each poll); a delta generation expires with its base and does not drop
   released holds; nothing measured at scale or across hosts.
+- **Serving-path remainder**: the body is still one copy of the record, and a response
+  in a bundle under the digest threshold (P-256) is still hashed for every request — both
+  by decision, with the measurements in `docs/performance.md`; the request parser is the
+  owned `x509-ocsp` decode (about 10 of the 18 allocations a request); a miss costs more
+  than a hit (the CertID is decoded twice more); `MmapBundle` is used by nothing in the
+  server. Request-path figures exist for one macOS laptop — nothing on Linux, on server
+  hardware or at 10⁷ entries.
 - **Pull-on-announce remainder**: a node's first bundle is never pulled (no bundle, no
   start); no `catalog.json` — anti-entropy is the repeated
   announcement; the download is in memory; no per-client rate limit on the route; the
