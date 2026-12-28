@@ -574,11 +574,12 @@ source.
   became a time series that the node held until it was restarted and that
   every scrape repeated, so a client sending CertIDs under made-up OIDs
   could grow a node's memory without limit. Builds with `metrics` are
-  affected, which the released binaries and image are. The label is now one
-  of six values. Found while measuring the request path; the rule — a label
-  of a per-request series comes from the configuration or a literal — is in
-  `AGENTS.md`, and `crates/hoike-server/tests/request_metrics.rs` holds the
-  digest label to it.
+  affected, which the released binaries and image of 0.3.0, 0.3.1 and 0.3.2
+  are. The label is now one of six values. Found while measuring the request
+  path; the rule — a label of a per-request series comes from the
+  configuration or a literal — is in `AGENTS.md`, and
+  `crates/hoike-server/tests/request_metrics.rs` holds the digest label to
+  it.
 - The container image's base, `gcr.io/distroless/cc-debian13`, carries
   `libc6 2.41-12+deb13u6`, which the image scan reports for CVE-2026-146838
   (glibc, CP1255 character set; HIGH) as of 2026-12-18. Debian 13 has no
