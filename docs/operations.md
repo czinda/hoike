@@ -1374,7 +1374,7 @@ its seal off P-256, every edge that receives its bundles stays on 0.3.2 or
 later, or the signer goes back to its P-256 seal key first (the old pin must
 still be configured on the edges).
 
-**0.3.2 → 0.3.3 and back.** Four things a 0.3.2 node accepted stop a 0.3.3
+**0.3.2 → 0.4.0 and back.** Four things a 0.3.2 node accepted stop a 0.4.0
 node, each with an error that names the fix, and the new binary's `hoike
 check` reports all of them before the restart: a `server.mode` that is not
 exactly `edge`, `signer` or `combined`; `issuer_name_hash` or
@@ -1396,7 +1396,7 @@ with `chain_generations = true` an edge on 0.3.2 refuses every chained
 generation after one it missed, so upgrade every edge first (§5, "Chained
 generations"); an edge on 0.3.2 applies no delta and pulls no bundle, so it
 needs each full bundle delivered as a file; and an audit file's chain is
-only extended by 0.3.3, so records written after a back-out are not in it.
+only extended by 0.4.0, so records written after a back-out are not in it.
 
 ### The two migrations that are not automatic
 

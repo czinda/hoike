@@ -16,7 +16,7 @@ open, unbuilt or unqualified. Source register:
 
 ## Open defects
 
-C11, C12, C17 and C18 are fixed in 0.3.3 (see the changelog); their plans stay here as the record of what was built.
+C11, C12, C17 and C18 are fixed in 0.4.0 (see the changelog); their plans stay here as the record of what was built.
 
 | ID | Item | Plan | Issue | Size | Decision needed |
 |---|---|---|---|---|---|
@@ -61,7 +61,7 @@ Each plan has a build path and a retire path. "L / S" is build / retire.
 
 | ID | Item | Plan | Issue | Size | Decision needed |
 |---|---|---|---|---|---|
-| R1 | 0.3.3: everything on `main` since 0.3.2; version prepared, tag and post-publish checks outstanding | [R-next-release.md](R-next-release.md) | [czinda/hoike#35](https://github.com/czinda/hoike/issues/35) | S | Scope and number; the tag is the owner's |
+| R1 | 0.4.0: everything on `main` since 0.3.2; version prepared, tag and post-publish checks outstanding | [R-next-release.md](R-next-release.md) | [czinda/hoike#35](https://github.com/czinda/hoike/issues/35) | S | Scope and number; the tag is the owner's |
 
 ## The five decisions
 
@@ -84,7 +84,7 @@ the options; the recommendations are:
 
 **Now — small, no decisions, and they belong in the next patch release**
 
-1. C18, C17, C12, C11 — done, in 0.3.3.
+1. C18, C17, C12, C11 — done, in 0.4.0.
 2. B4 work items 1–2 and 5–6 (PatternFly range, exact pin, stale references).
 3. G1 — the status file — so everything after it updates one place.
 

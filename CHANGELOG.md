@@ -11,7 +11,7 @@ for what is built versus what is qualified.
 
 ## [Unreleased]
 
-## [0.3.3] — 2026-12-28
+## [0.4.0] — 2026-12-28
 
 Running more than one signer, moving only what changed, and seeing what a
 fleet holds. A signer can stand by, or share a lease that fails over on its
@@ -40,7 +40,7 @@ error that names the fix: a mistyped `server.mode`, `issuer_name_hash` or
 **Upgrade every edge before switching on `chain_generations`**: readers from
 0.3.2 and earlier refuse every chained generation after one they missed. A
 node on 0.3.2 applies no delta and pulls no bundle; it needs the full bundle
-delivered as before (runbook §9, "0.3.2 → 0.3.3 and back").
+delivered as before (runbook §9, "0.3.2 → 0.4.0 and back").
 
 Both test suites pass — 598 on default features and 675 with
 `tls,metrics,pkcs11,dogtag-sync`, none failed and none ignored. The signer

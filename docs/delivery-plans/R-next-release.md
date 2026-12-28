@@ -19,12 +19,12 @@
 > the tag, post-publish verification, the site and closing the issue — remain.
 
 > *Updated 2026-12-28.* `v0.3.2` was tagged on 2026-12-17 and published. The
-> owner asked for **0.3.3** with what is on `main` at `619d91a`: the four
+> next release is **0.4.0**, with what is on `main` at `619d91a`: the four
 > carried-forward defects (C11, C12, C17, C18), the serving-path fixes, and
 > the signer standby and lease, delta generations, pull-on-announce, CRL
 > sources by URL and from a directory, health probes and the chained audit
-> file. Several of those are features and four changes can stop a
-> configuration that ran on 0.3.2, which a patch number does not suggest;
+> file. The owner chose a minor number over 0.3.3 because several of those
+> are features and four changes can stop a configuration that ran on 0.3.2;
 > the changelog and runbook §9 name each one. Checklist steps 2 to 4 are done
 > in the release pull request. Steps 5 to 8 remain, and the text below is
 > the plan as written for 0.3.2.

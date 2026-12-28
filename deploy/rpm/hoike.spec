@@ -1,4 +1,4 @@
-%global crate_version 0.3.3
+%global crate_version 0.4.0
 
 # hoike builds with the shipped feature set, not cargo's defaults: a plain
 # `cargo build --release` produces a responder with no management plane at all
@@ -128,8 +128,8 @@ install -Dpm 0644 deploy/grafana/hoike-dashboard.json \
 %{_bindir}/ahu
 
 %changelog
-* Mon Dec 28 2026 hoike maintainers <noreply@example.invalid> - 0.3.3-1
-- Version 0.3.3: standby signers and a signer lease, delta generations,
+* Mon Dec 28 2026 hoike maintainers <noreply@example.invalid> - 0.4.0-1
+- Version 0.4.0: standby signers and a signer lease, delta generations,
   bundles pulled over gossip, CRL sources by URL and from a directory, health
   probes, a chained audit file, and fixes to miss handling and CertID matching.
 
