@@ -132,6 +132,9 @@ install -Dpm 0644 deploy/grafana/hoike-dashboard.json \
 - Version 0.4.0: standby signers and a signer lease, delta generations,
   bundles pulled over gossip, CRL sources by URL and from a directory, health
   probes, a chained audit file, and fixes to miss handling and CertID matching.
+- Less work for each request answered from a bundle. Security: the
+  hoike_certid_hash_alg_total metric label no longer takes its value from
+  requests.
 
 * Thu Dec 17 2026 hoike maintainers <noreply@example.invalid> - 0.3.2-1
 - Version 0.3.2: ML-DSA and RSA bundle-seal keys, `[crypto]` policy applied to

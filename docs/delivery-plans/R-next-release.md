@@ -29,6 +29,15 @@
 > in the release pull request. Steps 5 to 8 remain, and the text below is
 > the plan as written for 0.3.2.
 
+> *Updated 2026-12-28 (later).* The owner took the request-path work
+> ([czinda/hoike#89](https://github.com/czinda/hoike/pull/89)) into 0.4.0 as
+> well: less work for each request answered from a bundle, and a metric
+> label that no longer takes its value from requests. 0.4.0 is therefore
+> `main` with that pull request merged, not `619d91a` alone; its changelog
+> entries are in the 0.4.0 section and the test counts there are for the
+> merged tree. Step 4 has to hold for that merge commit, which is the
+> release commit; the CI run on `main` after the merge covers it.
+
 ## State
 
 `v0.3.1` is published. `main` is five commits past the tag (`70ce45b..d7dd932`)

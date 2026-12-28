@@ -1686,7 +1686,10 @@ client that asks with a SHA-1 CertID is answered `unauthorized`. That is still
 what many clients send by default — `openssl ocsp` does unless given
 `-sha256`. Before switching, read `hoike_certid_hash_alg_total` on the edges
 to see what your relying parties actually send; if SHA-1 requests are a
-meaningful share, this change is an outage for them.
+meaningful share, this change is an outage for them. The `alg` label is the
+digest's OID for SHA-1 (`1.3.14.3.2.26`), SHA-224, SHA-256, SHA-384 and
+SHA-512, and `other` for any other OID a request names: the label never
+takes a value from a request, so what clients send cannot add series.
 
 **PKCS#11 keys.** `hoike check` and `hoike serve` open the token for every
 signing CA, log in, make one self-test signature per key, and print the

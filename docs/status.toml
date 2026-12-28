@@ -63,9 +63,9 @@ area = "Serving"
 title = "Capacity at scale"
 implemented = "0.2.0"
 qualified = "no"
-evidence = ["docs/operations.md §12 (single-host sizing anchors)"]
+evidence = ["docs/performance.md", "docs/operations.md §12 (single-host sizing anchors)"]
 tracking = 31
-notes = "No benchmark, load test or memory-per-entry figure."
+notes = "First figures from one laptop: a signer pass, an edge over loopback, and the request path in process (time and allocations per request). No server hardware, no network, no memory-per-entry table, no soak; whether to serve from a memory map is undecided."
 
 # ── Bundle format and admission ──────────────────────────────────────────────
 

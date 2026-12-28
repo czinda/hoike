@@ -1,15 +1,14 @@
-use axum::body::Bytes;
+use axum::body::{Body, Bytes};
 use axum::extract::{Path, State};
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, ETAG, EXPIRES, LAST_MODIFIED};
-use axum::http::{HeaderMap, HeaderValue, StatusCode};
-use axum::response::{IntoResponse, Response};
-use sha2::{Digest, Sha256};
+use axum::http::{HeaderMap, HeaderValue};
+use axum::response::Response;
 use tracing::{debug, warn};
 
 use hoike_core::{
     CONTENT_TYPE_OCSP_REQUEST, CONTENT_TYPE_OCSP_RESPONSE, INTERNAL_ERROR, LookupResult,
-    MALFORMED_REQUEST, NonceAction, Resolution, TRY_LATER, UNAUTHORIZED, decode_get_path,
-    parse_ocsp_request, validate_nonce,
+    MALFORMED_REQUEST, NonceAction, Resolution, ServedStatus, TRY_LATER, UNAUTHORIZED,
+    decode_get_path, parse_ocsp_request, validate_nonce,
 };
 
 use crate::state::AppState;
@@ -72,10 +71,13 @@ pub async fn handle_post(
 async fn process_request(state: &AppState, der_bytes: &[u8], method: &'static str) -> Response {
     let start = std::time::Instant::now();
     let (resp, ca, status) = process_request_inner(state, der_bytes).await;
-    crate::obs::record_request(&ca, method, status);
-    crate::obs::record_request_duration(&ca, start.elapsed().as_secs_f64());
+    crate::obs::record_request(ca, method, status);
+    crate::obs::record_request_duration(ca, start.elapsed().as_secs_f64());
     resp
 }
+
+/// The `ca` label of a request that no configured CA answers for.
+const UNKNOWN_CA: &str = "unknown";
 
 /// Log a multi-CertID request, at most once every ten seconds: a client that
 /// does this does it on every request.
@@ -102,19 +104,19 @@ fn log_multi_certid(ca: &str, cert_ids: usize, handling: hoike_core::config::Mul
     }
 }
 
-async fn process_request_inner(
-    state: &AppState,
+/// The CA label is borrowed from the configuration the node was started
+/// with: naming the CA a request was answered for copies nothing.
+async fn process_request_inner<'a>(
+    state: &'a AppState,
     der_bytes: &[u8],
-) -> (Response, String, &'static str) {
-    let unknown = || "unknown".to_string();
-
+) -> (Response, &'a str, &'static str) {
     let parsed = match parse_ocsp_request(der_bytes) {
         Ok(p) => p,
         Err(e) => {
             debug!(error = %e, "OCSP request parse failed");
             return (
                 ocsp_error_response(MALFORMED_REQUEST),
-                unknown(),
+                UNKNOWN_CA,
                 "malformed",
             );
         }
@@ -130,7 +132,7 @@ async fn process_request_inner(
         crate::obs::record_nonce("unknown", "unknown", "rejected");
         return (
             ocsp_error_response(MALFORMED_REQUEST),
-            unknown(),
+            UNKNOWN_CA,
             "malformed",
         );
     }
@@ -140,7 +142,7 @@ async fn process_request_inner(
         None => {
             return (
                 ocsp_error_response(MALFORMED_REQUEST),
-                unknown(),
+                UNKNOWN_CA,
                 "malformed",
             );
         }
@@ -150,6 +152,19 @@ async fn process_request_inner(
 
     // One resolution against one loaded generation: the entry search and the
     // scope a miss is judged by cannot come from different generations.
+    //
+    // What the stored response states is wanted for the request counter
+    // only. The responder asks for it the first time a record is served and
+    // keeps the answer with the record, so a response is decoded once in a
+    // generation and not once a request.
+    #[cfg(feature = "metrics")]
+    let resolution =
+        state
+            .responder
+            .resolve_classified(cert_id, &parsed.preferred_sig_algs, |response| {
+                stated_status(response, &cert_id.certid_der)
+            });
+    #[cfg(not(feature = "metrics"))]
     let resolution = state.responder.resolve(cert_id, &parsed.preferred_sig_algs);
 
     // RFC 9919 §4.1: a client sends exactly one Request, and a pre-signed
@@ -159,12 +174,12 @@ async fn process_request_inner(
     let multi_certid = state.responder.config.server.multi_certid;
     if extra_cert_ids > 0 {
         let ca = match &resolution {
-            Resolution::Hit(result) => result.ca_label.clone(),
-            Resolution::Miss(scope) => scope.ca_label.clone(),
-            Resolution::OutOfScope => unknown(),
+            Resolution::Hit(result) => result.ca_label,
+            Resolution::Miss(scope) => scope.ca_label,
+            Resolution::OutOfScope => UNKNOWN_CA,
         };
-        crate::obs::record_multi_certid(&ca, multi_certid.as_str());
-        log_multi_certid(&ca, parsed.cert_ids.len(), multi_certid);
+        crate::obs::record_multi_certid(ca, multi_certid.as_str());
+        log_multi_certid(ca, parsed.cert_ids.len(), multi_certid);
         if multi_certid == hoike_core::config::MultiCertId::Reject {
             return (ocsp_error_response(MALFORMED_REQUEST), ca, "malformed");
         }
@@ -172,7 +187,7 @@ async fn process_request_inner(
 
     match resolution {
         Resolution::Hit(result) => {
-            let ca = result.ca_label.clone();
+            let ca = result.ca_label;
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
@@ -180,21 +195,21 @@ async fn process_request_inner(
             if now < result.window.this_update_min || now >= result.window.next_update_min {
                 return (ocsp_error_response(TRY_LATER), ca, "tryLater");
             }
-            crate::obs::record_certid_alg(&ca, &cert_id.hash_alg_oid);
+            crate::obs::record_certid_alg(ca, &cert_id.hash_alg_oid);
             // Design §3.2: a serial answered by more than one configured scope
             // is a misconfiguration (re-keyed CA, cross-signing, a key shared
             // across a hierarchy migration) that must be visible as a metric,
             // not only in the router's log line.
             if result.scopes_matched > 1 {
-                crate::obs::record_routing_collision(&ca, result.scopes_matched);
+                crate::obs::record_routing_collision(ca, result.scopes_matched);
             }
 
             // Nonce policy only matters when the request carries a nonce.
             if has_nonce {
-                match result.nonce_policy.as_str() {
+                match result.nonce_policy {
                     "live" => {
-                        crate::obs::record_nonce(&ca, "live", "live");
-                        if let Some(live) = state.live_signer_for(&ca) {
+                        crate::obs::record_nonce(ca, "live", "live");
+                        if let Some(live) = state.live_signer_for(ca) {
                             let nonce_bytes = parsed.nonce.as_ref().unwrap();
                             let source = match hoike_sign::live::extract_status_for_cert(
                                 &result.response_bytes,
@@ -257,21 +272,21 @@ async fn process_request_inner(
                         return (ocsp_error_response(INTERNAL_ERROR), ca, "internalError");
                     }
                     "forward" => {
-                        crate::obs::record_nonce(&ca, "forward", "forwarded");
-                        if let Some(url) = &result.forward_to {
+                        crate::obs::record_nonce(ca, "forward", "forwarded");
+                        if let Some(url) = result.forward_to {
                             // F10/S8: select the startup-validated client built
                             // for this CA's trust policy (pinned forward_ca
                             // roots or bundled WebPKI defaults). A missing
                             // client is a config mismatch — never a fallback
                             // to another CA's roots.
-                            let Some(client) = state.forward_client_for(&ca) else {
+                            let Some(client) = state.forward_client_for(ca) else {
                                 warn!(
                                     ca = result.ca_label,
                                     "forward policy but no forwarding client was built for this CA"
                                 );
                                 return (ocsp_error_response(INTERNAL_ERROR), ca, "internalError");
                             };
-                            let insecure = forward_insecure_for(state, &ca);
+                            let insecure = forward_insecure_for(state, ca);
                             let (response, outcome) =
                                 forward_request(client, url, der_bytes, insecure).await;
                             return (response, ca, outcome.status());
@@ -284,7 +299,7 @@ async fn process_request_inner(
                     _ => {
                         // "ignore" — serve pre-signed response without nonce.
                         // RFC 9919 §3.2.1 blesses this.
-                        crate::obs::record_nonce(&ca, &result.nonce_policy, "ignored");
+                        crate::obs::record_nonce(ca, result.nonce_policy, "ignored");
                     }
                 }
             }
@@ -295,8 +310,8 @@ async fn process_request_inner(
                 size = result.response_bytes.len(),
                 "serving pre-signed response"
             );
-            let status = presigned_status_label(&result.response_bytes);
-            (ocsp_success_response(&result), ca, status)
+            let status = presigned_status_label(result.status);
+            (ocsp_success_response(result, now), ca, status)
         }
         Resolution::Miss(scope) => {
             // Authoritative-complete live path: when the matching scope sees
@@ -312,7 +327,7 @@ async fn process_request_inner(
             // answered `unauthorized` here, with no signing and no
             // forwarding, until a complete generation is admitted again.
             if has_nonce && scope.is_authoritative() {
-                let ca = scope.ca_label.clone();
+                let ca = scope.ca_label;
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap_or_default()
@@ -323,9 +338,9 @@ async fn process_request_inner(
                 if !scope.window_is_active(now) {
                     return (ocsp_error_response(TRY_LATER), ca, "tryLater");
                 }
-                if let Some(live) = state.live_signer_for(&ca) {
+                if let Some(live) = state.live_signer_for(ca) {
                     let nonce_bytes = parsed.nonce.as_ref().unwrap();
-                    crate::obs::record_nonce(&ca, "live", "live");
+                    crate::obs::record_nonce(ca, "live", "live");
                     // thisUpdate is now; nextUpdate never passes the
                     // generation's own deadline (the responder certificate's
                     // notAfter is applied inside the signer).
@@ -352,13 +367,13 @@ async fn process_request_inner(
                             (ocsp_error_response(INTERNAL_ERROR), ca, "internalError")
                         }
                     };
-                } else if let Some(url) = &scope.forward_to {
+                } else if let Some(url) = scope.forward_to {
                     // Edge node: no live signer here — forward the nonce
                     // request to the scope's signer, which synthesizes the
                     // signed unknown.
-                    if let Some(client) = state.forward_client_for(&ca) {
-                        crate::obs::record_nonce(&ca, &scope.nonce_policy, "forwarded");
-                        let insecure = forward_insecure_for(state, &ca);
+                    if let Some(client) = state.forward_client_for(ca) {
+                        crate::obs::record_nonce(ca, scope.nonce_policy, "forwarded");
+                        let insecure = forward_insecure_for(state, ca);
                         let (response, outcome) =
                             forward_request(client, url, der_bytes, insecure).await;
                         return (response, ca, outcome.status());
@@ -374,13 +389,13 @@ async fn process_request_inner(
 /// `unauthorized` for a serial this node cannot answer for: an issuer it does
 /// not serve, or a serial its bundle does not hold in a scope that cannot
 /// prove the serial was never issued.
-fn unauthorized_miss(cert_id: &hoike_core::ParsedCertId) -> (Response, String, &'static str) {
+fn unauthorized_miss(cert_id: &hoike_core::ParsedCertId) -> (Response, &'static str, &'static str) {
     debug!(
         entry_key = hex::encode(cert_id.entry_key),
         serial = hex::encode(&cert_id.serial_number),
         "no entry — returning unauthorized"
     );
-    crate::obs::record_certid_alg("unknown", &cert_id.hash_alg_oid);
+    crate::obs::record_certid_alg(UNKNOWN_CA, &cert_id.hash_alg_oid);
     crate::obs::audit!(
         event = "request_rejected",
         reason = "unauthorized",
@@ -389,7 +404,7 @@ fn unauthorized_miss(cert_id: &hoike_core::ParsedCertId) -> (Response, String, &
     );
     (
         ocsp_error_response(UNAUTHORIZED),
-        "unknown".to_string(),
+        UNKNOWN_CA,
         "unauthorized",
     )
 }
@@ -432,23 +447,29 @@ impl ForwardOutcome {
     }
 }
 
-/// Classify a pre-signed OCSP response into a `{good,revoked}` status label for
-/// the request counter. Decoding is skipped entirely (returns `"served"`) when
-/// the `metrics` feature is off, keeping the serving hot path allocation-free.
+/// What a stored response states about the certificate a request names,
+/// read from the response. A response that covers several certificates is
+/// read for that one.
 #[cfg(feature = "metrics")]
-fn presigned_status_label(response_bytes: &[u8]) -> &'static str {
-    match hoike_sign::extract_status_from_response(response_bytes) {
-        Ok(hoike_sign::LiveCertStatus::Good) => "good",
-        Ok(hoike_sign::LiveCertStatus::Unknown) => "unknown",
-        Ok(hoike_sign::LiveCertStatus::Revoked { .. }) => "revoked",
-        Err(_) => "served",
+fn stated_status(response: &[u8], cert_id_der: &[u8]) -> ServedStatus {
+    match hoike_sign::status_for_cert(response, cert_id_der) {
+        Ok(hoike_sign::LiveCertStatus::Good) => ServedStatus::Good,
+        Ok(hoike_sign::LiveCertStatus::Unknown) => ServedStatus::Unknown,
+        Ok(hoike_sign::LiveCertStatus::Revoked { .. }) => ServedStatus::Revoked,
+        Err(_) => ServedStatus::Undetermined,
     }
 }
 
-#[cfg(not(feature = "metrics"))]
-#[inline]
-fn presigned_status_label(_response_bytes: &[u8]) -> &'static str {
-    "served"
+/// The `status` label of the request counter for a pre-signed answer:
+/// `good`, `revoked` or `unknown` as the response states, and `served` when
+/// that was not asked (a build without metrics) or could not be read.
+fn presigned_status_label(status: Option<ServedStatus>) -> &'static str {
+    match status {
+        Some(ServedStatus::Good) => "good",
+        Some(ServedStatus::Revoked) => "revoked",
+        Some(ServedStatus::Unknown) => "unknown",
+        Some(ServedStatus::Undetermined) | None => "served",
+    }
 }
 
 /// Forward a nonce-bearing OCSP request upstream over `client` — the
@@ -558,25 +579,19 @@ async fn forward_request(
     }
 }
 
-fn ocsp_success_response(result: &LookupResult) -> Response {
+/// The answer for a stored response: the response itself, cacheable until
+/// its generation's nextUpdate (RFC 9919 §7.2).
+///
+/// `now` is the time the request is judged at. The `ETag` and the two dates
+/// come with the lookup; only `max-age` depends on the request.
+fn ocsp_success_response(result: LookupResult<'_>, now: u64) -> Response {
     let window = &result.window;
-
-    // Per-result expiry check (the bundle-level check in process_request
-    // catches most cases, but a multi-CA deployment may have bundles with
-    // different windows).
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
+    // A stored response is not sent outside its generation's window,
+    // whatever the caller has checked: nothing is stated about a
+    // generation that has not started or has expired.
     if now < window.this_update_min || now >= window.next_update_min {
         return ocsp_error_response(TRY_LATER);
     }
-
-    let etag = format!(
-        "\"{}\"",
-        hex::encode(Sha256::digest(&result.response_bytes))
-    );
-
     let validity_secs = window
         .next_update_min
         .saturating_sub(window.this_update_min);
@@ -586,105 +601,227 @@ fn ocsp_success_response(result: &LookupResult) -> Response {
     let scaled = (validity_secs as f64 * result.max_age_fraction) as u64;
     let max_age = scaled.min(window.next_update_min.saturating_sub(now));
 
-    let cache_control = format!("max-age={max_age}, public, no-transform, must-revalidate");
+    let mut response = ocsp_response(Body::from(result.response_bytes), 4);
+    let headers = response.headers_mut();
+    headers.insert(ETAG, etag_value(&result.response_digest));
+    headers.insert(CACHE_CONTROL, cache_control_value(max_age));
+    // Last-Modified: thisUpdate; Expires: nextUpdate.
+    if let Some(date) = result.last_modified {
+        headers.insert(LAST_MODIFIED, ascii_value(date.as_bytes()));
+    }
+    if let Some(date) = result.expires {
+        headers.insert(EXPIRES, ascii_value(date.as_bytes()));
+    }
+    response
+}
 
-    let mut headers = HeaderMap::new();
+/// `200 OK` with `body` as an OCSP response and room for `more` headers.
+/// Every OCSP answer is a 200: the outcome is in the body.
+fn ocsp_response(body: Body, more: usize) -> Response {
+    let mut response = Response::new(body);
+    let headers = response.headers_mut();
+    headers.reserve(1 + more);
     headers.insert(
         CONTENT_TYPE,
         HeaderValue::from_static(CONTENT_TYPE_OCSP_RESPONSE),
     );
-    headers.insert(ETAG, HeaderValue::from_str(&etag).unwrap());
-    headers.insert(
-        CACHE_CONTROL,
-        HeaderValue::from_str(&cache_control).unwrap(),
-    );
-
-    // Last-Modified: thisUpdate (RFC 9919 §7.2)
-    if let Ok(last_modified_time) = std::time::SystemTime::UNIX_EPOCH
-        .checked_add(std::time::Duration::from_secs(window.this_update_min))
-        .ok_or(())
-    {
-        if let Ok(formatted) = httpdate_format(last_modified_time) {
-            headers.insert(LAST_MODIFIED, HeaderValue::from_str(&formatted).unwrap());
-        }
-    }
-
-    // Expires: nextUpdate
-    if let Ok(expires_time) = std::time::SystemTime::UNIX_EPOCH
-        .checked_add(std::time::Duration::from_secs(window.next_update_min))
-        .ok_or(())
-    {
-        if let Ok(formatted) = httpdate_format(expires_time) {
-            headers.insert(EXPIRES, HeaderValue::from_str(&formatted).unwrap());
-        }
-    }
-
-    (StatusCode::OK, headers, result.response_bytes.clone()).into_response()
+    response
 }
 
-fn ocsp_error_response(status_der: &[u8]) -> Response {
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        CONTENT_TYPE,
-        HeaderValue::from_static(CONTENT_TYPE_OCSP_RESPONSE),
-    );
-    headers.insert(
-        CACHE_CONTROL,
-        HeaderValue::from_static("no-cache, no-store"),
-    );
-
-    (StatusCode::OK, headers, status_der.to_vec()).into_response()
+/// A header value from octets this module wrote itself.
+fn ascii_value(octets: &[u8]) -> HeaderValue {
+    HeaderValue::from_bytes(octets).expect("a header value written from visible ASCII")
 }
 
-/// HTTP response for a live-signed OCSP response (nonce-bearing).
-/// Not cached — the nonce makes it unique.
+/// The `ETag` of a response: its SHA-256 in hexadecimal, quoted.
+fn etag_value(digest: &[u8; 32]) -> HeaderValue {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut etag = [b'"'; 66];
+    for (pair, octet) in etag[1..65].chunks_exact_mut(2).zip(digest) {
+        pair[0] = HEX[usize::from(octet >> 4)];
+        pair[1] = HEX[usize::from(octet & 0x0f)];
+    }
+    ascii_value(&etag)
+}
+
+/// `max-age=<seconds>, public, no-transform, must-revalidate`.
+fn cache_control_value(max_age: u64) -> HeaderValue {
+    const PREFIX: &[u8] = b"max-age=";
+    const SUFFIX: &[u8] = b", public, no-transform, must-revalidate";
+    // A u64 has at most 20 decimal digits.
+    let mut digits = [0u8; 20];
+    let mut first = digits.len();
+    let mut rest = max_age;
+    loop {
+        first -= 1;
+        digits[first] = b'0' + (rest % 10) as u8;
+        rest /= 10;
+        if rest == 0 {
+            break;
+        }
+    }
+    let digits = &digits[first..];
+
+    let mut value = [0u8; PREFIX.len() + 20 + SUFFIX.len()];
+    let length = PREFIX.len() + digits.len() + SUFFIX.len();
+    value[..PREFIX.len()].copy_from_slice(PREFIX);
+    value[PREFIX.len()..PREFIX.len() + digits.len()].copy_from_slice(digits);
+    value[PREFIX.len() + digits.len()..length].copy_from_slice(SUFFIX);
+    ascii_value(&value[..length])
+}
+
+/// One of the fixed error responses. Never cached.
+fn ocsp_error_response(status_der: &'static [u8]) -> Response {
+    uncached(Body::from(Bytes::from_static(status_der)))
+}
+
+/// HTTP response for a live-signed OCSP response (nonce-bearing), or one
+/// relayed from the signer. Not cached — the nonce makes it unique.
 fn live_response(response_bytes: &[u8]) -> Response {
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        CONTENT_TYPE,
-        HeaderValue::from_static(CONTENT_TYPE_OCSP_RESPONSE),
-    );
-    headers.insert(
+    uncached(Body::from(Bytes::copy_from_slice(response_bytes)))
+}
+
+fn uncached(body: Body) -> Response {
+    let mut response = ocsp_response(body, 1);
+    response.headers_mut().insert(
         CACHE_CONTROL,
         HeaderValue::from_static("no-cache, no-store"),
     );
-    (StatusCode::OK, headers, response_bytes.to_vec()).into_response()
+    response
 }
 
-fn httpdate_format(time: std::time::SystemTime) -> std::result::Result<String, ()> {
-    let duration = time.duration_since(std::time::UNIX_EPOCH).map_err(|_| ())?;
-    let secs = duration.as_secs();
+#[cfg(test)]
+mod caching {
+    use super::*;
+    use hoike_core::HttpDate;
 
-    let days = secs / 86400;
-    let time_of_day = secs % 86400;
-    let hours = time_of_day / 3600;
-    let minutes = (time_of_day % 3600) / 60;
-    let seconds = time_of_day % 60;
+    /// A day, from second 1,000,000.
+    const DAY: ahu::Window = ahu::Window {
+        produced_at: 1_000_000,
+        this_update_min: 1_000_000,
+        next_update_min: 1_086_400,
+        next_update_max: 1_090_000,
+    };
+    const DIRECTIVES: &str = ", public, no-transform, must-revalidate";
 
-    let weekday = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"][(days % 7) as usize];
+    /// The answer for a stored response looked up at `now` in a CA
+    /// advertising `max_age_fraction` of its window.
+    fn answer(max_age_fraction: f64, now: u64) -> Response {
+        ocsp_success_response(
+            LookupResult {
+                response_bytes: b"stored".to_vec(),
+                response_digest: [0; 32],
+                status: None,
+                window: DAY,
+                last_modified: HttpDate::from_unix(DAY.this_update_min),
+                expires: HttpDate::from_unix(DAY.next_update_min),
+                ca_label: "ca",
+                nonce_policy: "ignore",
+                forward_to: None,
+                max_age_fraction,
+                scopes_matched: 1,
+            },
+            now,
+        )
+    }
 
-    let (year, month, day) = days_to_ymd(days);
-    let month_name = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ][(month - 1) as usize];
+    fn cache_control(max_age_fraction: f64, now: u64) -> String {
+        answer(max_age_fraction, now).headers()[CACHE_CONTROL]
+            .to_str()
+            .unwrap()
+            .to_string()
+    }
 
-    Ok(format!(
-        "{weekday}, {day:02} {month_name} {year} {hours:02}:{minutes:02}:{seconds:02} GMT"
-    ))
-}
+    #[test]
+    fn max_age_is_a_share_of_the_window_and_ends_with_it() {
+        // Half a day, for as long as half a day is left.
+        assert_eq!(
+            cache_control(0.5, 1_000_000),
+            format!("max-age=43200{DIRECTIVES}")
+        );
+        assert_eq!(
+            cache_control(0.5, 1_043_200),
+            format!("max-age=43200{DIRECTIVES}")
+        );
+        // Then what is left, to the second.
+        assert_eq!(
+            cache_control(0.5, 1_043_201),
+            format!("max-age=43199{DIRECTIVES}")
+        );
+        assert_eq!(
+            cache_control(0.5, 1_086_399),
+            format!("max-age=1{DIRECTIVES}")
+        );
+        // The share is the CA's.
+        assert_eq!(
+            cache_control(0.25, 1_000_000),
+            format!("max-age=21600{DIRECTIVES}")
+        );
+        assert_eq!(
+            cache_control(1.0, 1_000_000),
+            format!("max-age=86400{DIRECTIVES}")
+        );
+    }
 
-fn days_to_ymd(days: u64) -> (u64, u64, u64) {
-    let z = days + 719468;
-    let era = z / 146097;
-    let doe = z - era * 146097;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = if m <= 2 { y + 1 } else { y };
-    (y, m, d)
+    /// Before thisUpdate and from nextUpdate on, the answer is `tryLater`
+    /// with nothing a cache may keep, whoever asked for it to be built.
+    #[tokio::test]
+    async fn a_stored_response_is_not_sent_outside_its_window() {
+        for now in [0, 999_999, 1_086_400, 1_090_000, u64::MAX] {
+            let response = answer(0.5, now);
+            assert_eq!(
+                response.headers()[CACHE_CONTROL],
+                "no-cache, no-store",
+                "{now}"
+            );
+            for header in [ETAG, LAST_MODIFIED, EXPIRES] {
+                assert!(!response.headers().contains_key(&header), "{now} {header}");
+            }
+            let body = axum::body::to_bytes(response.into_body(), 64)
+                .await
+                .unwrap();
+            assert_eq!(&body[..], TRY_LATER, "{now}");
+        }
+        // Inside it, from the first second to the last.
+        for now in [1_000_000, 1_086_399] {
+            let response = answer(0.5, now);
+            assert!(response.headers().contains_key(ETAG), "{now}");
+            let body = axum::body::to_bytes(response.into_body(), 64)
+                .await
+                .unwrap();
+            assert_eq!(&body[..], b"stored", "{now}");
+        }
+    }
+
+    #[test]
+    fn cache_control_is_written_for_any_number_of_seconds() {
+        for max_age in [0, 9, 10, 99, 100, 43_200, 4_294_967_296, u64::MAX] {
+            assert_eq!(
+                cache_control_value(max_age).to_str().unwrap(),
+                format!("max-age={max_age}{DIRECTIVES}")
+            );
+        }
+    }
+
+    #[test]
+    fn an_etag_is_the_digest_in_quoted_lowercase_hex() {
+        let mut digest = [0u8; 32];
+        for (octet, value) in digest.iter_mut().zip(
+            [0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef]
+                .into_iter()
+                .cycle(),
+        ) {
+            *octet = value;
+        }
+        digest[31] = 0xf0;
+        assert_eq!(
+            etag_value(&digest).to_str().unwrap(),
+            concat!(
+                "\"0123456789abcdef0123456789abcdef",
+                "0123456789abcdef0123456789abcdf0\""
+            )
+        );
+    }
 }
 
 #[cfg(test)]

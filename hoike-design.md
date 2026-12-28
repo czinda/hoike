@@ -568,7 +568,7 @@ Metrics (Prometheus):
 ```
 hoike_requests_total{ca,method,status}          # status: good|revoked|unknown|unauthorized|malformed
 hoike_request_duration_seconds{ca}
-hoike_certid_hash_alg_total{ca,alg}             # watch SHA-1 decline to zero
+hoike_certid_hash_alg_total{ca,alg}             # alg: OID of SHA-1 or SHA-224/256/384/512, else "other"; watch SHA-1 decline to zero
 hoike_nonce_requests_total{ca,policy,outcome}
 hoike_bundle_epoch{ca,producer}                 # gauge; alert on staleness
 hoike_bundle_entries{ca}
