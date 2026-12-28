@@ -72,7 +72,7 @@ pub async fn ocsp_query(
         issuer_key_hash: ikh,
         serial_number: serial,
         // build_certid_der() hardcodes the SHA-256 AlgorithmIdentifier.
-        hash_alg_oid: "2.16.840.1.101.3.4.2.1".to_string(),
+        hash_alg_oid: "2.16.840.1.101.3.4.2.1".into(),
     };
 
     match state.responder.lookup(&parsed, &preferred_algs) {

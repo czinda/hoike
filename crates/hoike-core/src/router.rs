@@ -9,6 +9,7 @@ use crate::admission::admit_bundle;
 use crate::config::Config;
 use crate::error::{CoreError, Result};
 use crate::request::ParsedCertId;
+use crate::served::{HttpDate, ServedBundle, ServedRecord, ServedStatus};
 use crate::state::StateStore;
 use crate::storage::StateDirectoryLock;
 use ahu::Bundle;
@@ -24,14 +25,19 @@ type ScopeKey = (Vec<u8>, Vec<u8>);
 pub struct ScopeEntry {
     pub bundle_idx: usize,
     pub ca_label: String,
-    pub nonce_policy: String,
+    /// The `[[ca]]` block this scope was registered for, by its position in
+    /// the configuration; `None` without `[[ca]]` blocks. What a request is
+    /// answered under — nonce policy, forwarding target, `max-age` — is read
+    /// from that block, so there is one copy of it and a result can borrow
+    /// it (`ResponderState::ca_settings`).
+    pub ca_index: Option<usize>,
     /// The completeness in force for this scope: `authoritative-complete`
     /// only when the local configuration asks for it *and* the admitted
     /// manifest scope claims it. Either side saying `partial` makes it
     /// `partial`. The signer downgrades a generation whose proof lapsed by
     /// writing `partial` into the manifest, so this value follows each
     /// generation without a configuration change.
-    pub completeness: String,
+    pub completeness: &'static str,
     /// What the local configuration asks for (`CaConfig.completeness`).
     pub configured_completeness: String,
     /// This manifest scope's own epoch.
@@ -39,26 +45,100 @@ pub struct ScopeEntry {
     /// The CertID digest this scope was built for, dotted-decimal, or `None`
     /// when the manifest's value is not an OID.
     pub hash_alg_oid: Option<String>,
-    pub forward_to: Option<String>,
-    /// Fraction of the validity window advertised as HTTP `max-age` for this
-    /// scope's responses (from `CaConfig.max_age_fraction`).
-    pub max_age_fraction: f64,
+}
+
+/// Scope keys in order, each with the scopes registered under it in
+/// configuration order.
+///
+/// A node serves from a handful of scopes to a few hundred, so searching the
+/// sorted keys is a few comparisons, and a request's two hashes are compared
+/// where they lie: nothing is copied or hashed to route it.
+struct ScopeTable(Vec<(ScopeKey, Vec<ScopeEntry>)>);
+
+impl ScopeTable {
+    fn new(entries: HashMap<ScopeKey, Vec<ScopeEntry>>) -> Self {
+        let mut table: Vec<_> = entries.into_iter().collect();
+        table.sort_by(|a, b| a.0.cmp(&b.0));
+        ScopeTable(table)
+    }
+
+    /// The scopes registered for a CertID's issuer hashes. They are matched
+    /// as two values, each against its counterpart.
+    fn get(&self, issuer_name_hash: &[u8], issuer_key_hash: &[u8]) -> Option<&[ScopeEntry]> {
+        let wanted = (issuer_name_hash, issuer_key_hash);
+        let at = self
+            .0
+            .binary_search_by(|((name, key), _)| (name.as_slice(), key.as_slice()).cmp(&wanted))
+            .ok()?;
+        Some(&self.0[at].1)
+    }
+
+    /// Every registered scope, by routing key and then configuration order.
+    fn scopes(&self) -> impl Iterator<Item = &ScopeEntry> {
+        self.0.iter().flat_map(|(_, scopes)| scopes)
+    }
+
+    /// Number of distinct routing keys.
+    fn len(&self) -> usize {
+        self.0.len()
+    }
 }
 
 /// The loaded working set: bundles indexed by CA scope for routing.
 pub struct ScopeMap {
-    entries: HashMap<ScopeKey, Vec<ScopeEntry>>,
-    bundles: Vec<Arc<Bundle>>,
+    entries: ScopeTable,
+    bundles: Vec<ServedBundle>,
 }
 
-/// Result of a successful lookup — the response bytes plus the window
-/// from the serving bundle for HTTP header generation.
-pub struct LookupResult {
+impl ScopeMap {
+    fn new(entries: HashMap<ScopeKey, Vec<ScopeEntry>>, bundles: Vec<Bundle>) -> Self {
+        ScopeMap {
+            entries: ScopeTable::new(entries),
+            bundles: bundles.into_iter().map(ServedBundle::new).collect(),
+        }
+    }
+}
+
+/// What a request is answered under, from the `[[ca]]` block of its scope.
+struct CaSettings<'a> {
+    label: &'a str,
+    nonce_policy: &'a str,
+    forward_to: Option<&'a str>,
+    max_age_fraction: f64,
+}
+
+/// How the one bundle of a configuration without `[[ca]]` blocks is served.
+const UNCONFIGURED_CA: CaSettings<'static> = CaSettings {
+    label: "default",
+    nonce_policy: "ignore",
+    forward_to: None,
+    max_age_fraction: 0.5,
+};
+
+/// Result of a successful lookup: the stored response, and what the HTTP
+/// answer is made from beside it.
+///
+/// The per-CA settings are borrowed from the configuration the responder
+/// was started with, which outlives every generation; nothing here borrows
+/// the working set, so a result may be held across a reload.
+pub struct LookupResult<'a> {
+    /// One copy of the stored response, the caller's to send.
     pub response_bytes: Vec<u8>,
+    /// SHA-256 of `response_bytes`: the HTTP `ETag`.
+    pub response_digest: [u8; 32],
+    /// What the response states about the certificate, for a caller that
+    /// asked ([`ResponderState::resolve_classified`]).
+    pub status: Option<ServedStatus>,
     pub window: ahu::Window,
-    pub ca_label: String,
-    pub nonce_policy: String,
-    pub forward_to: Option<String>,
+    /// The window's thisUpdate as an HTTP date (`Last-Modified`).
+    pub last_modified: Option<HttpDate>,
+    /// The window's nextUpdate as an HTTP date (`Expires`).
+    pub expires: Option<HttpDate>,
+    pub ca_label: &'a str,
+    pub nonce_policy: &'a str,
+    pub forward_to: Option<&'a str>,
+    /// Fraction of the validity window advertised as HTTP `max-age`
+    /// (`CaConfig.max_age_fraction`).
     pub max_age_fraction: f64,
     /// How many configured scopes held an entry for this serial. Normally 1.
     ///
@@ -78,12 +158,12 @@ pub struct LookupResult {
 /// the decision about a miss can never be made against a different generation
 /// than the one that was searched.
 #[derive(Debug, Clone)]
-pub struct MissScope {
-    pub ca_label: String,
-    pub nonce_policy: String,
-    pub forward_to: Option<String>,
+pub struct MissScope<'a> {
+    pub ca_label: &'a str,
+    pub nonce_policy: &'a str,
+    pub forward_to: Option<&'a str>,
     /// The effective completeness of the scope (see [`ScopeEntry::completeness`]).
-    pub completeness: String,
+    pub completeness: &'static str,
     /// The validity window of the generation that was searched.
     pub window: ahu::Window,
     /// Whether the request's CertID is one this scope could hold an entry
@@ -93,7 +173,7 @@ pub struct MissScope {
     pub certid_matches_scope: bool,
 }
 
-impl MissScope {
+impl MissScope<'_> {
     /// Whether this node may state that the serial was never issued: the
     /// scope is effectively `authoritative-complete` and the CertID is one
     /// the scope indexes. The caller still has to check the window.
@@ -108,11 +188,11 @@ impl MissScope {
 }
 
 /// Where a CertID resolves against one loaded working set.
-pub enum Resolution {
+pub enum Resolution<'a> {
     /// A bundle holds an entry for the serial.
-    Hit(LookupResult),
+    Hit(LookupResult<'a>),
     /// The issuer is one this node serves, but no bundle holds the serial.
-    Miss(MissScope),
+    Miss(MissScope<'a>),
     /// No loaded scope matches the CertID's issuer hashes.
     OutOfScope,
 }
@@ -172,7 +252,7 @@ struct Propagation {
 /// have been off for a week. After that, a later revocation time is one
 /// measurement.
 fn note_propagation(seen: &mut HashMap<String, Propagation>, map: &ScopeMap, now: u64) {
-    for entry in map.entries.values().flatten() {
+    for entry in map.entries.scopes() {
         let Some(stamp) = map.bundles[entry.bundle_idx].manifest.newest_revocation() else {
             continue;
         };
@@ -404,19 +484,14 @@ impl ResponderState {
                     register_bundle_scopes(
                         &bundle,
                         0,
-                        "default",
-                        "ignore",
-                        "authoritative-complete",
                         None,
-                        0.5,
+                        UNCONFIGURED_CA.label,
+                        COMPLETE,
                         &mut entries,
                     );
                     state_store.commit(candidate)?;
                     return Ok(Self {
-                        scope_map: ArcSwap::from_pointee(ScopeMap {
-                            entries,
-                            bundles: vec![Arc::new(bundle)],
-                        }),
+                        scope_map: ArcSwap::from_pointee(ScopeMap::new(entries, vec![bundle])),
                         config,
                         state_store: Mutex::new(state_store),
                         writer_guard: guard,
@@ -460,35 +535,95 @@ impl ResponderState {
     /// snapshot of the working set. A reload that lands between two separate
     /// calls could otherwise pair a miss in one generation with the
     /// completeness of another.
-    pub fn resolve(&self, cert_id: &ParsedCertId, preferred_algs: &[u16]) -> Resolution {
+    pub fn resolve(&self, cert_id: &ParsedCertId, preferred_algs: &[u16]) -> Resolution<'_> {
+        self.resolve_with(cert_id, preferred_algs, None::<fn(&[u8]) -> ServedStatus>)
+    }
+
+    /// [`resolve`](Self::resolve), and for a hit also what the stored
+    /// response states about the certificate ([`LookupResult::status`]).
+    ///
+    /// `classify` reads a stored response for this CertID. It is asked the
+    /// first time a record is served and its answer is kept with the record
+    /// until the generation is replaced, so it must depend on nothing but
+    /// the response and the certificate the record was stored for.
+    pub fn resolve_classified(
+        &self,
+        cert_id: &ParsedCertId,
+        preferred_algs: &[u16],
+        classify: impl FnOnce(&[u8]) -> ServedStatus,
+    ) -> Resolution<'_> {
+        self.resolve_with(cert_id, preferred_algs, Some(classify))
+    }
+
+    fn resolve_with<F>(
+        &self,
+        cert_id: &ParsedCertId,
+        preferred_algs: &[u16],
+        classify: Option<F>,
+    ) -> Resolution<'_>
+    where
+        F: FnOnce(&[u8]) -> ServedStatus,
+    {
         let map = self.scope_map.load();
-        let key = (
-            cert_id.issuer_name_hash.clone(),
-            cert_id.issuer_key_hash.clone(),
-        );
-        let Some(scope_entries) = map.entries.get(&key) else {
+        let Some(scope_entries) = map
+            .entries
+            .get(&cert_id.issuer_name_hash, &cert_id.issuer_key_hash)
+        else {
             return Resolution::OutOfScope;
         };
-        if let Some(hit) = find_entry(&map, scope_entries, cert_id, preferred_algs) {
-            return Resolution::Hit(hit);
+        if let Some(found) = find_entry(&map, scope_entries, cert_id, preferred_algs) {
+            let ca = self.ca_settings(found.entry);
+            return Resolution::Hit(LookupResult {
+                response_digest: found.record.digest(),
+                status: classify.map(|classify| found.record.status(classify)),
+                response_bytes: found.record.response.to_vec(),
+                window: found.bundle.manifest.window.clone(),
+                last_modified: found.bundle.last_modified(),
+                expires: found.bundle.expires(),
+                ca_label: ca.label,
+                nonce_policy: ca.nonce_policy,
+                forward_to: ca.forward_to,
+                max_age_fraction: ca.max_age_fraction,
+                scopes_matched: found.matched,
+            });
         }
         // First scope by configuration order, the rule collisions use too.
         let Some(entry) = scope_entries.first() else {
             return Resolution::OutOfScope;
         };
-        let digest_ok = entry.hash_alg_oid.as_deref() == Some(cert_id.hash_alg_oid.as_str());
+        let digest_ok = entry.hash_alg_oid.as_deref() == Some(&*cert_id.hash_alg_oid);
         let parameters_ok = matches!(
             crate::certid::digest_parameters_of(&cert_id.certid_der),
             Some(crate::certid::DigestParameters::Absent | crate::certid::DigestParameters::Null)
         );
+        let ca = self.ca_settings(entry);
         Resolution::Miss(MissScope {
-            ca_label: entry.ca_label.clone(),
-            nonce_policy: entry.nonce_policy.clone(),
-            forward_to: entry.forward_to.clone(),
-            completeness: entry.completeness.clone(),
+            ca_label: ca.label,
+            nonce_policy: ca.nonce_policy,
+            forward_to: ca.forward_to,
+            completeness: entry.completeness,
             window: map.bundles[entry.bundle_idx].manifest.window.clone(),
             certid_matches_scope: digest_ok && parameters_ok,
         })
+    }
+
+    /// The settings of the `[[ca]]` block a scope was registered for,
+    /// borrowed from the configuration: it does not change while the process
+    /// runs, so a result can carry them without a copy and without holding
+    /// the working set.
+    fn ca_settings(&self, entry: &ScopeEntry) -> CaSettings<'_> {
+        match entry.ca_index.and_then(|at| self.config.ca.get(at)) {
+            Some(ca) => {
+                debug_assert_eq!(ca.label, entry.ca_label);
+                CaSettings {
+                    label: &ca.label,
+                    nonce_policy: &ca.nonce_policy,
+                    forward_to: ca.forward_to.as_deref(),
+                    max_age_fraction: ca.max_age_fraction,
+                }
+            }
+            None => UNCONFIGURED_CA,
+        }
     }
 
     /// Look up a CertID across all loaded CA scopes.
@@ -501,14 +636,15 @@ impl ResponderState {
     /// A CertID whose SHA-1 or SHA-2 digest parameters are absent finds the
     /// entry stored under the NULL encoding, and the reverse
     /// ([`crate::certid`]). The exact encoding is tried first.
-    pub fn lookup(&self, cert_id: &ParsedCertId, preferred_algs: &[u16]) -> Option<LookupResult> {
-        let map = self.scope_map.load();
-        let key = (
-            cert_id.issuer_name_hash.clone(),
-            cert_id.issuer_key_hash.clone(),
-        );
-        let scope_entries = map.entries.get(&key)?;
-        find_entry(&map, scope_entries, cert_id, preferred_algs)
+    pub fn lookup(
+        &self,
+        cert_id: &ParsedCertId,
+        preferred_algs: &[u16],
+    ) -> Option<LookupResult<'_>> {
+        match self.resolve(cert_id, preferred_algs) {
+            Resolution::Hit(result) => Some(result),
+            Resolution::Miss(_) | Resolution::OutOfScope => None,
+        }
     }
 
     /// Get the first loaded bundle's window (for backward compatibility
@@ -540,17 +676,16 @@ impl ResponderState {
     /// Get info about all loaded scopes for diagnostics.
     pub fn scope_info(&self) -> Vec<(String, u64, String)> {
         let map = self.scope_map.load();
-        let mut info = Vec::new();
-        for entries in map.entries.values() {
-            for entry in entries {
-                info.push((
+        map.entries
+            .scopes()
+            .map(|entry| {
+                (
                     entry.ca_label.clone(),
                     entry.epoch,
-                    entry.completeness.clone(),
-                ));
-            }
-        }
-        info
+                    entry.completeness.to_string(),
+                )
+            })
+            .collect()
     }
 
     /// Put a working set into service, noting what it says about how long
@@ -573,22 +708,20 @@ impl ResponderState {
             .map(|seen| seen.clone())
             .unwrap_or_default();
         let mut out = Vec::new();
-        for entries in map.entries.values() {
-            for entry in entries {
-                let bundle = &map.bundles[entry.bundle_idx];
-                out.push(ScopeDetail {
-                    ca_label: entry.ca_label.clone(),
-                    producer_id: bundle.manifest.producer_id.clone(),
-                    bundle_id: bundle.manifest.bundle_id.to_string(),
-                    epoch: entry.epoch,
-                    completeness: entry.completeness.clone(),
-                    configured_completeness: entry.configured_completeness.clone(),
-                    entry_count: bundle.manifest.entry_count,
-                    window: bundle.manifest.window.clone(),
-                    newest_revocation: bundle.manifest.newest_revocation(),
-                    revocation_lag_secs: seen.get(&entry.ca_label).and_then(|p| p.lag_secs),
-                });
-            }
+        for entry in map.entries.scopes() {
+            let bundle = &map.bundles[entry.bundle_idx];
+            out.push(ScopeDetail {
+                ca_label: entry.ca_label.clone(),
+                producer_id: bundle.manifest.producer_id.clone(),
+                bundle_id: bundle.manifest.bundle_id.to_string(),
+                epoch: entry.epoch,
+                completeness: entry.completeness.to_string(),
+                configured_completeness: entry.configured_completeness.clone(),
+                entry_count: bundle.manifest.entry_count,
+                window: bundle.manifest.window.clone(),
+                newest_revocation: bundle.manifest.newest_revocation(),
+                revocation_lag_secs: seen.get(&entry.ca_label).and_then(|p| p.lag_secs),
+            });
         }
         out
     }
@@ -738,28 +871,26 @@ impl ResponderState {
         };
         let map = self.scope_map.load();
         let mut out: Vec<CommittedBundle> = Vec::new();
-        for entries in map.entries.values() {
-            for entry in entries {
-                if out.iter().any(|b| b.label == entry.ca_label) {
-                    continue;
-                }
-                let Some(path) = store.active_bundles().get(&entry.ca_label) else {
-                    continue;
-                };
-                let bundle = &map.bundles[entry.bundle_idx];
-                out.push(CommittedBundle {
-                    label: entry.ca_label.clone(),
-                    path: path.clone(),
-                    producer_id: bundle.manifest.producer_id.clone(),
-                    manifest_digest: ahu::manifest_digest(&bundle.manifest_bytes),
-                    scopes: bundle
-                        .manifest
-                        .ca_scopes
-                        .iter()
-                        .map(|s| (s.issuer_key_hash.clone(), s.epoch))
-                        .collect(),
-                });
+        for entry in map.entries.scopes() {
+            if out.iter().any(|b| b.label == entry.ca_label) {
+                continue;
             }
+            let Some(path) = store.active_bundles().get(&entry.ca_label) else {
+                continue;
+            };
+            let bundle = &map.bundles[entry.bundle_idx];
+            out.push(CommittedBundle {
+                label: entry.ca_label.clone(),
+                path: path.clone(),
+                producer_id: bundle.manifest.producer_id.clone(),
+                manifest_digest: ahu::manifest_digest(&bundle.manifest_bytes),
+                scopes: bundle
+                    .manifest
+                    .ca_scopes
+                    .iter()
+                    .map(|s| (s.issuer_key_hash.clone(), s.epoch))
+                    .collect(),
+            });
         }
         out.sort_by(|a, b| a.label.cmp(&b.label));
         out
@@ -814,53 +945,58 @@ impl ResponderState {
     }
 }
 
+/// The entry a request is answered from.
+struct Found<'m> {
+    entry: &'m ScopeEntry,
+    bundle: &'m ServedBundle,
+    record: ServedRecord<'m>,
+    /// How many scopes hold an entry for the serial (see
+    /// [`LookupResult::scopes_matched`]).
+    matched: usize,
+}
+
 /// Search every scope registered for a CertID's issuer for an entry.
 ///
 /// The CertID's own encoding is searched first. If nothing holds it, the
 /// other digest-parameter encoding of the same CertID is searched
 /// ([`crate::certid::alternate_entry_key`]). The second key is only computed
 /// on a miss, so a hit costs what it did before.
-fn find_entry(
-    map: &ScopeMap,
-    scope_entries: &[ScopeEntry],
+fn find_entry<'m>(
+    map: &'m ScopeMap,
+    scope_entries: &'m [ScopeEntry],
     cert_id: &ParsedCertId,
     preferred_algs: &[u16],
-) -> Option<LookupResult> {
+) -> Option<Found<'m>> {
+    // The first scope by configuration order that holds the entry, and how
+    // many hold it.
     let search = |entry_key: &[u8; 32]| {
-        let mut hits: Vec<(&ScopeEntry, Vec<u8>, ahu::Window)> = Vec::new();
+        let mut first: Option<Found<'m>> = None;
+        let mut matched = 0;
         for entry in scope_entries {
             let bundle = &map.bundles[entry.bundle_idx];
-            let found = if preferred_algs.is_empty() {
-                bundle.lookup(entry_key)
-            } else {
-                bundle.lookup_preferred(entry_key, preferred_algs)
-            };
-            if let Some(response_bytes) = found {
-                hits.push((
+            if let Some(record) = bundle.find(entry_key, preferred_algs) {
+                matched += 1;
+                first.get_or_insert(Found {
                     entry,
-                    response_bytes.to_vec(),
-                    bundle.manifest.window.clone(),
-                ));
+                    bundle,
+                    record,
+                    matched: 0,
+                });
             }
         }
-        hits
+        first.map(|found| Found { matched, ..found })
     };
 
-    let mut hits = search(&cert_id.entry_key);
-    if hits.is_empty() {
-        if let Some(other) = crate::certid::alternate_entry_key(&cert_id.certid_der) {
-            hits = search(&other);
-        }
-    }
+    let found = search(&cert_id.entry_key).or_else(|| {
+        crate::certid::alternate_entry_key(&cert_id.certid_der).and_then(|other| search(&other))
+    })?;
 
-    let matched = hits.len();
-    let (entry, response_bytes, window) = hits.into_iter().next()?;
-    if matched > 1 {
+    if found.matched > 1 {
         warn!(
-            count = matched,
+            count = found.matched,
             serial = hex::encode(&cert_id.serial_number),
             issuer_key_hash = hex::encode(&cert_id.issuer_key_hash),
-            answered_from = entry.ca_label,
+            answered_from = found.entry.ca_label,
             "multiple scopes hold entry for same serial — answering from first by config order"
         );
         // Audited as well as logged: a wrong-status investigation starts
@@ -869,21 +1005,13 @@ fn find_entry(
         warn!(
             target: "audit",
             event = "routing_collision",
-            scopes = matched,
+            scopes = found.matched,
             serial = %hex::encode(&cert_id.serial_number),
-            ca = entry.ca_label,
+            ca = found.entry.ca_label,
             "several CA scopes answer for one serial"
         );
     }
-    Some(LookupResult {
-        response_bytes,
-        window,
-        ca_label: entry.ca_label.clone(),
-        nonce_policy: entry.nonce_policy.clone(),
-        forward_to: entry.forward_to.clone(),
-        max_age_fraction: entry.max_age_fraction,
-        scopes_matched: matched,
-    })
+    Some(found)
 }
 
 fn validate_nonce_config(config: &Config) -> Result<()> {
@@ -945,7 +1073,7 @@ fn load_scope_map(config: &Config, state_store: &mut StateStore) -> Result<Scope
 fn load_scope_map_candidate(config: &Config, state_store: &mut StateStore) -> Result<ScopeMap> {
     let bundle_paths = configured_bundle_paths(config)?;
 
-    let mut bundles: Vec<Arc<Bundle>> = Vec::new();
+    let mut bundles: Vec<Bundle> = Vec::new();
     let mut entries: HashMap<ScopeKey, Vec<ScopeEntry>> = HashMap::new();
     let mut loaded_paths: HashMap<std::path::PathBuf, usize> = HashMap::new();
 
@@ -958,16 +1086,14 @@ fn load_scope_map_candidate(config: &Config, state_store: &mut StateStore) -> Re
         register_bundle_scopes(
             &bundle,
             bundle_idx,
-            "default",
-            "ignore",
-            "authoritative-complete",
             None,
-            0.5,
+            UNCONFIGURED_CA.label,
+            COMPLETE,
             &mut entries,
         );
-        bundles.push(Arc::new(bundle));
+        bundles.push(bundle);
     } else {
-        for (ca_config, bundle_path) in config.ca.iter().zip(bundle_paths) {
+        for (ca_index, (ca_config, bundle_path)) in config.ca.iter().zip(bundle_paths).enumerate() {
             let canonical = bundle_path.canonicalize().unwrap_or(bundle_path.clone());
 
             let bundle_idx = if let Some(&idx) = loaded_paths.get(&canonical) {
@@ -978,7 +1104,7 @@ fn load_scope_map_candidate(config: &Config, state_store: &mut StateStore) -> Re
                 state_store.check_continuity(&bundle)?;
                 state_store.advance_from_bundle(&bundle)?;
                 let idx = bundles.len();
-                bundles.push(Arc::new(bundle));
+                bundles.push(bundle);
                 loaded_paths.insert(canonical, idx);
                 idx
             };
@@ -986,11 +1112,9 @@ fn load_scope_map_candidate(config: &Config, state_store: &mut StateStore) -> Re
             register_bundle_scopes(
                 &bundles[bundle_idx],
                 bundle_idx,
+                Some(ca_index),
                 &ca_config.label,
-                &ca_config.nonce_policy,
                 &ca_config.completeness,
-                ca_config.forward_to.as_deref(),
-                ca_config.max_age_fraction,
                 &mut entries,
             );
         }
@@ -1014,18 +1138,15 @@ fn load_scope_map_candidate(config: &Config, state_store: &mut StateStore) -> Re
         "scope map loaded"
     );
 
-    Ok(ScopeMap { entries, bundles })
+    Ok(ScopeMap::new(entries, bundles))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn register_bundle_scopes(
     bundle: &Bundle,
     bundle_idx: usize,
+    ca_index: Option<usize>,
     ca_label: &str,
-    nonce_policy: &str,
     completeness: &str,
-    forward_to: Option<&str>,
-    max_age_fraction: f64,
     entries: &mut HashMap<ScopeKey, Vec<ScopeEntry>>,
 ) {
     for scope in &bundle.manifest.ca_scopes {
@@ -1051,15 +1172,13 @@ fn register_bundle_scopes(
         let entry = ScopeEntry {
             bundle_idx,
             ca_label: ca_label.to_string(),
-            nonce_policy: nonce_policy.to_string(),
-            completeness: effective.to_string(),
+            ca_index,
+            completeness: effective,
             configured_completeness: completeness.to_string(),
             epoch: scope.epoch,
             hash_alg_oid: const_oid::ObjectIdentifier::from_bytes(&scope.hash_algorithm)
                 .ok()
                 .map(|oid| oid.to_string()),
-            forward_to: forward_to.map(|s| s.to_string()),
-            max_age_fraction,
         };
 
         entries.entry(key).or_default().push(entry);

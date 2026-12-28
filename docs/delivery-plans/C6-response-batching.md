@@ -28,6 +28,9 @@
    `presigned_status_label` calls `extract_status_from_response`, which errors
    when a response holds more than one `SingleResponse` (`live.rs:478`), so
    every batched answer is counted as `served` instead of good/revoked.
+   **Fixed with [Q8](Q-performance-at-scale.md) part B:** the label is read
+   with `hoike_sign::status_for_cert`, for the certificate the request names
+   (`crates/hoike-server/tests/request_metrics.rs`).
 2. **Buckets are consecutive serials** (snapshot order), not the CertID-prefix
    buckets the design describes. With sequential serials that means a response
    discloses the status of the requested certificate's issuance neighbours.

@@ -41,6 +41,36 @@ fn accepts_null_or_absent(oid: &const_oid::ObjectIdentifier) -> bool {
     NULL_OR_ABSENT_DIGESTS.contains(oid)
 }
 
+/// [`NULL_OR_ABSENT_DIGESTS`] in dotted-decimal form, in the same order.
+const NULL_OR_ABSENT_DIGEST_NAMES: [&str; 5] = [
+    "1.3.14.3.2.26",
+    "2.16.840.1.101.3.4.2.4",
+    "2.16.840.1.101.3.4.2.1",
+    "2.16.840.1.101.3.4.2.2",
+    "2.16.840.1.101.3.4.2.3",
+];
+
+/// A digest OID in dotted-decimal form. The digests a CertID is expected to
+/// use are named from a table; writing an OID out takes longer than finding
+/// the entry it names, and every request carries one.
+pub fn dotted_digest_oid(oid: &const_oid::ObjectIdentifier) -> std::borrow::Cow<'static, str> {
+    match NULL_OR_ABSENT_DIGESTS.iter().position(|known| known == oid) {
+        Some(at) => NULL_OR_ABSENT_DIGEST_NAMES[at].into(),
+        None => oid.to_string().into(),
+    }
+}
+
+/// The table's name for a digest OID given in dotted-decimal form; `None`
+/// for a digest the table does not hold.
+///
+/// A request can carry any OID. Something that must not grow with what
+/// requests say — a metric label — is kept to these names.
+pub fn digest_name(dotted: &str) -> Option<&'static str> {
+    NULL_OR_ABSENT_DIGEST_NAMES
+        .into_iter()
+        .find(|name| *name == dotted)
+}
+
 /// Classify the parameters of a digest `AlgorithmIdentifier`.
 pub fn digest_parameters(algorithm: &AlgorithmIdentifierOwned) -> DigestParameters {
     match &algorithm.parameters {
@@ -132,6 +162,60 @@ mod tests {
     const SHA256: &str = "2.16.840.1.101.3.4.2.1";
     const SHA384: &str = "2.16.840.1.101.3.4.2.2";
     const MD5: &str = "1.2.840.113549.2.5";
+
+    /// The table of names is the table of OIDs written out: each name is
+    /// what the OID formats to, and an OID outside the table is formatted.
+    #[test]
+    fn a_digest_oid_is_named_as_it_would_be_written() {
+        for dotted in [
+            SHA1,
+            "2.16.840.1.101.3.4.2.4",
+            SHA256,
+            SHA384,
+            "2.16.840.1.101.3.4.2.3",
+            MD5,
+            "1.2.3.4.5.6789",
+        ] {
+            let oid = const_oid::ObjectIdentifier::new_unwrap(dotted);
+            assert_eq!(dotted_digest_oid(&oid), dotted);
+        }
+        // Named without being written out.
+        for oid in NULL_OR_ABSENT_DIGESTS {
+            assert!(matches!(
+                dotted_digest_oid(&oid),
+                std::borrow::Cow::Borrowed(_)
+            ));
+        }
+    }
+
+    /// The digests with a name are the five of the table; nothing else has
+    /// one, however it is written.
+    #[test]
+    fn only_the_tables_digests_have_a_name() {
+        for dotted in [
+            SHA1,
+            "2.16.840.1.101.3.4.2.4",
+            SHA256,
+            SHA384,
+            "2.16.840.1.101.3.4.2.3",
+        ] {
+            assert_eq!(digest_name(dotted), Some(dotted));
+        }
+        for unnamed in [
+            MD5,
+            // SHA3-256.
+            "2.16.840.1.101.3.4.2.8",
+            "1.2.3.4.5.6789",
+            "",
+            "sha256",
+            // A name with something before or after it.
+            "2.16.840.1.101.3.4.2.1.1",
+            "2.16.840.1.101.3.4.2",
+            " 2.16.840.1.101.3.4.2.1",
+        ] {
+            assert_eq!(digest_name(unnamed), None, "{unnamed:?}");
+        }
+    }
 
     fn cert_id(oid: &str, parameters: Option<der::Any>, hash_len: usize, serial: &[u8]) -> CertId {
         CertId {

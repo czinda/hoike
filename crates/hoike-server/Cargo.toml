@@ -1,6 +1,6 @@
 [package]
 name = "hoike-server"
-version = "0.3.2"
+version = "0.4.0"
 description = "HTTP request path for hoike OCSP responder"
 license = "GPL-3.0-or-later"
 edition.workspace = true
@@ -60,3 +60,6 @@ p256 = { version = "0.14", features = ["ecdsa", "pkcs8"] }
 ecdsa = { version = "0.17", features = ["der"] }
 sha2_v010 = { package = "sha2", version = "0.10", features = ["oid"] }
 signature = "2"
+# An HTTP-date formatter that is not hoike's own, to check the headers
+# against. Already in Cargo.lock (hyper).
+httpdate = "1"

@@ -72,7 +72,7 @@ fn cert_id(entry_key: [u8; 32], serial: u8) -> hoike_core::ParsedCertId {
         issuer_name_hash: NAME_HASH.to_vec(),
         issuer_key_hash: KEY_HASH.to_vec(),
         serial_number: vec![serial],
-        hash_alg_oid: "2.16.840.1.101.3.4.2.1".to_string(),
+        hash_alg_oid: "2.16.840.1.101.3.4.2.1".into(),
     }
 }
 

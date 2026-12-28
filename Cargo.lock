@@ -19,7 +19,7 @@ dependencies = [
 
 [[package]]
 name = "ahu"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "bitflags",
  "byteorder",
@@ -1259,7 +1259,7 @@ dependencies = [
 
 [[package]]
 name = "hoike-cli"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "ahu",
  "aws-lc-rs",
@@ -1298,7 +1298,7 @@ dependencies = [
 
 [[package]]
 name = "hoike-core"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "ahu",
  "arc-swap",
@@ -1327,7 +1327,7 @@ dependencies = [
 
 [[package]]
 name = "hoike-gossip"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "bytes",
  "ed25519-dalek",
@@ -1343,12 +1343,15 @@ dependencies = [
 
 [[package]]
 name = "hoike-perf"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
+ "axum",
  "base64 0.22.1",
  "clap",
  "const-oid 0.9.6",
  "der 0.7.10",
+ "hoike-core",
+ "hoike-server",
  "hoike-sign",
  "http-body-util",
  "hyper",
@@ -1363,13 +1366,14 @@ dependencies = [
  "spki 0.7.3",
  "tempfile",
  "tokio",
+ "tower",
  "x509-cert 0.2.5",
  "x509-ocsp",
 ]
 
 [[package]]
 name = "hoike-server"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "ahu",
  "arc-swap",
@@ -1385,6 +1389,7 @@ dependencies = [
  "hoike-core",
  "hoike-gossip",
  "hoike-sign",
+ "httpdate",
  "hyper",
  "include_dir",
  "metrics",
@@ -1414,7 +1419,7 @@ dependencies = [
 
 [[package]]
 name = "hoike-sign"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "ahu",
  "aws-lc-rs",

@@ -421,12 +421,39 @@ pub fn extract_status_for_cert(
     response_der: &[u8],
     cert_id_der: &[u8],
 ) -> Result<LiveResponseSource> {
-    let requested = CertId::from_der(cert_id_der).map_err(SignError::Der)?;
     let basic = parse_basic(response_der)?;
-    // The same certificate identity, not the same bytes: a request whose
-    // SHA-1 or SHA-2 digest parameters are absent names the entry stored with
-    // an explicit NULL, and the reverse. Two stored entries that both match
-    // are still ambiguous and refused below.
+    let single = single_for_cert(&basic, cert_id_der)?;
+    let next = single
+        .next_update
+        .as_ref()
+        .ok_or_else(|| SignError::OcspBuilder("live source requires nextUpdate".into()))?;
+    Ok(LiveResponseSource {
+        status: status_from_single(single),
+        this_update: generalized_time_to_epoch(&single.this_update),
+        next_update: generalized_time_to_epoch(next),
+    })
+}
+
+/// What a stored response states about one certificate, whether the
+/// response covers that certificate alone or several. Unlike
+/// [`extract_status_for_cert`] it asks nothing of the freshness fields: it
+/// is for reporting what was served, not for signing again.
+pub fn status_for_cert(response_der: &[u8], cert_id_der: &[u8]) -> Result<LiveCertStatus> {
+    let basic = parse_basic(response_der)?;
+    Ok(status_from_single(single_for_cert(&basic, cert_id_der)?))
+}
+
+/// The one SingleResponse for a CertID.
+///
+/// The same certificate identity, not the same bytes: a request whose SHA-1
+/// or SHA-2 digest parameters are absent names the entry stored with an
+/// explicit NULL, and the reverse. Two stored entries that both match are
+/// ambiguous and refused.
+fn single_for_cert<'a>(
+    basic: &'a BasicOcspResponse,
+    cert_id_der: &[u8],
+) -> Result<&'a SingleResponse> {
+    let requested = CertId::from_der(cert_id_der).map_err(SignError::Der)?;
     let mut matches = basic
         .tbs_response_data
         .responses
@@ -440,15 +467,7 @@ pub fn extract_status_for_cert(
             "ambiguous duplicate CertID in response".into(),
         ));
     }
-    let next = single
-        .next_update
-        .as_ref()
-        .ok_or_else(|| SignError::OcspBuilder("live source requires nextUpdate".into()))?;
-    Ok(LiveResponseSource {
-        status: status_from_single(single),
-        this_update: generalized_time_to_epoch(&single.this_update),
-        next_update: generalized_time_to_epoch(next),
-    })
+    Ok(single)
 }
 
 fn parse_basic(response_der: &[u8]) -> Result<BasicOcspResponse> {
@@ -759,6 +778,73 @@ mod tests {
         );
     }
 
+    /// What a stored response states about one certificate, when it covers
+    /// several: each CertID's own status, and nothing for a serial it does
+    /// not hold.
+    #[test]
+    fn status_for_cert_is_the_named_certificates_own() {
+        let now = 1_700_000_000;
+        let null = || Some(der::asn1::Null.into());
+        let response = batched_response(
+            &[
+                sha256_cert_id(null(), 1),
+                sha256_cert_id(null(), 2),
+                sha256_cert_id(null(), 3),
+            ],
+            now,
+        );
+        let status = |serial: u8, parameters: Option<der::Any>| {
+            status_for_cert(
+                &response,
+                &sha256_cert_id(parameters, serial).to_der().unwrap(),
+            )
+        };
+        assert!(matches!(status(1, null()), Ok(LiveCertStatus::Good)));
+        assert!(matches!(
+            status(2, null()),
+            Ok(LiveCertStatus::Revoked { .. })
+        ));
+        assert!(matches!(status(3, null()), Ok(LiveCertStatus::Good)));
+        // The other encoding of the digest parameters is the same certificate.
+        assert!(matches!(
+            status(2, None),
+            Ok(LiveCertStatus::Revoked { .. })
+        ));
+        assert!(status(4, null()).is_err());
+    }
+
+    /// A status is read from a response whatever its freshness fields: a
+    /// response without nextUpdate cannot be re-signed live, and still
+    /// states a status.
+    #[test]
+    fn status_for_cert_does_not_need_next_update() {
+        let now = 1_700_000_000;
+        let cert_id = sha256_cert_id(Some(der::asn1::Null.into()), 2);
+        let revoked = CertStatus::revoked(x509_ocsp::RevokedInfo {
+            revocation_time: ocsp_time(now - 100).unwrap(),
+            revocation_reason: None,
+        });
+        let mut key = crate::EcdsaP256Signer::new(test_key());
+        let response =
+            OcspResponseBuilder::new(ResponderId::ByKey(OctetString::new(vec![1; 20]).unwrap()))
+                .with_single_response(SingleResponse::new(
+                    cert_id.clone(),
+                    revoked,
+                    ocsp_time(now - 30).unwrap(),
+                ))
+                .sign::<_, crate::EcdsaSignatureBytes>(&mut key, None, ocsp_time(now).unwrap())
+                .unwrap()
+                .to_der()
+                .unwrap();
+        let cert_id_der = cert_id.to_der().unwrap();
+
+        assert!(extract_status_for_cert(&response, &cert_id_der).is_err());
+        assert!(matches!(
+            status_for_cert(&response, &cert_id_der),
+            Ok(LiveCertStatus::Revoked { .. })
+        ));
+    }
+
     /// Two stored single responses that are the same certificate under the
     /// two encodings are ambiguous, whichever encoding is asked for.
     #[test]
@@ -767,10 +853,14 @@ mod tests {
         let null = || Some(der::asn1::Null.into());
         let response = batched_response(&[sha256_cert_id(null(), 1), sha256_cert_id(None, 1)], now);
         for requested in [null(), None] {
+            let cert_id_der = sha256_cert_id(requested, 1).to_der().unwrap();
+            let err = extract_status_for_cert(&response, &cert_id_der)
+                .err()
+                .expect("an ambiguous match must fail");
+            assert!(err.to_string().contains("ambiguous"), "{err}");
+            // A status is not read from an ambiguous response either.
             let err =
-                extract_status_for_cert(&response, &sha256_cert_id(requested, 1).to_der().unwrap())
-                    .err()
-                    .expect("an ambiguous match must fail");
+                status_for_cert(&response, &cert_id_der).expect_err("an ambiguous match must fail");
             assert!(err.to_string().contains("ambiguous"), "{err}");
         }
     }

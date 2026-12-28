@@ -1,7 +1,7 @@
 [package]
 name = "hoike-perf"
-version = "0.3.2"
-description = "Performance harness for hoike: signer-pass breakdown and an open-loop OCSP load driver"
+version = "0.4.0"
+description = "Performance harness for hoike: signer-pass breakdown, an open-loop OCSP load driver and an in-process request-path benchmark"
 license = "GPL-3.0-or-later"
 edition.workspace = true
 rust-version.workspace = true
@@ -12,8 +12,18 @@ publish = false
 name = "hoike-perf"
 path = "src/main.rs"
 
+[features]
+# `request-path --metrics`: the responder with its Prometheus recorder, which
+# is how a shipped binary runs.
+metrics = ["hoike-server/metrics"]
+
 [dependencies]
 hoike-sign = { path = "../hoike-sign" }
+# `request-path` drives the responder's own router.
+hoike-core = { path = "../hoike-core" }
+hoike-server = { path = "../hoike-server" }
+axum = { workspace = true }
+tower = { version = "0.5", features = ["util"] }
 clap = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

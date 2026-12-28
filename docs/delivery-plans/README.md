@@ -16,8 +16,7 @@ open, unbuilt or unqualified. Source register:
 
 ## Open defects
 
-C11, C12, C17 and C18 are fixed on `main` after 0.3.2 (see the changelog's
-Unreleased section); their plans stay here as the record of what was built.
+C11, C12, C17 and C18 are fixed in 0.4.0 (see the changelog); their plans stay here as the record of what was built.
 
 | ID | Item | Plan | Issue | Size | Decision needed |
 |---|---|---|---|---|---|
@@ -53,7 +52,7 @@ Each plan has a build path and a retire path. "L / S" is build / retire.
 | Q5 | Client interoperability matrix | [Q-client-interop-matrix.md](Q-client-interop-matrix.md) | [czinda/hoike#28](https://github.com/czinda/hoike/issues/28) | L | — |
 | Q6 | PQC interop beyond OpenSSL and Kryoptic | [Q-pqc-interop.md](Q-pqc-interop.md) | [czinda/hoike#29](https://github.com/czinda/hoike/issues/29) | M + lab | RHCS 11 access |
 | Q7 | ML-DSA and RSA bundle seals | [Q-ml-dsa-seal-configuration.md](Q-ml-dsa-seal-configuration.md) | [czinda/hoike#30](https://github.com/czinda/hoike/issues/30) | file keys done; +M for HSM-held seal keys | PKCS#11 seal keys: when |
-| Q8 | Performance at scale | [Q-performance-at-scale.md](Q-performance-at-scale.md) | [czinda/hoike#31](https://github.com/czinda/hoike/issues/31) | L | mmap on the serving path, after data |
+| Q8 | Performance at scale — **harness and hot-path cleanup built** (parts A and B); no figures at scale, on Linux or on server hardware | [Q-performance-at-scale.md](Q-performance-at-scale.md) | [czinda/hoike#31](https://github.com/czinda/hoike/issues/31) | L | mmap on the serving path, after data; whether small responses keep their digest |
 | Q9 | Web UI tests | [Q-webui-tests.md](Q-webui-tests.md) | [czinda/hoike#32](https://github.com/czinda/hoike/issues/32) | M | — |
 | Q10 | Certification | [Q-certification-roadmap.md](Q-certification-roadmap.md) | [czinda/hoike#33](https://github.com/czinda/hoike/issues/33) | programme | Which to pursue, who sponsors |
 | G1 | Implemented × qualified matrix | [G1-implemented-vs-qualified-matrix.md](G1-implemented-vs-qualified-matrix.md) | [czinda/hoike#34](https://github.com/czinda/hoike/issues/34) | S | — |
@@ -62,7 +61,7 @@ Each plan has a build path and a retire path. "L / S" is build / retire.
 
 | ID | Item | Plan | Issue | Size | Decision needed |
 |---|---|---|---|---|---|
-| R1 | 0.3.2: the ML-DSA key-loading fix and ML-DSA/RSA seals; version prepared, tag and post-publish checks outstanding | [R-next-release.md](R-next-release.md) | [czinda/hoike#35](https://github.com/czinda/hoike/issues/35) | S | Scope and number; the tag is the owner's |
+| R1 | 0.4.0: everything on `main` since 0.3.2; version prepared, tag and post-publish checks outstanding | [R-next-release.md](R-next-release.md) | [czinda/hoike#35](https://github.com/czinda/hoike/issues/35) | S | Scope and number; the tag is the owner's |
 
 ## The five decisions
 
@@ -85,7 +84,7 @@ the options; the recommendations are:
 
 **Now — small, no decisions, and they belong in the next patch release**
 
-1. C18, C17, C12, C11 — done, after 0.3.2 rather than in it.
+1. C18, C17, C12, C11 — done, in 0.4.0.
 2. B4 work items 1–2 and 5–6 (PatternFly range, exact pin, stale references).
 3. G1 — the status file — so everything after it updates one place.
 

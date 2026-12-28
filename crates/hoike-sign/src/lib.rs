@@ -30,7 +30,7 @@ pub use generate::{
     produce_dual_bundle,
 };
 pub use keyfile::{demo_ecdsa_p256_key, load_ecdsa_p256_key, load_ml_dsa_key};
-pub use live::{LiveCertStatus, extract_status_from_response, sign_live_response};
+pub use live::{LiveCertStatus, extract_status_from_response, sign_live_response, status_for_cert};
 pub use ml_dsa_bridge::{
     ML_DSA_44_OID, ML_DSA_65_OID, ML_DSA_87_OID, MlDsaSignatureBytes, MlDsaSigner,
     MlDsaSignerVariant, load_ml_dsa_signer_from_pkcs8_der, ml_dsa_44_signer, ml_dsa_65_signer,
