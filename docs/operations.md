@@ -1374,6 +1374,30 @@ its seal off P-256, every edge that receives its bundles stays on 0.3.2 or
 later, or the signer goes back to its P-256 seal key first (the old pin must
 still be configured on the edges).
 
+**0.3.2 → 0.4.0 and back.** Four things a 0.3.2 node accepted stop a 0.4.0
+node, each with an error that names the fix, and the new binary's `hoike
+check` reports all of them before the restart: a `server.mode` that is not
+exactly `edge`, `signer` or `combined`; `issuer_name_hash` or
+`issuer_key_hash` under `[[ca]]` (delete the lines — they were never read);
+`key_rotation.check_interval_hours = 0`; and, for `hoike sign`, a line in
+`--good-serials` that is not a serial. A combined node whose first signing
+pass fails now keeps serving the generation on disk, so a supervisor that
+relied on the exit must watch `hoike_signer_generation_failures_total`
+instead. A signer with a `dogtag-sync` source re-reads the whole directory
+once on its first sync, which replaces the revocation times and reasons
+earlier releases stored wrongly. Everything else that is new — `[signer]`,
+`[signer.lease]`, `[audit]`, `[gossip.pull]`, `server.publish_bundles`,
+`server.health_listen`, `server.multi_certid`, a CRL `url`,
+`incremental_signing`, `urgent_revocation = "delta"` — is off until it is
+configured, and a 0.3.2 binary rejects a configuration that contains any of
+it, so remove those settings before backing out. Bundles written with them
+off are read by 0.3.2 edges as before. Three are one-way for the fleet:
+with `chain_generations = true` an edge on 0.3.2 refuses every chained
+generation after one it missed, so upgrade every edge first (§5, "Chained
+generations"); an edge on 0.3.2 applies no delta and pulls no bundle, so it
+needs each full bundle delivered as a file; and an audit file's chain is
+only extended by 0.4.0, so records written after a back-out are not in it.
+
 ### The two migrations that are not automatic
 
 **Dogtag mirror checkpoints.** A signer using a 389 DS feed keeps its issuance

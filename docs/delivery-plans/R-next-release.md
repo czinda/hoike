@@ -18,6 +18,26 @@
 > Checklist steps 2 to 4 are done in the release pull request. Steps 5 to 8 —
 > the tag, post-publish verification, the site and closing the issue — remain.
 
+> *Updated 2026-12-28.* `v0.3.2` was tagged on 2026-12-17 and published. The
+> next release is **0.4.0**, with what is on `main` at `619d91a`: the four
+> carried-forward defects (C11, C12, C17, C18), the serving-path fixes, and
+> the signer standby and lease, delta generations, pull-on-announce, CRL
+> sources by URL and from a directory, health probes and the chained audit
+> file. The owner chose a minor number over 0.3.3 because several of those
+> are features and four changes can stop a configuration that ran on 0.3.2;
+> the changelog and runbook §9 name each one. Checklist steps 2 to 4 are done
+> in the release pull request. Steps 5 to 8 remain, and the text below is
+> the plan as written for 0.3.2.
+
+> *Updated 2026-12-28 (later).* The owner took the request-path work
+> ([czinda/hoike#89](https://github.com/czinda/hoike/pull/89)) into 0.4.0 as
+> well: less work for each request answered from a bundle, and a metric
+> label that no longer takes its value from requests. 0.4.0 is therefore
+> `main` with that pull request merged, not `619d91a` alone; its changelog
+> entries are in the 0.4.0 section and the test counts there are for the
+> merged tree. Step 4 has to hold for that merge commit, which is the
+> release commit; the CI run on `main` after the merge covers it.
+
 ## State
 
 `v0.3.1` is published. `main` is five commits past the tag (`70ce45b..d7dd932`)
