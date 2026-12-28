@@ -11,151 +11,115 @@ for what is built versus what is qualified.
 
 ## [Unreleased]
 
-Four defects carried forward from 0.3.2 are fixed, and a combined node no
-longer stops answering OCSP because its first signing pass failed. **Three of
-these can stop a node or a script that ran on 0.3.2** — a mistyped
-`server.mode`, an unreadable line in `--good-serials`, and
-`check_interval_hours = 0` — each with an error that names the fix. Run
-`hoike check` on every node before upgrading it.
+## [0.3.3] — 2026-12-28
 
-Four serving-path defects are fixed as well: what a node answers for a serial
-its bundle does not hold now follows the generation it is serving, a CertID is
+Running more than one signer, moving only what changed, and seeing what a
+fleet holds. A signer can stand by, or share a lease that fails over on its
+own; a pass can keep the responses that are still good, and an urgent
+revocation can travel as a delta; bundles can be pulled over gossip; a CRL
+source can be a URL or a directory entry. Nodes gain health probes, a
+chained audit file that can be verified, and metrics for how far behind each
+node is and how long a revocation took to arrive. Every one of these is off
+until it is configured. Bundles a 0.3.2 node writes and reads are unchanged
+with the new settings off.
+
+Four defects carried forward from 0.3.2 are fixed, and a combined node no
+longer stops answering OCSP because its first signing pass failed. Four
+serving-path defects are fixed as well: what a node answers for a serial its
+bundle does not hold now follows the generation it is serving, a CertID is
 matched whether or not its digest algorithm carries a NULL parameter, the
 forwarding paths count the answer the client was sent, and two `[[ca]]`
-settings that never did anything are removed. **A configuration that sets
-`issuer_name_hash` or `issuer_key_hash` under `[[ca]]` no longer loads** —
-delete the lines; `hoike check` names them.
+settings that never did anything are removed.
 
-### Fixed
+**Four things can stop a node or a script that ran on 0.3.2**, each with an
+error that names the fix: a mistyped `server.mode`, `issuer_name_hash` or
+`issuer_key_hash` under `[[ca]]` (delete the lines), an unreadable line in
+`--good-serials`, and `check_interval_hours = 0`. Run the new binary's
+`hoike check` on every node before upgrading it. A signer with a
+`dogtag-sync` source re-reads its whole directory once after the upgrade.
+**Upgrade every edge before switching on `chain_generations`**: readers from
+0.3.2 and earlier refuse every chained generation after one they missed. A
+node on 0.3.2 applies no delta and pulls no bundle; it needs the full bundle
+delivered as before (runbook §9, "0.3.2 → 0.3.3 and back").
 
-- **Manifest extensions are written in canonical order.** A manifest with two
-  or more extensions was encoded in the order the producer added them, not
-  the key order deterministic CBOR requires (format spec §2.2). Only deltas
-  that name their target carry two, and none has been released; a delta
-  written by an earlier build of `main` still applies. Found by assembling
-  the delta test vectors independently of the writer.
-- **A server that could not take the state directory wrote to the audit
-  file.** `hoike serve` opened the audit file and recorded its start before
-  it took the state directory's lock, so a second server started on a node
-  by mistake appended to the chain the first was extending, and `hoike audit
-  verify` reported a break from there. The file is now opened after the
-  lock; a process refused the lock writes nothing. `audit_log_opened`
-  carries `command` (`serve` or `sign`).
-- **A miss is answered from the generation being served**
-  ([#59](https://github.com/czinda/hoike/issues/59)). Whether a serial with no
-  entry may be called `unknown` was decided by the CA's *configured*
-  `completeness`, read separately from the entry search and without the
-  generation's validity window. A node serving a generation the signer had
-  downgraded to `partial`, or one that had expired, could still sign — or an
-  edge could still forward for — a fresh `unknown` with a new validity
-  interval. The entry search and the scope now come from one snapshot; a
-  scope is `authoritative-complete` only when the configuration and the
-  admitted manifest both say so; and a signed `unknown` never outlives the
-  generation's `nextUpdate`. A downgraded generation is answered
-  `unauthorized` on every node that admits it, across reloads and restarts,
-  until a complete one replaces it. Tests:
-  `crates/hoike-server/tests/miss_resolution.rs`.
-- **CertIDs match with or without the NULL digest parameter**
-  ([#60](https://github.com/czinda/hoike/issues/60)). A request whose CertID
-  names SHA-1 or SHA-256 with the parameter absent missed an entry stored
-  with an explicit NULL, and the reverse; on an authoritative live scope the
-  client was then told `unknown` for a certificate the bundle held. Both
-  forms now find the same entry, pre-signed and live, over GET and POST, for
-  SHA-1 and SHA-224/256/384/512. Bundles do not change: stored keys and
-  signed bytes are as before, and the second key is computed only after the
-  first one misses. Other digests, and parameters that are neither absent
-  nor NULL, match nothing. Agreement with Synta-encoded requests
-  ([czinda/synta#6](https://github.com/czinda/synta/issues/6)) is not tested
-  here.
-- **Forwarding paths count the answer the client was sent**
-  ([#63](https://github.com/czinda/hoike/issues/63)). A `tryLater` or
-  `internalError` that the node generated while forwarding was recorded as
-  `status="forwarded"`, so an upstream outage looked like successful
-  forwarding and `HoikeInternalErrors` could not fire for a refused forward.
-  The forward of a miss now also counts in `hoike_nonce_requests_total`.
-  Tests: `crates/hoike-server/tests/forward_metrics.rs`, and a rule test in
-  `deploy/prometheus/tests/`.
-- **The interoperability page says what the live-nonce scenario measures**
-  ([#66](https://github.com/czinda/hoike/issues/66)). It claimed delegated
-  chains verified "on the pre-signed and the live-nonce paths" with EC and
-  RSA keys. Two answers in the matrix are signed on demand — `revoked`, to
-  OpenSSL and to Java, from an ECDSA P-256 delegated responder. The page and
-  the status table now say so and list what is not measured, and the interop
-  run counts the on-demand signatures and fails if the number changes.
-- **`hoike check` loads signing material the way the first pass does**
-  ([#14](https://github.com/czinda/hoike/issues/14)). On a signer or combined
-  node it now loads each CA's signing key (file, PKCS#11 or demo), applies
-  `[crypto]` policy to `sig_alg` and `certid_compat`, checks that
-  `responder_cert` certifies the key, loads the seal pair and the live-nonce
-  signer, and prints a `Signing Material` section. A failure exits 1 with the
-  message `hoike serve` would stop with. Until now a file signing key was not
-  loaded at all, so a policy violation or a key that did not match `sig_alg`
-  passed the check and failed at the restart. `hoike serve` runs the same
-  preflight before its first pass. The check does not read the revocation
-  source.
-- **An unrecognised `server.mode` is refused**
-  ([#13](https://github.com/czinda/hoike/issues/13)). The value is `edge`,
-  `signer` or `combined`, exact lowercase; anything else fails `hoike check`
-  and `hoike serve` with
-  `invalid server.mode "signr" — expected one of: edge, signer, combined (exact lowercase)`.
-  A typo used to validate and run as a node that never signed. `hoike check`
-  now prints what the mode implies (`produces bundles: yes` / `no, holds no
-  signing key`).
-- **One serial is one entry, however it is written**
-  ([#12](https://github.com/czinda/hoike/issues/12)). `0A`, `000A`, `0x0a` and
-  `00:0a` are the same serial in a CRL and in `--good-serials`. A serial in
-  both is signed once, as revoked, and `hoike sign` prints how many there
-  were. It used to write a bundle with a duplicate entry key, which readers
-  refuse at load. The generator and the `ahu` bundle builder now refuse a
-  repeated entry key themselves, so no caller can write such a bundle.
-- **`key_rotation.check_interval_hours` takes effect**
-  ([#11](https://github.com/czinda/hoike/issues/11)). A CA with a
-  `[ca.X.key_rotation]` block and a `responder_cert` has its certificate
-  checked on that interval between signing passes, and `rotation_command`
-  runs when it is due. The setting used to be parsed and ignored, so the
-  cadence was `batch_interval`. `hoike check` prints the resulting cadence.
-
-### Changed
-
-- **`issuer_name_hash` and `issuer_key_hash` under `[[ca]]` are refused**
-  ([#62](https://github.com/czinda/hoike/issues/62)). They were documented as
-  explicit routing and were never read: a CA has always been routed by the
-  scopes in its admitted bundle's manifest, whatever these said. `hoike
-  check`, `hoike serve` and reload now stop on either, whatever its value,
-  with a message that points at `[[storage.seal_authorizations]]` — the
-  setting that does restrict which producer and seal signer may supply a
-  scope. Routing itself is unchanged.
-- **A nonce request for an absent serial outside the generation's window is
-  answered `tryLater`** on an `authoritative-complete` scope, as a stored
-  entry already was. It used to be signed or forwarded.
-- **A live `unknown` that cannot be signed is answered `internalError`**, not
-  `unauthorized`. The `HoikeInternalErrors` alert covers it.
-- **`hoike_requests_total{status}` on a forwarding node** is `tryLater` or
-  `internalError` when the node answered in the upstream's place, and
-  `forwarded` only when the upstream's answer was relayed. Dashboards that
-  read `forwarded` as "requests sent upstream" should read
-  `hoike_nonce_requests_total{outcome="forwarded"}` instead.
-- `GET /api/admin/status` reports `configured_completeness` next to
-  `completeness` for each bundle; `completeness` is now the value in force.
-- **A chained full bundle may skip generations.** A full bundle that names a
-  predecessor (`prev_manifest_digest`) and is more than one epoch above the
-  reader's high-water mark is admitted on its epoch and seal; until now any
-  full bundle whose predecessor was not the recorded generation was refused
-  as a fork. A full bundle at the next epoch, and every delta, is still held
-  to the link. Only `ahu apply` output carried a link on a full bundle before
-  this release. `ahu-format-spec.md` §3 step 5 says the same.
-
-### Security
-
-- The container image's base, `gcr.io/distroless/cc-debian13`, carries
-  `libc6 2.41-12+deb13u6`, which the image scan reports for CVE-2026-146838
-  (glibc, CP1255 character set; HIGH) as of 2026-12-18. Debian 13 has no
-  fixed package yet. The scan accepts this one finding until 2027-01-17
-  (`.trivyignore.yaml`) and fails on it again after that date; every other
-  HIGH or CRITICAL finding still fails it. hoike does not convert text in
-  CP1255.
+Both test suites pass — 598 on default features and 675 with
+`tls,metrics,pkcs11,dogtag-sync`, none failed and none ignored. The signer
+lease, pull-on-announce and delta generations are tested between processes on
+one host; none has run across hosts or at scale, and no vendor HSM is
+exercised by these tests.
 
 ### Added
+
+- **Health probes** ([#53](https://github.com/czinda/hoike/issues/53)).
+  `server.health_listen` opens a plain-HTTP listener, in every build, with
+  `GET /healthz` (the process serves HTTP) and `GET /readyz` — 200 when
+  every configured CA has a bundle loaded and the clock is inside its
+  validity window, 503 with the reason for each CA otherwise. A load
+  balancer can now take a node with an expired bundle out of rotation. The
+  routes are also on the metrics listener, and never on the OCSP port.
+  Readiness does not say the bundle is the newest one. Runbook §6 has the
+  Kubernetes probes, and why liveness must not point at `/readyz`.
+- **How long a revocation takes to reach a node**
+  ([#53](https://github.com/czinda/hoike/issues/53)). The signer writes the
+  latest revocation time among a generation's entries into the manifest
+  extension `ahu.source.newest-revocation`; it is advisory, and nothing
+  admits, refuses or orders a bundle by it. A node records the lag from that
+  time when a generation with a later one arrives:
+  `hoike_revocation_propagation_seconds`,
+  `hoike_bundle_newest_revocation_timestamp_seconds`, and the same on
+  `/api/admin/bundles`. The clock starts at the CA's revocation time; the
+  generation a node starts with, a revocation dated earlier than one already
+  served and a hold release are not measured; no alert rule ships.
+- **Fleet freshness from one node**
+  ([#53](https://github.com/czinda/hoike/issues/53)). A node reduces the
+  announcements it has heard to one line for each other node — how many
+  epochs behind the newest it is, and when it last said so:
+  `hoike_fleet_node_epochs_behind`, `hoike_fleet_node_last_heard_seconds`,
+  and `nodes` on `/api/admin/gossip`. Scraping one node that hears the fleet
+  covers every edge. Alerts `HoikeFleetNodeBehind` (two epochs for 15
+  minutes) and `HoikeFleetNodeSilent` (no announcement for 30 minutes).
+  Runbook §1 gains recovery objectives for each failure, derived from the
+  outage budget and not measured.
+- **A chained audit file, and `hoike audit verify`**
+  ([#75](https://github.com/czinda/hoike/issues/75)). `[audit] path` keeps a
+  second copy of every audit event in a file of its own: one JSON record a
+  line, each carrying a sequence number and the SHA-256 of the line before.
+  The chain continues across restarts and across rotation by rename, and
+  ignores `RUST_LOG`. A node told to keep the file and unable to open it
+  does not start; a later write that fails is counted
+  (`hoike_audit_log_write_failures_total`) and the node keeps serving.
+  `hoike audit verify FILE...` reports the line after any record that was
+  changed, removed or inserted and exits 1; `--expect-head` checks a file
+  against a head kept elsewhere, which is what shows a file cut short or
+  written again — the chain alone does not. The shipped units gain
+  `LogsDirectory=hoike`.
+- **Signed audit checkpoints, and the records off the host**
+  ([#75](https://github.com/czinda/hoike/issues/75)). `[audit]
+  checkpoint_key` names an Ed25519 key of its own (the gossip identity key
+  is refused); the node writes `audit_checkpoint` records signing for every
+  record before them, one at each start and then at most `checkpoint_secs`
+  after a record that has none over it. `hoike audit verify
+  --checkpoint-key PUB` requires every checkpoint to be signed by that key
+  and at least one to be present. It is a file key: it does not hold against
+  the service account or root. `[audit] journal = true` also hands each
+  record to journald as `hoike-audit`, to be forwarded by
+  `systemd-journal-upload`; hoike opens no connection. A node told to use
+  journald and finding none does not start; a record journald refuses is
+  counted (`hoike_audit_log_journal_failures_total`) and stays in the file.
+  CI job "Audit records off the host" (`scripts/audit-journal-lab.sh`), over
+  loopback and plain HTTP; the TLS configuration is documented, not tested.
+- **Audit events that were missing.** Login, failed login, logout and an
+  operator's reload write audit events with the operator's name; on-demand
+  signing events carry the operator; key rotation writes an event.
+- **`[signer] sign_threads`** signs a pass on several threads (default 1),
+  for scheduled, on-demand and delta passes. The bundle does not depend on
+  the thread count. With a PKCS#11 key the session pool bounds the useful
+  count. One million ECDSA P-256 entries on one laptop: 47.2 s on one
+  thread, 10.0 s on eight (`docs/performance.md`, single runs).
+- **A performance harness**, `hoike-perf`, in the source tree and in no
+  release artifact: a signer-pass breakdown by phase and an open-loop load
+  driver. `docs/performance.md` records the first figures and their limits —
+  one laptop, loopback, single runs, software keys.
 
 - **Signer lease: automatic failover between signer hosts**
   ([#20](https://github.com/czinda/hoike/issues/20)). Off by default.
@@ -355,47 +319,35 @@ delete the lines; `hoike check` names them.
   not shown — no run on a real block layer, and nothing about storage that
   acknowledges a flush it did not perform.
 
-### Fixed
-
-Found by the crash and power-loss tests.
-
-- **A retried import could leave a node that does not start.** An import that
-  died between renaming a snapshot into place and syncing its directory left
-  a file the retry trusted. A power cut could then leave the state file
-  pointing at a snapshot that no longer existed, and the node needed a
-  restore from backup. An existing snapshot is now synced before it is
-  referenced.
-- **A newly created state directory was not made durable.** The directory
-  containing it was never synced, so a power cut after `init-state` and a
-  first import could, on a filesystem that does not do this implicitly, lose
-  the state directory. Directories hoike creates are now synced into their
-  parents.
-- **Temporary files from an interrupted write were never removed.** The
-  writer removes `.hoike-<pid>-<n>.tmp` files when it takes the
-  state-directory lock.
-
-Found by the live 389 DS runs. All affect signers using a `dogtag-sync`
-source.
-
-- **Revocation times read from Dogtag were wrong.** `revokedOn` is a date
-  (`yyyyMMddHHmmssZ`); it was read as a count of milliseconds, which put every
-  revocation in January 1970. OCSP responses carried that time.
-- **Revocation reasons were never read.** The reason is inside `revInfo`;
-  the code asked for a `revReason` attribute Dogtag does not have, so every
-  revocation was served as `unspecified`.
-- **The syncrepl feed dropped every unchanged certificate on its second
-  sync** against 389 DS Content Synchronization, leaving the signer to answer
-  *unknown* for them.
-- **The changelog feed missed deletions** when the retro changelog records
-  `targetUniqueId`.
-- **The changelog feed did not notice a change missing from the middle** of
-  the changelog; only the start of each read was checked.
-- **A repository above the directory's size limit (2,000 entries by default)
-  failed to load.** The changelog, timestamp and full-poll feeds now page
-  their searches. The syncrepl feed cannot; it stops with an error naming
-  `nsSizeLimit`.
-
 ### Changed
+
+- **`issuer_name_hash` and `issuer_key_hash` under `[[ca]]` are refused**
+  ([#62](https://github.com/czinda/hoike/issues/62)). They were documented as
+  explicit routing and were never read: a CA has always been routed by the
+  scopes in its admitted bundle's manifest, whatever these said. `hoike
+  check`, `hoike serve` and reload now stop on either, whatever its value,
+  with a message that points at `[[storage.seal_authorizations]]` — the
+  setting that does restrict which producer and seal signer may supply a
+  scope. Routing itself is unchanged.
+- **A nonce request for an absent serial outside the generation's window is
+  answered `tryLater`** on an `authoritative-complete` scope, as a stored
+  entry already was. It used to be signed or forwarded.
+- **A live `unknown` that cannot be signed is answered `internalError`**, not
+  `unauthorized`. The `HoikeInternalErrors` alert covers it.
+- **`hoike_requests_total{status}` on a forwarding node** is `tryLater` or
+  `internalError` when the node answered in the upstream's place, and
+  `forwarded` only when the upstream's answer was relayed. Dashboards that
+  read `forwarded` as "requests sent upstream" should read
+  `hoike_nonce_requests_total{outcome="forwarded"}` instead.
+- `GET /api/admin/status` reports `configured_completeness` next to
+  `completeness` for each bundle; `completeness` is now the value in force.
+- **A chained full bundle may skip generations.** A full bundle that names a
+  predecessor (`prev_manifest_digest`) and is more than one epoch above the
+  reader's high-water mark is admitted on its epoch and seal; until now any
+  full bundle whose predecessor was not the recorded generation was refused
+  as a fork. A full bundle at the next epoch, and every delta, is still held
+  to the link. Only `ahu apply` output carried a link on a full bundle before
+  this release. `ahu-format-spec.md` §3 step 5 says the same.
 
 - **A combined node keeps serving when its first signing pass fails.**
   `hoike serve` in `combined` mode used to exit there, so a revocation source
@@ -436,6 +388,159 @@ source.
 - The `mirror-mariadb` feature now builds the `mysql` client with rustls,
   which adds `webpki-roots`, `webpki` 0.22 and `ring` to that feature's
   dependency tree. Default builds are unchanged.
+
+- **The reload poll loads a bundle only when its file changed.** An edge and
+  a standby signer used to read, digest and verify every bundle every 15
+  seconds whether or not anything had been published; on a 343 MiB bundle
+  that held an idle node between 348 MiB and 1.6 GiB resident. The poll now
+  compares the file's size, modification time, device and inode first.
+  Bundles are published by rename, so a new generation is always seen; a
+  failed load is still retried every poll.
+- **Every gossip node announces what it holds**, every
+  `gossip.reannounce_secs`, with a URL only when it publishes its bundles.
+  A node that did not publish used to say nothing. Announcements carry a
+  time (`announced_at`); a receiver takes each node's statement once and
+  drops an echo, an earlier one, and one dated more than an hour back or
+  five minutes ahead. A higher-epoch announcement no longer displaces
+  another node's lower-epoch one from the relay queue. Nodes from 0.3.2
+  interoperate: their undated messages are handled as before.
+
+### Fixed
+
+- **Manifest extensions are written in canonical order.** A manifest with two
+  or more extensions was encoded in the order the producer added them, not
+  the key order deterministic CBOR requires (format spec §2.2). Only deltas
+  that name their target carry two, and none has been released; a delta
+  written by an earlier build of `main` still applies. Found by assembling
+  the delta test vectors independently of the writer.
+- **A server that could not take the state directory wrote to the audit
+  file.** `hoike serve` opened the audit file and recorded its start before
+  it took the state directory's lock, so a second server started on a node
+  by mistake appended to the chain the first was extending, and `hoike audit
+  verify` reported a break from there. The file is now opened after the
+  lock; a process refused the lock writes nothing. `audit_log_opened`
+  carries `command` (`serve` or `sign`).
+- **A miss is answered from the generation being served**
+  ([#59](https://github.com/czinda/hoike/issues/59)). Whether a serial with no
+  entry may be called `unknown` was decided by the CA's *configured*
+  `completeness`, read separately from the entry search and without the
+  generation's validity window. A node serving a generation the signer had
+  downgraded to `partial`, or one that had expired, could still sign — or an
+  edge could still forward for — a fresh `unknown` with a new validity
+  interval. The entry search and the scope now come from one snapshot; a
+  scope is `authoritative-complete` only when the configuration and the
+  admitted manifest both say so; and a signed `unknown` never outlives the
+  generation's `nextUpdate`. A downgraded generation is answered
+  `unauthorized` on every node that admits it, across reloads and restarts,
+  until a complete one replaces it. Tests:
+  `crates/hoike-server/tests/miss_resolution.rs`.
+- **CertIDs match with or without the NULL digest parameter**
+  ([#60](https://github.com/czinda/hoike/issues/60)). A request whose CertID
+  names SHA-1 or SHA-256 with the parameter absent missed an entry stored
+  with an explicit NULL, and the reverse; on an authoritative live scope the
+  client was then told `unknown` for a certificate the bundle held. Both
+  forms now find the same entry, pre-signed and live, over GET and POST, for
+  SHA-1 and SHA-224/256/384/512. Bundles do not change: stored keys and
+  signed bytes are as before, and the second key is computed only after the
+  first one misses. Other digests, and parameters that are neither absent
+  nor NULL, match nothing. Agreement with Synta-encoded requests
+  ([czinda/synta#6](https://github.com/czinda/synta/issues/6)) is not tested
+  here.
+- **Forwarding paths count the answer the client was sent**
+  ([#63](https://github.com/czinda/hoike/issues/63)). A `tryLater` or
+  `internalError` that the node generated while forwarding was recorded as
+  `status="forwarded"`, so an upstream outage looked like successful
+  forwarding and `HoikeInternalErrors` could not fire for a refused forward.
+  The forward of a miss now also counts in `hoike_nonce_requests_total`.
+  Tests: `crates/hoike-server/tests/forward_metrics.rs`, and a rule test in
+  `deploy/prometheus/tests/`.
+- **The interoperability page says what the live-nonce scenario measures**
+  ([#66](https://github.com/czinda/hoike/issues/66)). It claimed delegated
+  chains verified "on the pre-signed and the live-nonce paths" with EC and
+  RSA keys. Two answers in the matrix are signed on demand — `revoked`, to
+  OpenSSL and to Java, from an ECDSA P-256 delegated responder. The page and
+  the status table now say so and list what is not measured, and the interop
+  run counts the on-demand signatures and fails if the number changes.
+- **`hoike check` loads signing material the way the first pass does**
+  ([#14](https://github.com/czinda/hoike/issues/14)). On a signer or combined
+  node it now loads each CA's signing key (file, PKCS#11 or demo), applies
+  `[crypto]` policy to `sig_alg` and `certid_compat`, checks that
+  `responder_cert` certifies the key, loads the seal pair and the live-nonce
+  signer, and prints a `Signing Material` section. A failure exits 1 with the
+  message `hoike serve` would stop with. Until now a file signing key was not
+  loaded at all, so a policy violation or a key that did not match `sig_alg`
+  passed the check and failed at the restart. `hoike serve` runs the same
+  preflight before its first pass. The check does not read the revocation
+  source.
+- **An unrecognised `server.mode` is refused**
+  ([#13](https://github.com/czinda/hoike/issues/13)). The value is `edge`,
+  `signer` or `combined`, exact lowercase; anything else fails `hoike check`
+  and `hoike serve` with
+  `invalid server.mode "signr" — expected one of: edge, signer, combined (exact lowercase)`.
+  A typo used to validate and run as a node that never signed. `hoike check`
+  now prints what the mode implies (`produces bundles: yes` / `no, holds no
+  signing key`).
+- **One serial is one entry, however it is written**
+  ([#12](https://github.com/czinda/hoike/issues/12)). `0A`, `000A`, `0x0a` and
+  `00:0a` are the same serial in a CRL and in `--good-serials`. A serial in
+  both is signed once, as revoked, and `hoike sign` prints how many there
+  were. It used to write a bundle with a duplicate entry key, which readers
+  refuse at load. The generator and the `ahu` bundle builder now refuse a
+  repeated entry key themselves, so no caller can write such a bundle.
+- **`key_rotation.check_interval_hours` takes effect**
+  ([#11](https://github.com/czinda/hoike/issues/11)). A CA with a
+  `[ca.X.key_rotation]` block and a `responder_cert` has its certificate
+  checked on that interval between signing passes, and `rotation_command`
+  runs when it is due. The setting used to be parsed and ignored, so the
+  cadence was `batch_interval`. `hoike check` prints the resulting cadence.
+
+Found by the crash and power-loss tests.
+
+- **A retried import could leave a node that does not start.** An import that
+  died between renaming a snapshot into place and syncing its directory left
+  a file the retry trusted. A power cut could then leave the state file
+  pointing at a snapshot that no longer existed, and the node needed a
+  restore from backup. An existing snapshot is now synced before it is
+  referenced.
+- **A newly created state directory was not made durable.** The directory
+  containing it was never synced, so a power cut after `init-state` and a
+  first import could, on a filesystem that does not do this implicitly, lose
+  the state directory. Directories hoike creates are now synced into their
+  parents.
+- **Temporary files from an interrupted write were never removed.** The
+  writer removes `.hoike-<pid>-<n>.tmp` files when it takes the
+  state-directory lock.
+
+Found by the live 389 DS runs. All affect signers using a `dogtag-sync`
+source.
+
+- **Revocation times read from Dogtag were wrong.** `revokedOn` is a date
+  (`yyyyMMddHHmmssZ`); it was read as a count of milliseconds, which put every
+  revocation in January 1970. OCSP responses carried that time.
+- **Revocation reasons were never read.** The reason is inside `revInfo`;
+  the code asked for a `revReason` attribute Dogtag does not have, so every
+  revocation was served as `unspecified`.
+- **The syncrepl feed dropped every unchanged certificate on its second
+  sync** against 389 DS Content Synchronization, leaving the signer to answer
+  *unknown* for them.
+- **The changelog feed missed deletions** when the retro changelog records
+  `targetUniqueId`.
+- **The changelog feed did not notice a change missing from the middle** of
+  the changelog; only the start of each read was checked.
+- **A repository above the directory's size limit (2,000 entries by default)
+  failed to load.** The changelog, timestamp and full-poll feeds now page
+  their searches. The syncrepl feed cannot; it stops with an error naming
+  `nsSizeLimit`.
+
+### Security
+
+- The container image's base, `gcr.io/distroless/cc-debian13`, carries
+  `libc6 2.41-12+deb13u6`, which the image scan reports for CVE-2026-146838
+  (glibc, CP1255 character set; HIGH) as of 2026-12-18. Debian 13 has no
+  fixed package yet. The scan accepts this one finding until 2027-01-17
+  (`.trivyignore.yaml`) and fails on it again after that date; every other
+  HIGH or CRITICAL finding still fails it. hoike does not convert text in
+  CP1255.
 
 ## [0.3.2] — 2026-12-17
 

@@ -105,13 +105,13 @@ implemented = "0.2.0"
 qualified = "no"
 evidence = ["crates/ahu/src/ops.rs (unit tests)", "crates/ahu/tests/wire_profile.rs", "crates/hoike-cli/tests/sign_pass.rs"]
 tracking = 55
-notes = "Offline tooling; `ahu delta` is unreleased. The server never serves a delta; see Delta generations for the ones it produces and applies. A delta that names its target is held to independent wire vectors; a delta chain is not."
+notes = "Offline tooling; `ahu delta` arrives in 0.3.3. The server never serves a delta; see Delta generations for the ones it produces and applies. A delta that names its target is held to independent wire vectors; a delta chain is not."
 
 [[capability]]
 id = "signer.delta-generations"
 area = "Bundles"
 title = "Delta generations on urgent revocation (`urgent_revocation = \"delta\"`)"
-implemented = "main"
+implemented = "0.3.3"
 qualified = "no"
 evidence = ["crates/hoike-cli/tests/delta_generations.rs", "crates/hoike-cli/tests/sign_pass.rs", "crates/hoike-core/tests/installation.rs", "crates/ahu/tests/wire_profile.rs", "testdata/wire-profile-0.1/", "CI: enclave"]
 tracking = 31
@@ -121,7 +121,7 @@ notes = "Off by default. A running signer writes a delta on an urgent pass only;
 id = "signer.incremental-signing"
 area = "Bundles"
 title = "Incremental signing on scheduled passes (`incremental_signing`)"
-implemented = "main"
+implemented = "0.3.3"
 qualified = "no"
 evidence = ["crates/hoike-sign/tests/incremental_signing.rs", "crates/hoike-sign/tests/signer_lease.rs", "crates/hoike-cli/tests/sign_pass.rs", "crates/ahu/src/ops.rs (unit tests)", "CI: enclave"]
 tracking = 31
@@ -217,7 +217,7 @@ implemented = "0.2.0"
 qualified = "partial"
 evidence = ["crates/hoike-sign/tests/crypto_agility.rs", "crates/hoike-sign/tests/crl_fetch.rs", "crates/hoike-sign/tests/crl_ldap_live.rs", "scripts/crl-ldap-lab.sh", "CI: test", "CI: pqc", "CI: dogtag-live (389 DS 2.5, 3.1)"]
 tracking = 19
-notes = "Authenticates CRLs issued by OpenSSL and Bouncy Castle. Fetching by URL is unreleased. HTTP is tested against a test HTTP server only: no real CA's CRL host, not over TLS. LDAP is tested against 389 DS over LDAPS and StartTLS with CRLs the tests publish: no CA's own publisher, no directory other than 389 DS."
+notes = "Authenticates CRLs issued by OpenSSL and Bouncy Castle. Fetching by URL arrives in 0.3.3. HTTP is tested against a test HTTP server only: no real CA's CRL host, not over TLS. LDAP is tested against 389 DS over LDAPS and StartTLS with CRLs the tests publish: no CA's own publisher, no directory other than 389 DS."
 
 [[capability]]
 id = "source.feed-changelog"
@@ -305,7 +305,7 @@ notes = "Loopback tests. Channel not encrypted."
 id = "gossip.pull"
 area = "Fleet"
 title = "Bundle pull-on-announce and the bundle retrieval route"
-implemented = "main"
+implemented = "0.3.3"
 qualified = "no"
 evidence = ["crates/hoike-server/tests/bundle_pull.rs", "crates/hoike-cli/tests/bundle_pull.rs"]
 tracking = 21
@@ -315,7 +315,7 @@ notes = "Off by default. Full bundles; the first bundle is not pulled; in-memory
 id = "signer.failover"
 area = "Fleet"
 title = "Signer exclusion and failover"
-implemented = "main"
+implemented = "0.3.3"
 qualified = "no"
 evidence = ["crates/hoike-core/tests/state_lock.rs", "crates/hoike-cli/tests/signer_failover.rs", "crates/hoike-cli/tests/signer_lease.rs", "crates/hoike-sign/tests/signer_lease.rs", "crates/hoike-server/tests/e2e.rs"]
 tracking = 20
