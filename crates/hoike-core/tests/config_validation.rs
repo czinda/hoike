@@ -1553,3 +1553,95 @@ fn incremental_signing_needs_passes_closer_than_half_the_validity() {
         .validate_for_mode()
         .unwrap();
 }
+
+fn seal_token_config(signing: &str, ca_fields: &str, seal_block: &str) -> Config {
+    parse_config(&format!(
+        r#"
+[server]
+mode = "signer"
+
+[storage]
+bundle_dir = "/tmp/bundles"
+
+[[ca]]
+label = "test-ca"
+{ca_fields}
+
+[ca.source]
+type = "crl"
+path = "/tmp/test.crl"
+
+[ca.signing_key]
+{signing}
+
+[ca.seal_signing_key]
+{seal_block}
+"#
+    ))
+}
+
+const TOKEN_KEY: &str = "type = \"pkcs11\"\nmodule = \"/nonexistent/pkcs11.so\"\n\
+                         token_label = \"T\"\nkey_label = \"bundle-seal\"\npin_env = \"UNSET\"";
+const SEAL_CERT: &str = "seal_cert = \"/etc/hoike/seal.pem\"";
+
+/// A seal key may live on a PKCS#11 token instead of in a file.
+#[test]
+fn seal_signing_key_on_a_token_completes_the_seal_pair() {
+    for signing in [TOKEN_KEY, "type = \"demo\""] {
+        seal_token_config(signing, SEAL_CERT, TOKEN_KEY)
+            .validate_for_mode()
+            .unwrap();
+    }
+    seal_token_config(
+        TOKEN_KEY,
+        &format!("{SEAL_CERT}\nseal_alg = \"rsa-pss-sha384\""),
+        TOKEN_KEY,
+    )
+    .validate_for_mode()
+    .unwrap();
+}
+
+#[test]
+fn seal_signing_key_is_refused_when_it_is_not_unambiguous() {
+    for (name, fields, seal_block, expected) in [
+        (
+            "both seal keys",
+            format!("{SEAL_CERT}\nseal_key = \"/etc/hoike/seal.p8\""),
+            TOKEN_KEY,
+            "seal_key and seal_signing_key are mutually exclusive",
+        ),
+        (
+            "no certificate",
+            String::new(),
+            TOKEN_KEY,
+            "seal_signing_key requires seal_cert",
+        ),
+        (
+            "file type",
+            SEAL_CERT.to_string(),
+            "type = \"file\"\npath = \"/etc/hoike/seal.p8\"",
+            "seal_signing_key must be type = \"pkcs11\"",
+        ),
+        (
+            "demo type",
+            SEAL_CERT.to_string(),
+            "type = \"demo\"",
+            "seal_signing_key must be type = \"pkcs11\"",
+        ),
+        (
+            "empty session pool",
+            SEAL_CERT.to_string(),
+            "type = \"pkcs11\"\nmodule = \"m\"\nsession_pool_size = 0",
+            "session_pool_size must be at least 1",
+        ),
+    ] {
+        // Demo signing is the lenient case: it must not excuse any of these.
+        for signing in [TOKEN_KEY, "type = \"demo\""] {
+            let err = seal_token_config(signing, &fields, seal_block)
+                .validate_for_mode()
+                .expect_err(name)
+                .to_string();
+            assert!(err.contains(expected), "{name}: {err}");
+        }
+    }
+}

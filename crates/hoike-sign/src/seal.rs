@@ -801,6 +801,41 @@ pub fn load_or_generate_seal_material_with_policy(
             (key, cert)
         }
     };
+    prove_seal_material(seal_key, seal_cert_der, policy)
+}
+
+/// The seal pair for a key on a PKCS#11 token.
+///
+/// `seal_cert` is read first: its public key selects the seal algorithm (with
+/// `seal_alg`, which must fit it), and is offered to the token as the key's
+/// public half for tokens that hold no public-key object. There is no
+/// fallback of any kind: a token that cannot be used is an error. The pair is
+/// then held to the same policy and CMS preflight as a file pair.
+#[cfg(feature = "pkcs11")]
+pub fn load_pkcs11_seal_material_with_policy(
+    config: &crate::Pkcs11Config,
+    seal_cert: &std::path::Path,
+    seal_alg: Option<&str>,
+    policy: &CryptoPolicy,
+) -> std::result::Result<(SealKey, Vec<u8>), String> {
+    use der::Decode as _;
+    let cert_der = load_seal_certificate(seal_cert).map_err(|e| format!("load seal cert: {e}"))?;
+    let certificate =
+        x509_cert::Certificate::from_der(&cert_der).map_err(|e| format!("load seal cert: {e}"))?;
+    let public = PublicKey::from_spki(&certificate.tbs_certificate.subject_public_key_info)
+        .map_err(|e| format!("seal cert: {e}"))?;
+    let algorithm = resolve_seal_algorithm(public.algorithm(), seal_alg).map_err(seal_message)?;
+    let signer = crate::crypto::pkcs11_signer(config, algorithm.name, policy, &[public])
+        .map_err(|e| e.to_string())?;
+    prove_seal_material(SealKey::Provider(signer), cert_der, policy)
+}
+
+/// What every seal pair must pass, wherever its key is held.
+fn prove_seal_material(
+    seal_key: SealKey,
+    seal_cert_der: Vec<u8>,
+    policy: &CryptoPolicy,
+) -> std::result::Result<(SealKey, Vec<u8>), String> {
     // The policy decision is made for every key however it was obtained;
     // provider keys were already checked when they were bound.
     let public = seal_key.public_key().map_err(seal_message)?;

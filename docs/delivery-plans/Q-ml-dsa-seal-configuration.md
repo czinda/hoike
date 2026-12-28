@@ -19,7 +19,7 @@ under "Out of scope" below). What was built:
 | 4 — migration | Done. `hoike-core/tests/seal_migration.rs`; runbook §11 "Changing the seal key or algorithm". |
 | 5 — check / inspect | Done, plus `ahu verify --config`, the admin verify route and the admission audit event. |
 | 6 — CLI tests, interop, vectors | Done. OpenSSL 3.5's `cms` does support ML-DSA signers (RFC 9882) — both directions verified in the `pqc` job. Three OpenSSL-made golden vectors (RSA-PSS, RSA PKCS#1, ML-DSA-87). |
-| 7 — seal keys on a token | **Not done — still a separate issue.** The refactor it needs is in place: seals from file keys already sign through `CryptoProvider`/`KeyHandle` (`SealKey::Provider`, `seal::seal_key_from_handle`), so a PKCS#11 seal key is configuration, startup probing and tests against SoftHSM2 and Kryoptic, not another signing path. |
+| 7 — seal keys on a token | Done after 0.3.2: `[ca.seal_signing_key]`, tested on SoftHSM2 and Kryoptic (ML-DSA-65). `hoike sign` flags and `ahu apply` still take files only. |
 | 8 — docs | Done in this repository. The hoike.dev pages follow once this merges. |
 
 Decisions taken while building, for the owner to confirm or reverse:

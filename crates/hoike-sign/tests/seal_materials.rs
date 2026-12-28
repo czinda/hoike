@@ -828,3 +828,76 @@ fn loaded_signer_errors_fail_separation_preflight() {
         "an ML-DSA seal key is distinct from any ECDSA OCSP signer by algorithm"
     );
 }
+
+/// A CA whose seal key is on a PKCS#11 token that cannot be reached. The
+/// signing key is the demo key: the case where an ephemeral seal pair is
+/// otherwise generated.
+fn unreachable_token_seal(dir: &Path, ca_fields: &str) -> hoike_core::config::CaConfig {
+    let path = dir.join("token-seal.toml");
+    std::fs::write(
+        &path,
+        format!(
+            r#"
+[server]
+[storage]
+bundle_dir = "{dir}/bundles"
+[[ca]]
+label = "test"
+{ca_fields}
+[ca.signing_key]
+type = "demo"
+[ca.seal_signing_key]
+type = "pkcs11"
+module = "{dir}/no-such-module.so"
+token_label = "T"
+key_label = "bundle-seal"
+pin = "synthetic-pin-4711"
+"#,
+            dir = dir.display()
+        ),
+    )
+    .unwrap();
+    hoike_core::Config::from_file(&path).unwrap().ca.remove(0)
+}
+
+fn token_seal_error(ca_fields: impl Fn(&Path) -> String) -> String {
+    let dir = tempfile::tempdir().unwrap();
+    let cert = dir.path().join("seal.der");
+    let now = current_time();
+    std::fs::write(&cert, reissued_certificate(&key(9), now - 60, now + 86400)).unwrap();
+    let ca = unreachable_token_seal(dir.path(), &ca_fields(&cert));
+    let err = load_seal_materials(&ca).expect_err("no fallback to another seal key");
+    assert!(err.contains("CA 'test'"), "{err}");
+    assert!(!err.contains("synthetic-pin-4711"), "{err}");
+    err
+}
+
+fn cert_line(cert: &Path) -> String {
+    format!("seal_cert = \"{}\"", cert.display())
+}
+
+#[cfg(feature = "pkcs11")]
+#[test]
+fn an_unreachable_token_seal_key_never_falls_back() {
+    let err = token_seal_error(cert_line);
+    assert!(err.contains("seal_signing_key"), "{err}");
+    assert!(err.contains("no-such-module.so"), "{err}");
+}
+
+#[cfg(not(feature = "pkcs11"))]
+#[test]
+fn a_token_seal_key_needs_the_pkcs11_feature() {
+    let err = token_seal_error(cert_line);
+    assert!(
+        err.contains("seal_signing_key requires PKCS#11 but hoike was built without"),
+        "{err}"
+    );
+}
+
+#[test]
+fn a_token_seal_key_requires_a_certificate_and_excludes_a_file() {
+    let err = token_seal_error(|_| String::new());
+    assert!(err.contains("seal_signing_key requires seal_cert"), "{err}");
+    let err = token_seal_error(|cert| format!("{}\nseal_key = \"k.p8\"", cert_line(cert)));
+    assert!(err.contains("mutually exclusive"), "{err}");
+}

@@ -50,6 +50,8 @@ pub use rotation::{
     CertInfo, RotationStatus, check_and_log_rotation, check_rotation_needed, format_cert_info,
     run_rotation_command,
 };
+#[cfg(feature = "pkcs11")]
+pub use seal::load_pkcs11_seal_material_with_policy;
 pub use seal::{
     DEFAULT_RSA_SEAL_ALGORITHM, SealCertRole, SealKey, create_cms_seal, demo_ephemeral_seal_key,
     ensure_distinct_ecdsa_seal_key, ensure_distinct_from_seal_key, ephemeral_seal_key,

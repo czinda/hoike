@@ -37,8 +37,9 @@ use hoike_sign::{sign_and_write_scope, verify_ocsp_response_signature_with_polic
 
 mod pkcs11_support;
 use pkcs11_support::{
-    Token, assert_live_nonce_signing, hsm_scope, openssl_has_ml_dsa, openssl_verifies, responses,
-    run, token_certificate, tool_available,
+    Token, assert_live_nonce_signing, assert_token_sealed_pass, hsm_scope, hsm_seal_scope,
+    openssl_has_ml_dsa, openssl_verifies, preflight_error, responses, run, token_certificate,
+    token_seal_certificate, tool_available,
 };
 
 // Kryoptic enforces a minimum PIN length of eight.
@@ -116,6 +117,7 @@ fn provision(module: &Path) {
         (MlDsaParameterSetType::ML_DSA_44, "mldsa44", 0x44),
         (MlDsaParameterSetType::ML_DSA_65, "mldsa65", 0x65),
         (MlDsaParameterSetType::ML_DSA_87, "mldsa87", 0x87),
+        (MlDsaParameterSetType::ML_DSA_65, "bundle-seal", 0x5e),
     ] {
         generate(
             Mechanism::MlDsaKeyPairGen,
@@ -410,4 +412,30 @@ fn kryoptic_token_signs_ml_dsa_and_classical_algorithms() {
     let err = hoike_sign::orchestrate::probe_pkcs11_signing_key(&config.ca[0], &config.crypto)
         .unwrap_err();
     assert!(err.contains("key/algorithm mismatch"), "{err}");
+
+    // --- The seal key on the token ---------------------------------------
+    // An ML-DSA-65 signing key and an ML-DSA-65 seal key on one token: no
+    // private key on disk.
+    let seal_cert = token_seal_certificate(&token, "ml-dsa-65", "bundle-seal");
+    let (config, sources, bundle_path) =
+        hsm_seal_scope(&token, "ml-dsa-65", "mldsa65", "bundle-seal", &seal_cert);
+    assert_token_sealed_pass(&config, &sources, &bundle_path);
+
+    // The signing key under the seal role is still one key.
+    let signing_as_seal = token_seal_certificate(&token, "ml-dsa-65", "mldsa65");
+    let (config, _, _) =
+        hsm_seal_scope(&token, "ml-dsa-65", "mldsa65", "mldsa65", &signing_as_seal);
+    let err = preflight_error(&config);
+    assert!(err.contains("are the same key"), "{err}");
+
+    // seal_cert must certify the key that was found.
+    let (config, _, _) = hsm_seal_scope(
+        &token,
+        "ml-dsa-65",
+        "mldsa65",
+        "bundle-seal",
+        &signing_as_seal,
+    );
+    let err = preflight_error(&config);
+    assert!(err.contains("seal material preflight"), "{err}");
 }

@@ -2734,7 +2734,7 @@ fn check_seal_keys(config: &hoike_core::Config) {
     for ca in &config.ca {
         // Demo signing without a seal pair generates an ephemeral one per
         // pass; there is nothing persistent to check.
-        if ca.seal_key.is_none() && ca.seal_cert.is_none() {
+        if ca.seal_key.is_none() && ca.seal_cert.is_none() && ca.seal_signing_key.is_none() {
             continue;
         }
         println!("\n  ── Seal Key ({}) ──", ca.label);
@@ -2747,6 +2747,9 @@ fn check_seal_keys(config: &hoike_core::Config) {
                     .and_then(|public| public.rsa_bits())
                     .map(|bits| format!(" ({bits} bits)"))
                     .unwrap_or_default();
+                if ca.seal_signing_key.is_some() {
+                    println!("    Held on:   PKCS#11 token");
+                }
                 println!("    seal_alg:  {}", key.algorithm_name());
                 println!("    Key:       {}{bits}", key.key_algorithm());
                 println!(

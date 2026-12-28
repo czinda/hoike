@@ -1802,11 +1802,18 @@ pub fn load_seal_materials(
 
 /// [`load_seal_materials`] under an explicit cryptographic policy: the seal
 /// key (ECDSA P-256, ML-DSA or RSA, bound to `seal_alg` when one is set) must
-/// satisfy `policy` exactly as the OCSP signing key must.
+/// satisfy `policy` exactly as the OCSP signing key must. With
+/// `seal_signing_key` the key is on a PKCS#11 token.
 pub fn load_seal_materials_with_policy(
     ca_config: &CaConfig,
     policy: &crate::crypto::CryptoPolicy,
 ) -> std::result::Result<(SealKey, Vec<u8>), String> {
+    // Decided before anything else: a CA that names a token seal key must
+    // never reach the file or demo paths below.
+    if let Some(key_config) = &ca_config.seal_signing_key {
+        return load_token_seal_materials(ca_config, key_config, policy)
+            .map_err(|e| format!("CA '{}': {e}", ca_config.label));
+    }
     let demo = matches!(
         &ca_config.signing_key,
         Some(hoike_core::config::SigningKeyConfig::Demo)
@@ -1819,6 +1826,46 @@ pub fn load_seal_materials_with_policy(
         policy,
     )
     .map_err(|e| format!("CA '{}': {e}", ca_config.label))
+}
+
+/// The `seal_signing_key` form of [`load_seal_materials_with_policy`]. The
+/// structural rules repeat `hoike-core`'s config validation for callers that
+/// build a [`CaConfig`] without it.
+fn load_token_seal_materials(
+    ca_config: &CaConfig,
+    key_config: &hoike_core::config::SigningKeyConfig,
+    policy: &crate::crypto::CryptoPolicy,
+) -> std::result::Result<(SealKey, Vec<u8>), String> {
+    if ca_config.seal_key.is_some() {
+        return Err("seal_key and seal_signing_key are mutually exclusive".into());
+    }
+    if !matches!(
+        key_config,
+        hoike_core::config::SigningKeyConfig::Pkcs11 { .. }
+    ) {
+        return Err("seal_signing_key must be type = \"pkcs11\"".into());
+    }
+    let Some(seal_cert) = ca_config.seal_cert.as_deref() else {
+        return Err("seal_signing_key requires seal_cert".into());
+    };
+    #[cfg(feature = "pkcs11")]
+    {
+        pkcs11_key_config(&ca_config.label, key_config)
+            .and_then(|config| {
+                crate::load_pkcs11_seal_material_with_policy(
+                    &config,
+                    seal_cert,
+                    ca_config.seal_alg.as_deref(),
+                    policy,
+                )
+            })
+            .map_err(|e| format!("seal_signing_key: {e}"))
+    }
+    #[cfg(not(feature = "pkcs11"))]
+    {
+        let _ = (seal_cert, policy);
+        Err("seal_signing_key requires PKCS#11 but hoike was built without 'pkcs11' feature".into())
+    }
 }
 
 /// Validate a CA's PKCS#11 signing key against its token without producing
@@ -1878,42 +1925,52 @@ pub fn resolve_pkcs11_config(
     ca_config: &CaConfig,
 ) -> std::result::Result<crate::Pkcs11Config, String> {
     match &ca_config.signing_key {
-        Some(hoike_core::config::SigningKeyConfig::Pkcs11 {
-            module,
-            token_label,
-            slot_id,
-            pin,
-            pin_env,
-            key_label,
-            key_id,
-            session_pool_size,
-        }) => {
-            let resolved_pin = resolve_pkcs11_pin_noninteractive(&ca_config.label, pin, pin_env)?;
-            Ok(crate::Pkcs11Config {
-                module_path: module.clone(),
-                slot_id: *slot_id,
-                token_label: token_label.clone(),
-                pin: resolved_pin,
-                key_label: key_label.clone(),
-                key_id: key_id
-                    .as_ref()
-                    .map(|h| {
-                        hex::decode(h).map_err(|e| {
-                            format!(
-                                "CA '{}': invalid hex in key_id '{}': {e}",
-                                ca_config.label, h
-                            )
-                        })
-                    })
-                    .transpose()?,
-                session_pool_size: session_pool_size.unwrap_or(4),
-            })
+        Some(key_config @ hoike_core::config::SigningKeyConfig::Pkcs11 { .. }) => {
+            pkcs11_key_config(&ca_config.label, key_config)
         }
         _ => Err(format!(
             "CA '{}': not a PKCS#11 signing key config",
             ca_config.label
         )),
     }
+}
+
+/// The token settings of a `type = "pkcs11"` key block — `signing_key` or
+/// `seal_signing_key` — with its PIN resolved.
+#[cfg(feature = "pkcs11")]
+fn pkcs11_key_config(
+    ca_label: &str,
+    key_config: &hoike_core::config::SigningKeyConfig,
+) -> std::result::Result<crate::Pkcs11Config, String> {
+    let hoike_core::config::SigningKeyConfig::Pkcs11 {
+        module,
+        token_label,
+        slot_id,
+        pin,
+        pin_env,
+        key_label,
+        key_id,
+        session_pool_size,
+    } = key_config
+    else {
+        return Err(format!("CA '{ca_label}': not a PKCS#11 key config"));
+    };
+    let resolved_pin = resolve_pkcs11_pin_noninteractive(ca_label, pin, pin_env)?;
+    Ok(crate::Pkcs11Config {
+        module_path: module.clone(),
+        slot_id: *slot_id,
+        token_label: token_label.clone(),
+        pin: resolved_pin,
+        key_label: key_label.clone(),
+        key_id: key_id
+            .as_ref()
+            .map(|h| {
+                hex::decode(h)
+                    .map_err(|e| format!("CA '{ca_label}': invalid hex in key_id '{h}': {e}"))
+            })
+            .transpose()?,
+        session_pool_size: session_pool_size.unwrap_or(4),
+    })
 }
 
 /// Non-interactive PKCS#11 PIN resolution: config value, then environment.

@@ -678,7 +678,9 @@ path and no `--force` override). The authenticated admin reload endpoint is
 unaffected.
 
 For a signer or combined process, configure the CA's signing key,
-`responder_cert`, separate `seal_key`/`seal_cert`, source, and refresh cadence.
+`responder_cert`, separate `seal_key`/`seal_cert` (or
+[`seal_signing_key`](#seal-key-on-a-pkcs11-token) for a key on a token),
+source, and refresh cadence.
 `seal_key` and `seal_cert` must be configured together — a half-configured pair
 fails validation, and persistent signing keys (file or PKCS#11) require the
 complete pair. Only `type = "demo"` signing may omit both, which generates a
@@ -863,8 +865,45 @@ the ML-DSA form the library API produced then), so upgrade every edge before
 changing the seal algorithm, then follow the pin-both, switch, drop-old
 sequence in [`docs/operations.md`](docs/operations.md#changing-the-seal-key-or-algorithm).
 
-HSM-backed (PKCS#11) seal keys are not implemented; the seal key is a file
-whatever the signing key's backend.
+#### Seal key on a PKCS#11 token
+
+The seal key can live on a token too, so that a signer needs no private key on
+disk. Use `seal_signing_key` in place of `seal_key` (setting both is an
+error); it takes the fields of a `type = "pkcs11"` signing key, and needs a
+build with the `pkcs11` feature:
+
+```toml
+[[ca]]
+label = "enterprise"
+sig_alg = "ml-dsa-65"
+seal_cert = "/etc/hoike/seal.pem"     # required: certifies the token key
+
+[ca.signing_key]
+type = "pkcs11"
+module = "/usr/lib64/pkcs11/libkryoptic_pkcs11.so"
+token_label = "hoike-ocsp"
+key_label = "ocsp-signing"
+pin_env = "HOIKE_HSM_PIN"
+
+[ca.seal_signing_key]
+type = "pkcs11"
+module = "/usr/lib64/pkcs11/libkryoptic_pkcs11.so"
+token_label = "hoike-ocsp"            # the same token is fine
+key_label = "bundle-seal"             # a different key is required
+pin_env = "HOIKE_HSM_PIN"
+```
+
+The key in `seal_cert` selects the seal algorithm (`seal_alg` still chooses
+the RSA form), and the key on the token must be that key. The algorithms are
+those of the table above, as far as the token offers a mechanism for them.
+Every rule for a file seal key applies: the pair is proven with a real seal on
+each pass, `[crypto] policy` refuses rather than warns, and the seal key must
+differ from the signing key. A token that cannot be used fails the pass; there
+is no fallback to a file or ephemeral key. As for any seal certificate, only
+the subject key identifier, authority key identifier, key usage and basic
+constraints extensions are accepted. The one-shot flag form of `hoike sign`
+and `ahu apply` take seal key files only; `hoike sign --config` uses the
+token.
 
 ### Signature algorithms and cryptographic policy
 
@@ -1167,7 +1206,8 @@ are in [`docs/delivery-plans/`](docs/delivery-plans/README.md).
 | Serving | Capacity at scale | 0.2.0 | **No** | First figures from one laptop: a signer pass, an edge over loopback, and the request path in process (time and allocations per request). No server hardware, no network, no memory-per-entry table, no soak; whether to serve from a memory map is undecided. Evidence: `docs/performance.md`; docs/operations.md §12 (single-host sizing anchors). | [#31](https://github.com/czinda/hoike/issues/31) |
 | Bundles | `ahu` bundle format: read, write, verify, inspect | 0.2.0 | **Partly** | Golden vectors pin the wire form. No second implementation of the format exists. Evidence: `testdata/wire-profile-0.1/`; `crates/ahu/tests/`. |  |
 | Bundles | CMS seal, ECDSA P-256 | 0.2.0 | **Partly** | Verified across the 0.3.0 release and 0.3.2 in both directions. Evidence: `testdata/wire-profile-0.1/`; CI: enclave. |  |
-| Bundles | CMS seal, ML-DSA-44/65/87 and RSA | 0.3.2 | **Partly** | File keys only; no seal key on a PKCS#11 token. Evidence: testdata/wire-profile-0.1/ (seals made by OpenSSL); CI: pqc. | [#30](https://github.com/czinda/hoike/issues/30) |
+| Bundles | CMS seal, ML-DSA-44/65/87 and RSA | 0.3.2 | **Partly** | File keys; for token keys see the next row. Evidence: testdata/wire-profile-0.1/ (seals made by OpenSSL); CI: pqc. | [#30](https://github.com/czinda/hoike/issues/30) |
+| Bundles | CMS seal with the key on a PKCS#11 token (`seal_signing_key`) | main | **No** | Software tokens only: ECDSA P-256 and RSA on SoftHSM2, ML-DSA-65 on Kryoptic. No vendor HSM. Evidence: `crates/hoike-sign/tests/pkcs11_softhsm.rs`; `crates/hoike-sign/tests/pkcs11_kryoptic.rs`; CI: test; CI: pqc. | [#30](https://github.com/czinda/hoike/issues/30) |
 | Bundles | Delta bundles: `ahu apply`, `ahu diff`, `ahu delta` | 0.2.0 | **No** | Offline tooling; `ahu delta` arrives in 0.4.0. The server never serves a delta; see Delta generations for the ones it produces and applies. A delta that names its target is held to independent wire vectors; a delta chain is not. Evidence: crates/ahu/src/ops.rs (unit tests); `crates/ahu/tests/wire_profile.rs`; `crates/hoike-cli/tests/sign_pass.rs`. | [#55](https://github.com/czinda/hoike/issues/55) |
 | Bundles | Delta generations on urgent revocation (`urgent_revocation = "delta"`) | 0.4.0 | **No** | Off by default. A running signer writes a delta on an urgent pass only; `hoike sign --config --delta-out` and `ahu delta` build one between any two generations. One delta per generation, no chains; an edge rebuilds and admits the full bundle. Held to independent wire vectors, and carried across the air gap in the enclave job. Processes on loopback with bundles of a few hundred certificates. Evidence: `crates/hoike-cli/tests/delta_generations.rs`; `crates/hoike-cli/tests/sign_pass.rs`; `crates/hoike-core/tests/installation.rs`; `crates/ahu/tests/wire_profile.rs`; `testdata/wire-profile-0.1/`; CI: enclave. | [#31](https://github.com/czinda/hoike/issues/31) |
 | Bundles | Incremental signing on scheduled passes (`incremental_signing`) | 0.4.0 | **No** | Off by default. A pass keeps responses that still match the source and have half their validity left, and signs the rest; the bundle published is whole. Edges get at least half the validity, not all of it. Also in a single pass run by `hoike sign --config`. A few hundred certificates; not measured on a large CA or an HSM. Evidence: `crates/hoike-sign/tests/incremental_signing.rs`; `crates/hoike-sign/tests/signer_lease.rs`; `crates/hoike-cli/tests/sign_pass.rs`; crates/ahu/src/ops.rs (unit tests); CI: enclave. | [#31](https://github.com/czinda/hoike/issues/31) |
@@ -1199,7 +1239,7 @@ are in [`docs/delivery-plans/`](docs/delivery-plans/README.md).
 | Delivery | RPM spec | 0.3.0 | **No** | Targets RHEL 10 and later; RHEL 9 is not supported. Never built or installed. | [#15](https://github.com/czinda/hoike/issues/15) |
 | Delivery | NIAP, FIPS 140-3, STIG | — | **No** | Engineering self-assessments. hoike holds no certification or validation. Evidence: docs/security-target/ (self-assessment); `docs/niap-ppca-gap-matrix.md`. | [#33](https://github.com/czinda/hoike/issues/33) |
 
-38 capabilities: 2 qualified, 22 partly, 14 not.
+39 capabilities: 2 qualified, 22 partly, 15 not.
 
 <!-- status:end -->
 
@@ -1258,8 +1298,8 @@ changes, regression evidence, migration requirements, and remaining release gate
 - **Bounded CMS trust profile** — explicit certificate pins or direct-issued
   seal certificates under configured CA anchors. General intermediate-chain PKIX
   validation is unsupported. Configure producer/CA authorizations where needed.
-- **Seal keys are files** — ECDSA P-256, ML-DSA or RSA in PKCS#8. PKCS#11 seal
-  keys, and P-384/P-521/EdDSA seals, are not implemented.
+- **Seal algorithms** — ECDSA P-256, ML-DSA or RSA, from a PKCS#8 file or a
+  PKCS#11 token. P-384/P-521/EdDSA seals are not implemented.
 - **CRL profile** — authenticated direct complete CRLs only; unsupported algorithms,
   delta/indirect CRLs and unsupported critical extensions reject explicitly.
 - **SQL mirror TLS** — tested against PostgreSQL 14 and 17 and MariaDB 10.11 and

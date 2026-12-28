@@ -101,6 +101,11 @@ cargo run --bin hoike -- query --url http://localhost:2560 --serial 0A --issuer-
   `seal_trust_anchors` (bounded direct-issued CA profile). Use `seal_authorizations`
   for producer/CA scope restrictions. No configured trust means no authenticated
   seal admission; do not treat embedded certificates as trust anchors.
+- **Seal keys on a token**: `[ca.X.seal_signing_key]` (`type = "pkcs11"` only,
+  exclusive with `seal_key`, needs `seal_cert`, whose public key picks the
+  algorithm) is loaded by `orchestrate::load_seal_materials_with_policy` through
+  `seal::load_pkcs11_seal_material_with_policy`; it never falls back to a file or
+  demo seal. Token tests share `pkcs11_support::hsm_seal_scope`.
 - **Signing keys**: PKCS#8 file (`--signing-key`), PKCS#11/HSM (`signing_key.type = "pkcs11"`,
   behind `--features pkcs11`), or ephemeral demo (`--demo-key`). CLI refuses to
   sign without explicit key source. PKCS#11 PIN resolved via: interactive prompt → env var → config.
@@ -519,7 +524,7 @@ cargo run --bin hoike -- query --url http://localhost:2560 --serial 0A --issuer-
   refuses other algorithms there. The legacy `Pkcs11Signer` bridges in
   `pkcs11.rs` are no longer used by the signer or live paths. Vendor HSMs are not
   exercised by tests; token ML-DSA is exercised on Kryoptic only
-  (`tests/pkcs11_kryoptic.rs`, CI job `pqc`). ML-DSA responses are also verified by Bouncy Castle, Go and Python `cryptography` (`tests/pqc/`, `crypto_agility.rs`, `HOIKE_REQUIRE_BC_MLDSA` / `_GO_MLDSA` / `_PYCA_MLDSA`; `docs/qualification/pqc-verifiers.md`) — from files, not over HTTP, and not by NSS or a Dogtag ML-DSA CA. Seal keys are files: no PKCS#11 seal keys, and no
+  (`tests/pkcs11_kryoptic.rs`, CI job `pqc`). ML-DSA responses are also verified by Bouncy Castle, Go and Python `cryptography` (`tests/pqc/`, `crypto_agility.rs`, `HOIKE_REQUIRE_BC_MLDSA` / `_GO_MLDSA` / `_PYCA_MLDSA`; `docs/qualification/pqc-verifiers.md`) — from files, not over HTTP, and not by NSS or a Dogtag ML-DSA CA. No
   P-384/P-521/EdDSA seals (the `ahu` verifier knows P-256, RSA and ML-DSA). No OpenSSL provider, no FIPS mode (`FipsStatus` is always
   `NotValidated`), no Ed25519/Ed448/SLH-DSA. See `docs/crypto-inventory-2026-12-16.md`.
 - **General PKIX path building**: Seal admission supports exact certificate pins or
