@@ -357,6 +357,18 @@ incremental signing and chained admission.
   `a_full_read_with_one_serial_twice_is_refused_before_any_write`
   (`crates/hoike-sign/src/dogtag_sync.rs`).
 
+- **Changelog feed: a record the bind cannot read is not taken for a deleted
+  one.** For an add or modify the feed reads the record again, and treated
+  "success, no entry" like `noSuchObject`: the certificate's row was deleted
+  from the mirror. A directory answers that way for an entry that exists and
+  that an access rule hides, so a rule change could take revoked certificates
+  out of the mirror one modify at a time. Only `noSuchObject` now means gone;
+  the other answer fails the sync, which falls back to a full read as for any
+  changelog failure. Test:
+  `a_target_the_bind_cannot_read_is_not_a_deleted_one`
+  (`crates/hoike-sign/src/dogtag_sync.rs`). How 389 DS answers for a hidden
+  entry has not been run in the lab.
+
 ## [0.4.0] — 2026-12-28
 
 Running more than one signer, moving only what changed, and seeing what a

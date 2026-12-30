@@ -1545,6 +1545,11 @@ fn dn_under_base(target_dn: &str, base_dn: &str) -> bool {
 /// parsers. A delete whose target resolves to neither a uuid nor a serial
 /// cannot identify the row to remove and is a hard error (fail-closed),
 /// not a skip.
+///
+/// A delete entry carries nothing of the deleted entry but its DN, so any
+/// entry under the base named `cn=<number>` deletes the certificate row
+/// with that serial. Under Dogtag's certificate repository only
+/// certificate records are; a wider `base_dn` is not supported (README).
 fn serial_from_target_dn(target_dn: &str) -> Result<SerialBytes> {
     let rdn = target_dn.split(',').next().unwrap_or(target_dn);
     let value = rdn
@@ -1781,9 +1786,10 @@ fn read_max_changenumber(conn: &mut LdapConn) -> Result<u64> {
 }
 
 /// Re-fetch one changelog target DN (base scope) and parse it as a
-/// certificate record. `Ok(None)` — an absent target — is the delete
-/// signal for add/modify entries; a malformed live target fails the
-/// exchange (fail-closed) rather than silently deleting.
+/// certificate record. `Ok(None)` — an absent target, which only
+/// `noSuchObject` says ([`changelog_target_is_present`]) — is the delete
+/// signal for add/modify entries; a malformed or unreadable live target
+/// fails the exchange (fail-closed) rather than silently deleting.
 fn fetch_target_entry(conn: &mut LdapConn, target_dn: &str) -> Result<Option<StoredRecord>> {
     let result = conn
         .with_timeout(LDAP_OP_TIMEOUT)
@@ -1794,16 +1800,32 @@ fn fetch_target_entry(conn: &mut LdapConn, target_dn: &str) -> Result<Option<Sto
             DogtagSyncConfig::attrs(),
         )
         .map_err(|e| SignError::Config(format!("LDAP target fetch: {e}")))?;
-    let res = result.1;
+    if !changelog_target_is_present(&result.1, result.0.len())? {
+        return Ok(None);
+    }
+    match result.0.into_iter().next() {
+        Some(entry) => parse_cert_entry(&SearchEntry::construct(entry)),
+        None => Ok(None),
+    }
+}
+
+/// Read the result of a base-scope search for a changelog target: is the
+/// entry there?
+///
+/// `noSuchObject` is the only answer that says it is gone. Success with no
+/// entry is not: the base exists, or the result would be `noSuchObject`,
+/// and `(objectclass=*)` matches every entry, so what is missing is this
+/// bind's right to read it. That fails the exchange (the feed falls back to
+/// a reconciliation); it is never taken for a deletion.
+fn changelog_target_is_present(res: &LdapResult, entries: usize) -> Result<bool> {
     match res.rc {
-        0 => match result.0.into_iter().next() {
-            Some(entry) => parse_cert_entry(&SearchEntry::construct(entry)),
-            // A base-scope hit returns its entry; zero entries with rc 0
-            // is treated as absent rather than trusted as a live target.
-            None => Ok(None),
-        },
-        // noSuchObject: the target is gone.
-        32 => Ok(None),
+        0 if entries > 0 => Ok(true),
+        0 => Err(SignError::Config(
+            "LDAP target fetch: the directory returned no entry and no error for a changelog \
+             target; the entry exists and this bind may not read it"
+                .into(),
+        )),
+        32 => Ok(false),
         _ => Err(SignError::Config(format!("LDAP target fetch: {res}"))),
     }
 }
@@ -3733,6 +3755,22 @@ mod tests {
             ChangelogFallback::Reconcile,
             "a detected gap is the reconciliation trigger, not base-absence"
         );
+    }
+
+    #[test]
+    fn a_target_the_bind_cannot_read_is_not_a_deleted_one() {
+        // noSuchObject: the entry is gone, which for an add or modify means
+        // the certificate was deleted since.
+        assert!(!changelog_target_is_present(&ldap_completion(32), 0).unwrap());
+        assert!(changelog_target_is_present(&ldap_completion(0), 1).unwrap());
+        // Success with no entry: the base exists (or the search would have
+        // said noSuchObject) and `(objectclass=*)` matches anything, so the
+        // entry is there and this bind may not read it. Deleting the row
+        // would take a revoked certificate out of the mirror on an access
+        // rule.
+        let hidden = changelog_target_is_present(&ldap_completion(0), 0).unwrap_err();
+        assert!(hidden.to_string().contains("may not read"), "{hidden}");
+        assert!(changelog_target_is_present(&ldap_completion(50), 0).is_err());
     }
 
     #[test]

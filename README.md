@@ -1040,6 +1040,10 @@ Feed semantics and delete visibility:
   never a silent skip. Upgrading from a JSON checkpoint (which carries no
   changenumber cursor) runs one such reconciliation to establish the cursor;
   the population is reconciled in place, not cleared and re-bootstrapped.
+  A deletion is applied by the serial in the deleted entry's `cn`, and the
+  changelog does not say what kind of entry it was: `base_dn` must be the
+  certificate repository itself (`ou=certificateRepository,ou=ca,...`), not
+  a suffix that also holds other entries named `cn=<number>`.
   Needs the retro changelog plugin on the 389 DS instance; a directory
   without it (`cn=changelog` absent) escalates every sync to a warned full
   poll — run `feed = "timestamp"` (with `reconcile_secs`) or `"fullpoll"`
