@@ -65,6 +65,16 @@ pub struct SignerConfig {
     /// node signs.
     #[serde(default)]
     pub on_foreign_signer: OnForeignSigner,
+    /// The gossip node names of the other signer hosts for this node's CAs.
+    /// Empty (the default): with `on_foreign_signer = "stall"`, an
+    /// announcement from any node stalls this signer. Set: only an
+    /// announcement from one of these nodes does, and one from any other
+    /// node is reported and signing continues. Every node announces the
+    /// generations it holds, so without this list any node that can gossip —
+    /// an edge, or with `auth_mode = "permissive"` anything that can reach
+    /// the gossip port — can stop this signer with one announcement.
+    #[serde(default)]
+    pub other_signers: Vec<String>,
     /// Put the digest of the previous generation's manifest in every
     /// generation. Readers from 0.3.2 and earlier refuse a chained generation
     /// that does not directly follow the one they hold, so every edge is
@@ -1496,6 +1506,25 @@ impl Config {
                  only through its generation announcements"
                     .into(),
             ));
+        }
+        if !self.signer.other_signers.is_empty() {
+            if self.signer.on_foreign_signer != OnForeignSigner::Stall {
+                return Err(crate::error::CoreError::Config(
+                    "signer.other_signers names the nodes whose announcements stall this \
+                     signer: it needs signer.on_foreign_signer = \"stall\""
+                        .into(),
+                ));
+            }
+            let own = self.gossip.as_ref().map(|g| g.node_name.as_str());
+            let mut seen = std::collections::HashSet::new();
+            for name in &self.signer.other_signers {
+                if name.is_empty() || Some(name.as_str()) == own || !seen.insert(name) {
+                    return Err(crate::error::CoreError::Config(format!(
+                        "signer.other_signers: '{name}' must be the gossip.node_name of another \
+                         signer host, listed once"
+                    )));
+                }
+            }
         }
         if let Some(g) = self.gossip.as_ref() {
             if !g.peer_keys.is_empty() {

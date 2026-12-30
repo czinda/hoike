@@ -90,6 +90,7 @@ pub async fn get_signer(State(state): State<AppState>, auth: Authenticated) -> i
         "detail": hold.as_ref().map(|h| h.to_string()),
         "stalled_by": stalled_by,
         "on_foreign_signer": ctx.control.policy().as_str(),
+        "other_signers": state.admin.config.signer.other_signers,
         "chain_generations": state.admin.config.signer.chain_generations,
         "foreign_generation_total": ctx.control.foreign_total(),
         "foreign_generations": ctx.control.foreign_seen(),

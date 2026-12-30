@@ -2415,6 +2415,20 @@ fn check_signer_roles(config: &hoike_core::Config) {
                     "logged, audited and counted, and signing stops until activation",
             }
         );
+        if signer.on_foreign_signer == hoike_core::config::OnForeignSigner::Stall {
+            if signer.other_signers.is_empty() {
+                println!(
+                    "    WARNING:   signer.other_signers is empty — an announcement from ANY \
+                     gossip node, an edge included, stalls this signer; list the other signer \
+                     hosts"
+                );
+            } else {
+                println!(
+                    "    Stalled by: {} only; other nodes' announcements are reported",
+                    signer.other_signers.join(", ")
+                );
+            }
+        }
     } else {
         println!(
             "    2nd signer: NOT DETECTED — gossip is off, so this node cannot see another \

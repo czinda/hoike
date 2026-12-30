@@ -537,6 +537,7 @@ safe to keep running only as a **standby**:
 [signer]
 standby = true                  # sign nothing until activated
 on_foreign_signer = "stall"     # or "alert" (default); "stall" needs gossip
+other_signers = ["signer-2"]    # with "stall": the gossip.node_name of every other signer host
 chain_generations = true        # see "Chained generations" below
 sign_threads = 8                # threads that sign in a pass (default 1); see docs/performance.md
 ```
@@ -615,7 +616,18 @@ event `foreign_signer_seen`, and counts it in
 `hoike_signer_foreign_generation_total{ca}` (alert `HoikeForeignSignerSeen`).
 With `on_foreign_signer = "stall"` it also stops signing (`signer_stalled`,
 alert `HoikeSignerStalled`) and stays stopped until an administrator
-activates it. Detection needs gossip between the two signers; without gossip
+activates it. **List the other signer hosts in `other_signers` whenever you
+use `"stall"`.** Every node announces the generations it holds, edges
+included, and a signer cannot tell from an announcement whether a signer made
+it. With the list empty, an announcement from *any* node that names one of
+this signer's CAs at a later epoch — or under a producer this signer has no
+generation from — stalls it: one compromised edge identity can stop signing,
+and with `gossip.auth_mode = "permissive"` so can anything that reaches the
+gossip port. With the list set, only those nodes stall this one; what any
+other node announces is still logged, audited (`action="alert"`) and counted,
+and signing continues. The list is only as good as the names in it, so pair
+it with `auth_mode = "required"`, which ties a node name to its key.
+Detection needs gossip between the two signers; without gossip
 the first sign of a second signer is an edge refusing a bundle
 (`reason="fork"` or `"rollback"`, §7). Live-nonce responses are not affected
 by a stall: they are signed per request and fork nothing.

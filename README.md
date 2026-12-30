@@ -394,6 +394,7 @@ max_request = 8192
 # [signer]                      # signer and combined nodes only
 # standby = false               # true: sign nothing until POST /api/admin/signer/activate
 # on_foreign_signer = "alert"   # or "stall": stop signing when another signer is seen (needs gossip)
+# other_signers = ["signer-2"]  # with "stall": only these gossip nodes stall this one; unset, any node does
 # chain_generations = false     # true: each generation names its predecessor; upgrade every edge first
 # sign_threads = 1              # threads that sign in a pass; the bundle is the same, the pass is shorter
 #

@@ -1289,6 +1289,37 @@ fn signer_block_is_for_signing_nodes_and_stall_needs_gossip() {
     let err = parse("signer", "[signer]\nstandbye = true\n", "").unwrap_err();
     assert!(err.contains("standbye"), "{err}");
 
+    // The nodes whose announcements stall this signer: off unless listed,
+    // only with "stall", and never this node itself.
+    assert!(defaults.other_signers.is_empty());
+    let listed = parse(
+        "signer",
+        "[signer]\non_foreign_signer = \"stall\"\nother_signers = [\"signer-b\"]\n",
+        gossip,
+    )
+    .unwrap()
+    .signer;
+    assert_eq!(listed.other_signers, ["signer-b"]);
+    let err = parse(
+        "signer",
+        "[signer]\nother_signers = [\"signer-b\"]\n",
+        gossip,
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("needs signer.on_foreign_signer = \"stall\""),
+        "{err}"
+    );
+    for bad in ["\"\"", "\"signer-b\", \"signer-b\""] {
+        let err = parse(
+            "signer",
+            &format!("[signer]\non_foreign_signer = \"stall\"\nother_signers = [{bad}]\n"),
+            gossip,
+        )
+        .unwrap_err();
+        assert!(err.contains("signer.other_signers"), "{bad}: {err}");
+    }
+
     // C4 phase B: the lease. Off unless configured; a shared SQL database,
     // named by an environment variable; every signer has a name in it.
     assert!(parse("signer", "", "").unwrap().signer.lease.is_none());

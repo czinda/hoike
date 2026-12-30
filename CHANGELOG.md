@@ -53,6 +53,22 @@ client of the OCSP listener, to stop a node doing its work.
   `bundle_pull_rejected` and its `backoff_secs` are unchanged. Test:
   `a_peer_that_lies_about_a_host_does_not_stop_pulls_from_it`.
 
+- **`signer.other_signers`: say which nodes may stall a signer.** With
+  `on_foreign_signer = "stall"`, a signer stopped on an announcement from
+  *any* node naming one of its CAs at a later epoch, or under a producer it
+  had no generation from. Since 0.4.0 every node announces what it holds, so
+  one compromised edge identity — or, with `auth_mode = "permissive"`,
+  anything that can reach the gossip port — could stop signing with one
+  packet, and again after each activation. `other_signers` lists the gossip
+  node names of the other signer hosts; when it is set, only their
+  announcements stall this node, and any other node's is reported
+  (`foreign_signer_seen`, `action="alert"`) while signing continues. **The
+  default is unchanged — an empty list, any node stalls — so a signer that
+  uses `"stall"` is exposed until the list is set;** `hoike check` now says
+  so. `GET /api/admin/signer` gains `other_signers`. Tests:
+  `only_a_listed_signer_stalls_when_the_other_signers_are_listed`
+  (`signer_control.rs`), `signer_block_is_for_signing_nodes_and_stall_needs_gossip`.
+
 ## [0.4.0] — 2026-12-28
 
 Running more than one signer, moving only what changed, and seeing what a

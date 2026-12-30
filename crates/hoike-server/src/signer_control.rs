@@ -107,6 +107,9 @@ pub struct Announced<'a> {
 
 pub struct SignerControl {
     policy: OnForeignSigner,
+    /// `signer.other_signers`: when not empty, the only nodes whose
+    /// announcements stall this one.
+    other_signers: Vec<String>,
     inner: Mutex<Inner>,
     /// The signer lease, when `[signer.lease]` is configured. Whether it is
     /// held is asked of the keeper each time, never remembered here: a lease
@@ -118,6 +121,7 @@ impl SignerControl {
     pub fn new(config: &SignerConfig) -> Self {
         SignerControl {
             policy: config.on_foreign_signer,
+            other_signers: config.other_signers.clone(),
             inner: Mutex::new(Inner {
                 standby: config.standby,
                 ..Inner::default()
@@ -254,7 +258,13 @@ impl SignerControl {
         }
         inner.foreign.insert(key, seen.clone());
         inner.foreign_total += 1;
-        if self.policy == OnForeignSigner::Stall {
+        // Every node announces what it holds, so an announcement is only as
+        // good as the node it comes from. With `signer.other_signers` set,
+        // a node that is not one of them cannot stop this signer; what it
+        // said is still reported.
+        let may_stall = self.other_signers.is_empty()
+            || self.other_signers.iter().any(|name| name == origin_node);
+        if self.policy == OnForeignSigner::Stall && may_stall {
             if inner.stalled.is_none() {
                 inner.stalled = Some(seen.clone());
             }
@@ -292,6 +302,7 @@ mod tests {
             chain_generations: false,
             sign_threads: 1,
             lease: None,
+            ..Default::default()
         })
     }
 
@@ -377,6 +388,34 @@ mod tests {
         assert!(matches!(c.activate(), Some(SignerHold::Stalled(_))));
         assert_eq!(c.hold(), None);
         assert_eq!(c.activate(), None, "already active");
+    }
+
+    /// With `signer.other_signers`, a node that is not a signer cannot stop
+    /// this one: what it announces is reported, and signing goes on.
+    #[test]
+    fn only_a_listed_signer_stalls_when_the_other_signers_are_listed() {
+        let c = SignerControl::new(&SignerConfig {
+            on_foreign_signer: OnForeignSigner::Stall,
+            other_signers: vec!["signer-b".into()],
+            ..Default::default()
+        });
+        // An edge, ahead; and an edge naming a producer this node never saw.
+        assert!(matches!(
+            c.observe(ann("edge-1", "p", 6, &THEIRS), Some((5, OURS)), 0),
+            ForeignVerdict::Reported(_)
+        ));
+        assert!(matches!(
+            c.observe(ann("edge-1", "invented", 1, &THEIRS), None, 0),
+            ForeignVerdict::Reported(_)
+        ));
+        assert_eq!(c.hold(), None, "an edge does not stop the signer");
+        assert_eq!(c.foreign_total(), 2, "and is still counted");
+        // The other signer does.
+        assert!(matches!(
+            c.observe(ann("signer-b", "p", 6, &THEIRS), Some((5, OURS)), 0),
+            ForeignVerdict::Stalled(_)
+        ));
+        assert!(matches!(c.hold(), Some(SignerHold::Stalled(s)) if s.origin_node == "signer-b"));
     }
 
     #[test]
