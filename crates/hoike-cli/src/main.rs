@@ -39,7 +39,8 @@ enum Commands {
         #[arg(long, default_value = "hoike.toml")]
         config: PathBuf,
         /// Also contact outside services: fetch each CRL configured by URL
-        /// and verify it (nothing is written)
+        /// and verify it, and read each CA's signer lease row (nothing is
+        /// written)
         #[arg(long)]
         online: bool,
     },

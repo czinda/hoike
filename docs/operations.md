@@ -380,10 +380,11 @@ background loop's signer mutex, so epoch derivation never races.
 
 **Edge.** Serving-only modes poll the bundle directory every **15 seconds** and
 hot-reload. The interval is `HOIKE_RELOAD_INTERVAL_SECS` in the service
-environment (any positive integer; invalid or zero falls back to 15). Each poll
-re-reads and re-verifies the whole bundle, seal included — at 25 MB that is
-about 100 ms of CPU every 15 seconds, so raise the interval for very large
-bundles. A failed reload logs a warning, increments
+environment (any positive integer; invalid or zero falls back to 15). A poll
+loads a bundle only when its file changed — size, modification time, device
+or inode; bundles are published by rename, so a new generation is always
+seen. A load reads and verifies the whole bundle, seal included: about 100 ms
+of CPU at 25 MB. Releases through 0.3.2 did that on every poll. A failed reload logs a warning, increments
 `hoike_bundle_load_failures_total`, and **keeps serving the previous
 generation**; it never degrades to serving nothing.
 
@@ -1722,7 +1723,7 @@ testing has been done.
 | Bundle size | 50 000 certificates → **24.75 MB**, i.e. **≈495 bytes per certificate** under `certid_compat = "dual"` (two index entries each; ≈248 bytes per entry). Halve it with `certid_compat = "sha256"` once no client sends SHA-1 CertIDs. |
 | Signing time | 50 000 certificates in **3.0 s** wall clock with a software key. An HSM adds one signature's latency per response and will dominate; measure yours. |
 | Startup / load | 24.75 MB, 100 000 entries: **≈120 ms** from `loading bundle` to listening, seal verification included. |
-| Reload cost | Each edge poll re-reads and re-verifies the whole bundle: **≈100 ms** at this size, every 15 s by default. Raise `HOIKE_RELOAD_INTERVAL_SECS` for large bundles. |
+| Reload cost | Loading a bundle reads and verifies the whole of it: **≈100 ms** at this size. The 15-second poll does this only when the bundle's file changed; releases through 0.3.2 did it on every poll. |
 | Memory | **≈62 MB RSS** at rest serving the 100 000-entry bundle (≈2.5× bundle size, since the current serving path loads bundles into memory rather than mmap'ing them). Under load it grew to ≈193 MB after 71 000 requests at 8 concurrent connections — allocator arenas and the transient second copy during reload, not characterised further. **Size for ~3× bundle size plus headroom.** |
 | Throughput | **≈7 100 requests/s** sustained over 10 s, 8 keep-alive connections, 4 vCPU, p50 **0.99 ms**, p99 **3.24 ms**, against the 100 000-entry bundle. |
 | Disk | Roughly 2× bundle size per host: one copy in `bundle_dir`, one committed snapshot in `state/generations/`. |
