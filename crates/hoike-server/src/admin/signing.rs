@@ -52,7 +52,11 @@ pub async fn sign_ca(
             .into_response();
     }
     let gen_start = std::time::Instant::now();
-    let signed = match hoike_sign::sign_and_write_scope(&state.admin.config, &sources, ca_config) {
+    // Off the worker, like the signer loop's passes: the lease renewal is a
+    // task of this runtime.
+    let signed = match crate::lease::off_the_worker(|| {
+        hoike_sign::sign_and_write_scope(&state.admin.config, &sources, ca_config)
+    }) {
         Ok(signed) => signed,
         Err(e) => {
             crate::obs::record_signer_generation_failure("on_demand");
@@ -154,7 +158,9 @@ pub async fn sign_all(State(state): State<AppState>, auth: Authenticated) -> imp
             .into_response();
     }
     let gen_start = std::time::Instant::now();
-    let signed = match hoike_sign::sign_and_write_all(&state.admin.config, &sources) {
+    let signed = match crate::lease::off_the_worker(|| {
+        hoike_sign::sign_and_write_all(&state.admin.config, &sources)
+    }) {
         Ok(signed) => signed,
         Err(e) => {
             crate::obs::record_signer_generation_failure("on_demand_all");

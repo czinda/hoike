@@ -252,7 +252,9 @@ cargo run --bin hoike -- query --url http://localhost:2560 --serial 0A --issuer-
   `hoike-sign/src/mirror/lease.rs` reuse the mirror's connector and TLS gate; each
   call runs on its own thread with a timeout; a database that is down is a lease not
   held, never a failed start. `hoike-server/src/lease.rs::spawn_keeper` renews and
-  notifies `run_signer_loop` on gain. Tests: `hoike-sign/tests/signer_lease.rs`
+  notifies `run_signer_loop` on gain. A blocking pass started from a
+  runtime task goes through `lease::off_the_worker`, and one run before the keeper task
+  is up through `lease::renew_while` — a new signing path must use one of them. Tests: `hoike-sign/tests/signer_lease.rs`
   (simulated clock: stop between epoch and publication, store lost, store restored),
   `mirror::lease` and `hoike-cli/tests/signer_lease.rs` against real servers
   (`HOIKE_REQUIRE_SQL_LEASE`, CI job `sql-mirrors`). `hoike-cli` has

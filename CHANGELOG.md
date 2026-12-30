@@ -520,6 +520,21 @@ These are findings of a review of 0.4.0's audit file.
   `the_timeout_covers_the_whole_redirect_chain`
   (`crates/hoike-sign/tests/crl_fetch.rs`).
 
+- **Signer lease: a pass longer than the lease is no longer thrown away.**
+  Two places signed with nothing renewing the lease. The pass a node runs at
+  start had the one grant it began with, so a first pass longer than
+  `ttl_secs - margin_secs` (45 s by default) was refused its own
+  publication; in `signer` mode the node then exited, and a supervisor
+  restarted it into the same pass. And every later pass ran on the runtime
+  thread it was started from, so on a host with one CPU (or a container
+  limited to one) the renewal task could not run while a pass did. The
+  start-up pass now renews around itself, and scheduled, urgent and
+  on-demand passes leave their thread to the runtime's other tasks. Tests:
+  `a_pass_longer_than_the_lease_is_renewed_around`,
+  `a_blocking_pass_leaves_the_only_worker_to_other_tasks`
+  (`crates/hoike-server/src/lease.rs`). Not run against two real processes:
+  the lease tests with a database have no pass that long.
+
 ## [0.4.0] — 2026-12-28
 
 Running more than one signer, moving only what changed, and seeing what a

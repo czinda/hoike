@@ -129,6 +129,11 @@ never checked — which is what that map is for.
   clock, started *before* the request that granted it, and treats the lease as
   lost `margin` before that deadline. Expiry is decided by the database's clock
   alone, so signer wall clocks are never compared with each other.
+  Renewal must not depend on the pass: the pass at start renews from a thread
+  of its own (`hoike_server::lease::renew_while`), and a pass started from a
+  runtime task leaves its worker first (`off_the_worker`). As first built
+  neither did, and a pass longer than `ttl - margin` could not publish
+  (review of 0.4.0).
 - Proposed defaults: `ttl = 60 s`, `margin = 15 s`, renew every 20 s. Takeover
   is then within about a minute plus one pass. Pre-signed responses make this
   unhurried: edges answer from the last generation for `validity −

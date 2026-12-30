@@ -712,8 +712,9 @@ async fn run_server(config_path: PathBuf) {
             "signer started in standby"
         );
     } else if lease_keeper.as_ref().is_some_and(|keeper| {
-        // The first round, before anything is signed. Renewal takes over
-        // once the server is up.
+        // The first round, before anything is signed. The pass below
+        // renews around itself; the renewal task takes over once the server
+        // is up.
         let round = keeper.tick();
         hoike_server::lease::report(keeper, round, &mut false);
         !keeper.holds()
@@ -729,7 +730,14 @@ async fn run_server(config_path: PathBuf) {
             mode = config.server.mode.as_str(),
             "running initial bundle production"
         );
-        if let Err(e) = hoike_sign::sign_and_write_all(&config, sources) {
+        // Nothing else renews the lease yet, and a first pass over a large
+        // CA outlasts one grant.
+        let first_pass = || hoike_sign::sign_and_write_all(&config, sources);
+        let produced = match lease_keeper.as_deref() {
+            Some(keeper) => hoike_server::lease::renew_while(keeper, first_pass),
+            None => first_pass(),
+        };
+        if let Err(e) = produced {
             hoike_server::obs::record_signer_generation_failure("startup");
             hoike_server::obs::audit!(
                 event = "signer_generation_failed",
@@ -1519,7 +1527,11 @@ async fn run_signer_loop(
 
         info!("signer loop: starting production cycle");
         let gen_start = std::time::Instant::now();
-        let produced = hoike_sign::sign_and_write_all(&config, &sources);
+        // Off the worker: a pass blocks for as long as it signs, and the
+        // lease is renewed by a task of this runtime.
+        let produced = hoike_server::lease::off_the_worker(|| {
+            hoike_sign::sign_and_write_all(&config, &sources)
+        });
         // The urgent-revocation detector goes on from what this pass
         // signed — not from the source as it is once the pass has ended, and
         // not at all from a pass that failed.
@@ -1692,7 +1704,9 @@ async fn urgent_revocation_pass(
         let delta = if ca.urgent_revocation == hoike_core::config::UrgentRevocation::Delta {
             let newly_revoked: std::collections::BTreeSet<Vec<u8>> =
                 current.difference(previous).cloned().collect();
-            match hoike_sign::sign_and_write_scope_delta(config, &sources, ca, &newly_revoked) {
+            match hoike_server::lease::off_the_worker(|| {
+                hoike_sign::sign_and_write_scope_delta(config, &sources, ca, &newly_revoked)
+            }) {
                 Ok(Some(signed)) => {
                     form = "delta";
                     delta_bytes = signed.delta.len();
@@ -1715,7 +1729,9 @@ async fn urgent_revocation_pass(
         };
         let produced = match delta {
             Some(signed) => Ok(signed),
-            None => hoike_sign::sign_and_write_scope(config, &sources, ca),
+            None => hoike_server::lease::off_the_worker(|| {
+                hoike_sign::sign_and_write_scope(config, &sources, ca)
+            }),
         };
         match produced {
             Ok(signed) => {

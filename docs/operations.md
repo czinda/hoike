@@ -706,6 +706,9 @@ gossip.
   `margin_secs` before its own deadline, measured on its monotonic clock from
   before the request that granted it. Wall-clock steps on a signer do not
   matter; the database's clock is the only one that judges expiry.
+  Renewal goes on while a pass signs, the pass at start included, so a
+  pass may be as long as it needs to be; what `ttl_secs` has to cover is the
+  path to the database, not the size of a CA.
 - Without the lease it behaves like a standby: state `no_lease`, `409` on
   `POST /api/admin/sign/*`, follows its bundle directory, pulls announced
   generations if `[gossip.pull]` is on, and does not count the holder's
