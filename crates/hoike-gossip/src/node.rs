@@ -398,7 +398,13 @@ impl GossipNode {
 
         let mut table = self.generations.write().await;
         table.retain(|_, row| now.saturating_sub(row.last_seen_unix) < 3600);
-        if !table.contains_key(&key) && table.len() >= 4096 {
+        if !table.contains_key(&key)
+            && (table.len() >= 4096
+                || crate::broadcast::over_node_quota(
+                    table.keys().map(|k| k.0.as_str()),
+                    origin_node,
+                ))
+        {
             return;
         }
         let entry = table.entry(key).or_insert_with(|| GenRecord {
@@ -589,6 +595,24 @@ mod tests {
                 manifest_digest: [0; 32],
                 bundle_url: None,
                 origin_node: "peer".into(),
+                announced_at: 0,
+            })
+            .await;
+        }
+        // One node's invented scopes take its share of the table, not all
+        // of it: another node is still recorded.
+        assert_eq!(
+            node.generations().await.len(),
+            crate::broadcast::SCOPES_PER_NODE
+        );
+        for n in 0..4100 {
+            node.record_generation(&GossipMessage::GenerationAnnouncement {
+                producer_id: "producer".into(),
+                issuer_key_hash: vec![1; 32],
+                epoch: 1,
+                manifest_digest: [0; 32],
+                bundle_url: None,
+                origin_node: format!("node-{n}"),
                 announced_at: 0,
             })
             .await;

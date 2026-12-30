@@ -63,11 +63,24 @@ impl Maker {
     /// A signed, sealed full bundle at `epoch`. `serial` varies the content,
     /// so two bundles at one epoch have different manifests.
     fn sealed_by(&self, epoch: u64, serial: u8, seal_key: &SigningKey, cert: &[u8]) -> Vec<u8> {
+        self.sealed_for_ca(1, epoch, serial, seal_key, cert)
+    }
+
+    /// The same for the CA whose key is `key(ca_seed)`: another CA of the
+    /// same producer, sealed by the same signer.
+    fn sealed_for_ca(
+        &self,
+        ca_seed: u8,
+        epoch: u64,
+        serial: u8,
+        seal_key: &SigningKey,
+        cert: &[u8],
+    ) -> Vec<u8> {
         let now = now();
-        let ocsp_key = key(1);
+        let ocsp_key = key(ca_seed);
         let ca = hoike_sign::CaIdentity {
             label: "test".into(),
-            issuer_name_der: "CN=Pull Test CA"
+            issuer_name_der: format!("CN=Pull Test CA {ca_seed}")
                 .parse::<x509_cert::name::Name>()
                 .unwrap()
                 .to_der()
@@ -102,6 +115,11 @@ impl Maker {
 
     fn bundle(&self, epoch: u64) -> Vec<u8> {
         self.sealed_by(epoch, 42, &self.seal_key, &self.seal_cert)
+    }
+
+    /// A bundle of this fleet's second CA.
+    fn other_ca_bundle(&self, epoch: u64) -> Vec<u8> {
+        self.sealed_for_ca(2, epoch, 42, &self.seal_key, &self.seal_cert)
     }
 }
 
@@ -163,8 +181,20 @@ struct Node {
 
 impl Node {
     fn new(maker: &Maker, initial: &[u8], opts: Opts<'_>) -> Self {
+        Self::with_cas(maker, &[("test", initial)], opts)
+    }
+
+    /// A node serving one bundle per CA label.
+    fn with_cas(maker: &Maker, cas: &[(&str, &[u8])], opts: Opts<'_>) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("test.ahu"), initial).unwrap();
+        let mut ca_tables = String::new();
+        for (label, initial) in cas {
+            std::fs::write(dir.path().join(format!("{label}.ahu")), initial).unwrap();
+            ca_tables.push_str(&format!(
+                "[[ca]]\nlabel = '{label}'\nbundle_file = '{}/{label}.ahu'\n",
+                dir.path().display()
+            ));
+        }
         std::fs::write(dir.path().join("signer.der"), &maker.seal_cert).unwrap();
         let pull = if opts.allowed.is_empty() {
             String::new()
@@ -186,8 +216,7 @@ impl Node {
         };
         let text = format!(
             "[server]\nmode = 'edge'\npublish_bundles = {}\n[storage]\nbundle_dir = '{dir}'\n\
-             state_db = '{dir}/state'\nseal_signer_pins = ['{dir}/signer.der']\n[[ca]]\nlabel = \
-             'test'\nbundle_file = '{dir}/test.ahu'\n{pull}",
+             state_db = '{dir}/state'\nseal_signer_pins = ['{dir}/signer.der']\n{ca_tables}{pull}",
             opts.publish,
             dir = dir.path().display(),
         );
@@ -434,6 +463,71 @@ async fn bytes_other_than_the_announced_generation_are_rejected() {
         assert_eq!(edge.epoch(), 1, "the node keeps what it had");
         assert_eq!(edge.held_bytes(), first);
     }
+}
+
+/// A two-CA edge is offered CA `test`'s next epoch under the digest and URL of
+/// the bundle it already serves for CA `other`. The bytes are sealed by the
+/// fleet's signer and are exactly what was announced by digest — and they are
+/// not a generation of the announced scope, so they must not be installed
+/// for it.
+#[tokio::test]
+async fn a_bundle_of_another_ca_is_not_installed_for_the_announced_scope() {
+    let maker = Maker::new();
+    let ours = maker.bundle(1);
+    let theirs = maker.other_ca_bundle(1);
+    let cas: [(&str, &[u8]); 2] = [("test", &ours), ("other", &theirs)];
+    let source = Node::with_cas(
+        &maker,
+        &cas,
+        Opts {
+            publish: true,
+            ..Opts::default()
+        },
+    );
+    let host = source.serve().await;
+    let edge = Node::with_cas(
+        &maker,
+        &cas,
+        Opts {
+            allowed: std::slice::from_ref(&host),
+            ..Opts::default()
+        },
+    );
+
+    // The scope of `test`, one epoch on; the digest and URL of `other`.
+    let mut offer = offer_for(&ours, by_digest(&host, &digest_of(&theirs)));
+    offer.epoch = 2;
+    offer.manifest_digest = digest_of(&theirs);
+    assert_eq!(
+        pull::need(&edge.state, &offer),
+        Need::Fetch {
+            label: "test".into(),
+            local_epoch: 1
+        }
+    );
+    let error = pull::pull_offer(&edge.state, &edge.settings(), "test", &offer)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, PullError::Rejected(text) if text.contains("not a generation of")),
+        "{error}"
+    );
+
+    let held = edge.state.responder.committed_bundles();
+    let of = |label: &str| held.iter().find(|b| b.label == label).unwrap();
+    assert_eq!(of("test").manifest_digest, digest_of(&ours));
+    assert_eq!(of("other").manifest_digest, digest_of(&theirs));
+    assert_eq!(
+        std::fs::read(edge._dir.path().join("test.ahu")).unwrap(),
+        ours,
+        "the configured path keeps the CA's own bundle"
+    );
+    // And the real next generation of `test` is still wanted.
+    let next = maker.bundle(2);
+    assert!(matches!(
+        pull::need(&edge.state, &offer_for(&next, offer.url.clone())),
+        Need::Fetch { .. }
+    ));
 }
 
 #[tokio::test]
@@ -755,6 +849,191 @@ async fn the_puller_acts_on_an_announcement_and_backs_off_a_failing_host() {
         1,
         "a host that failed is left alone for its back-off"
     );
+}
+
+/// One peer announces a generation that is not at the URL it gives — a URL
+/// on the real source's host. That fetch fails, and the failure is the
+/// announcing peer's: the source's own announcement of a generation it does
+/// hold is still fetched, at once.
+#[tokio::test]
+async fn a_peer_that_lies_about_a_host_does_not_stop_pulls_from_it() {
+    let maker = Maker::new();
+    let first = maker.bundle(1);
+    let second = maker.bundle(2);
+    let source = Node::new(
+        &maker,
+        &second,
+        Opts {
+            publish: true,
+            ..Opts::default()
+        },
+    );
+    let host = source.serve().await;
+    let mut edge = Node::new(
+        &maker,
+        &first,
+        Opts {
+            allowed: std::slice::from_ref(&host),
+            ..Opts::default()
+        },
+    );
+    let gossip = gossip_node("edge").await;
+    edge.state = edge.state.clone().with_gossip(gossip.clone());
+
+    // Far ahead of anything real, so a catch-up pass tries it first; no node
+    // holds a bundle with this digest, so the source answers 404.
+    let mut lie = offer_for(&second, by_digest(&host, &[0xEE; 32]));
+    lie.origin_node = "mallory".into();
+    lie.epoch = 1 << 40;
+    lie.manifest_digest = [0xEE; 32];
+    let mut truth = offer_for(&second, by_digest(&host, &digest_of(&second)));
+    truth.origin_node = "source".into();
+    gossip.record_generation(&announcement(&lie)).await;
+    gossip.record_generation(&announcement(&truth)).await;
+
+    let handle = pull::spawn(edge.state.clone(), edge.settings());
+    handle.notify(&announcement(&lie));
+    handle.notify(&announcement(&truth));
+    wait_for_epoch(&edge, 2).await;
+
+    // The same in one catch-up pass, where the lie sorts first.
+    let third = maker.bundle(3);
+    source.state.responder.install("test", &third).unwrap();
+    let mut truth = offer_for(&third, by_digest(&host, &digest_of(&third)));
+    truth.origin_node = "source".into();
+    gossip.record_generation(&announcement(&truth)).await;
+    handle.notify(&GossipMessage::UrgentRevocation {
+        producer_id: truth.producer_id.clone(),
+        issuer_key_hash: hex::decode(&truth.issuer_key_hash).unwrap(),
+        epoch: 3,
+        origin_node: "source".into(),
+    });
+    wait_for_epoch(&edge, 3).await;
+}
+
+/// A publishing node whose transfer slots are taken answers 503 with
+/// `Retry-After`. That is a peer to ask again, not a peer that failed.
+#[tokio::test]
+async fn a_busy_peer_is_asked_again_and_not_backed_off() {
+    let maker = Maker::new();
+    let first = maker.bundle(1);
+    let second = maker.bundle(2);
+    let third = maker.bundle(3);
+
+    // 503 to the first request and to the third and fourth; the bundle
+    // asked for otherwise.
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counter = hits.clone();
+    let bodies = [second.clone(), third.clone()];
+    let app = axum::Router::new().fallback(move |uri: axum::http::Uri| {
+        let n = counter.fetch_add(1, Ordering::SeqCst);
+        let body = bodies
+            .iter()
+            .find(|b| uri.path().ends_with(&hex::encode(digest_of(b))))
+            .cloned();
+        async move {
+            use axum::response::IntoResponse;
+            match body {
+                Some(body) if !matches!(n, 0 | 2 | 3) => body.into_response(),
+                _ => (
+                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                    [("retry-after", "1")],
+                )
+                    .into_response(),
+            }
+        }
+    });
+    let host = serve(app).await;
+    let edge = Node::new(
+        &maker,
+        &first,
+        Opts {
+            allowed: std::slice::from_ref(&host),
+            ..Opts::default()
+        },
+    );
+    let handle = pull::spawn(edge.state.clone(), edge.settings());
+
+    // Busy, then served: installed from one announcement.
+    handle.notify(&announcement(&offer_for(
+        &second,
+        by_digest(&host, &digest_of(&second)),
+    )));
+    wait_for_epoch(&edge, 2).await;
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+    // Busy twice: given up for now — and the next announcement is fetched
+    // at once, where a failed host would be left alone for 30 seconds.
+    let offer = offer_for(&third, by_digest(&host, &digest_of(&third)));
+    handle.notify(&announcement(&offer));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while hits.load(Ordering::SeqCst) < 4 {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(edge.epoch(), 2);
+    handle.notify(&announcement(&offer));
+    wait_for_epoch(&edge, 3).await;
+}
+
+/// The jitter wait is for a fetch. Announcements that will not be fetched —
+/// here, more from a peer already in its back-off — must not each put the
+/// one worker to sleep with a real announcement waiting behind them.
+#[tokio::test]
+async fn announcements_that_will_not_be_fetched_do_not_wait_out_the_jitter() {
+    let maker = Maker::new();
+    let first = maker.bundle(1);
+    let second = maker.bundle(2);
+    let source = Node::new(
+        &maker,
+        &second,
+        Opts {
+            publish: true,
+            ..Opts::default()
+        },
+    );
+    let host = source.serve().await;
+    // A jitter of minutes: any wait at all outlasts the deadline below.
+    let mut edge = Node::new(
+        &maker,
+        &first,
+        Opts {
+            allowed: std::slice::from_ref(&host),
+            jitter_secs: 600,
+            ..Opts::default()
+        },
+    );
+    let gossip = gossip_node("edge").await;
+    edge.state = edge.state.clone().with_gossip(gossip.clone());
+    let handle = pull::spawn(edge.state.clone(), edge.settings());
+    let urgent = || GossipMessage::UrgentRevocation {
+        producer_id: PRODUCER.into(),
+        issuer_key_hash: vec![0; 32],
+        epoch: 0,
+        origin_node: "source".into(),
+    };
+
+    // A peer's lie is tried by an urgent pass (no jitter), fails, and puts
+    // that peer in its back-off.
+    let mut lie = offer_for(&second, by_digest(&host, &[0xEE; 32]));
+    lie.origin_node = "mallory".into();
+    lie.epoch = 9;
+    lie.manifest_digest = [0xEE; 32];
+    gossip.record_generation(&announcement(&lie)).await;
+    handle.notify(&urgent());
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(edge.epoch(), 1);
+
+    // More of the same from that peer, then the real generation is
+    // announced and an urgent notice for it arrives.
+    for _ in 0..3 {
+        handle.notify(&announcement(&lie));
+    }
+    let mut truth = offer_for(&second, by_digest(&host, &digest_of(&second)));
+    truth.origin_node = "source".into();
+    gossip.record_generation(&announcement(&truth)).await;
+    handle.notify(&urgent());
+    wait_for_epoch(&edge, 2).await;
 }
 
 #[tokio::test]

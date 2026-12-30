@@ -226,13 +226,21 @@ cargo run --bin hoike -- query --url http://localhost:2560 --serial 0A --issuer-
   `OnForeignSigner`). Runtime state is `hoike_server::signer_control::SignerControl` on
   `SignerContext.control`: every signing path (signer loop, urgent pass, admin
   `sign/*`) takes `ctx.sources` and then checks `control.hold()` — a new signing path
-  must do the same. A standby skips the startup pass and runs
+  must do the same. A hold that lands mid-pass is caught by the `PublishGate` the
+  context puts on its `PersistentSources` (`SignerControl::publish_gate`): `sign_scope`
+  and `sign_and_write_scope_delta` ask it before signing a CA and before confirming and
+  writing — a new publishing path in `orchestrate` must ask it too. A pass over every CA is
+  `sign_and_write_each` (`PassOutcome`: what was signed, and which CAs failed): the loop
+  and `sign/all` reload and announce what was signed even when a CA failed —
+  `sign_and_write_all` stops at the first failure and is for the start-up pass and tests. A standby skips the startup pass and runs
   `follow_bundles_in_standby` (edge-style reload poll) until
   `POST /api/admin/signer/activate` (Administrator; refuses while
   `behind_the_fleet`, `force` overrides). `hoike_server::weigh_generation_announcement`
   turns a gossip `GenerationAnnouncement` from another node for a signed CA — ahead of
   or forked from `ResponderState::generation_mark` — into `foreign_signer_seen` and,
-  under `stall`, a hold. `signer.chain_generations` sets `prev_manifest_digest` from
+  under `stall`, a hold, recorded in `state_db/signer-stalled.json`
+  (`signer_control::stall_record`) so a restart starts stalled: the start-up pass and
+  `hoike sign --config` check it, `activate` removes it. `signer.chain_generations` sets `prev_manifest_digest` from
   the state store in `sign_ca_scope`; `StateStore::check_continuity` lets a *full*
   bundle more than one epoch ahead skip the link (deltas never). Construct contexts
   with `SignerContext::new` / `from_config`, not a struct literal.
@@ -252,7 +260,9 @@ cargo run --bin hoike -- query --url http://localhost:2560 --serial 0A --issuer-
   `hoike-sign/src/mirror/lease.rs` reuse the mirror's connector and TLS gate; each
   call runs on its own thread with a timeout; a database that is down is a lease not
   held, never a failed start. `hoike-server/src/lease.rs::spawn_keeper` renews and
-  notifies `run_signer_loop` on gain. Tests: `hoike-sign/tests/signer_lease.rs`
+  notifies `run_signer_loop` on gain. A blocking pass started from a
+  runtime task goes through `lease::off_the_worker`, and one run before the keeper task
+  is up through `lease::renew_while` — a new signing path must use one of them. Tests: `hoike-sign/tests/signer_lease.rs`
   (simulated clock: stop between epoch and publication, store lost, store restored),
   `mirror::lease` and `hoike-cli/tests/signer_lease.rs` against real servers
   (`HOIKE_REQUIRE_SQL_LEASE`, CI job `sql-mirrors`). `hoike-cli` has

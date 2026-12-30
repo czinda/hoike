@@ -49,7 +49,10 @@ impl CrlSource {
         Ok(self)
     }
 
-    fn authenticate(&self, ca: &CaIdentity) -> Result<()> {
+    /// Whether this CRL is the authorized issuer's: name, key, signature and
+    /// the extensions `snapshot` accepts. Says nothing about its validity
+    /// window, which `snapshot` checks as well.
+    pub(crate) fn authenticate(&self, ca: &CaIdentity) -> Result<()> {
         use x509_cert::ext::pkix::KeyUsage;
         let cert = self.issuer.as_ref().ok_or_else(|| {
             SignError::Verify("CRL requires an authorized issuer certificate".into())

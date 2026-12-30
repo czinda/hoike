@@ -20,7 +20,31 @@ pub struct AppState {
     /// each forward-enabled CA gets exactly one client under its own trust
     /// policy, so two CAs can never share (or silently overwrite) roots.
     pub forward_clients: Arc<HashMap<String, reqwest::Client>>,
+    /// Per CA label: how much more nonce work may start (see
+    /// [`NONCE_WORK_PER_CA`]).
+    nonce_work: Arc<HashMap<String, Arc<tokio::sync::Semaphore>>>,
 }
+
+/// How many requests with a nonce one CA may have under way at a time:
+/// waiting for its live signer or signing, or forwarded and unanswered.
+///
+/// A pre-signed answer is a lookup. A nonce asks for a signature with the
+/// responder key — one at a time, behind a lock — or for a request to the
+/// signer that may take ten seconds, and the listener takes nonces from
+/// anyone. Unbounded, the requests queue for the key or open connections to
+/// the signer for as long as they keep coming. Past this many, a request is
+/// answered `tryLater`: the client asks again, or asks without a nonce and
+/// is served the stored response.
+///
+/// The bound is per CA so that one CA's slow signer does not take another's
+/// turn. Sixty-four waiting on one key is a second or two of work for a key
+/// in a file and several for a token; more than that waiting is no longer
+/// an answer a client is still there for.
+pub const NONCE_WORK_PER_CA: usize = 64;
+
+/// Held while one request's nonce work is under way
+/// ([`AppState::begin_nonce_work`]).
+pub struct NonceWork(#[allow(dead_code)] Option<tokio::sync::OwnedSemaphorePermit>);
 
 pub struct LiveSignerState {
     pub signer: Mutex<hoike_sign::live::LiveSignerKey>,
@@ -38,8 +62,9 @@ pub struct SignerContext {
     pub sources: Mutex<hoike_sign::PersistentSources>,
     /// Whether this node may sign right now. Every signing path reads it
     /// after taking `sources`, and activation changes it under `sources`, so
-    /// activation never lands in the middle of a pass. A stall can: the pass
-    /// already running finishes, the next one does not start.
+    /// activation never lands in the middle of a pass. A stall can, and the
+    /// pass asks again before each CA and before it publishes
+    /// (`SignerControl::publish_gate`): what it has signed is dropped.
     pub control: crate::signer_control::SignerControl,
 }
 
@@ -59,10 +84,26 @@ impl SignerContext {
         if let Some(lease) = sources.lease() {
             control = control.with_lease(lease.clone());
         }
+        let mut sources = sources;
+        sources.set_publish_gate(control.publish_gate());
         SignerContext {
             sources: Mutex::new(sources),
             control,
         }
+    }
+
+    /// [`Self::from_config`] for a node with a state directory: a stall is
+    /// recorded there, and a node that starts with one recorded is stalled.
+    pub fn from_config_in(
+        sources: hoike_sign::PersistentSources,
+        signer: &hoike_core::config::SignerConfig,
+        state_dir: &std::path::Path,
+    ) -> Self {
+        let mut ctx = Self::from_config(sources, signer);
+        ctx.control = ctx
+            .control
+            .with_stall_record(crate::signer_control::stall_record(state_dir));
+        ctx
     }
 }
 
@@ -130,6 +171,16 @@ impl AppState {
     /// here instead of degrading the forward channel at request time.
     pub fn new(responder: ResponderState, config: Config) -> Result<Self, String> {
         let forward_clients = crate::forwarding::build_forward_clients(&config)?;
+        let nonce_work = config
+            .ca
+            .iter()
+            .map(|ca| {
+                (
+                    ca.label.clone(),
+                    Arc::new(tokio::sync::Semaphore::new(NONCE_WORK_PER_CA)),
+                )
+            })
+            .collect();
         Ok(AppState {
             responder: Arc::new(responder),
             live_signers: Arc::new(std::sync::RwLock::new(HashMap::new())),
@@ -141,7 +192,22 @@ impl AppState {
                 sessions: Mutex::new(HashMap::new()),
             }),
             forward_clients: Arc::new(forward_clients),
+            nonce_work: Arc::new(nonce_work),
         })
+    }
+
+    /// Leave to start nonce work for a CA, held until the returned permit is
+    /// dropped; `None` when [`NONCE_WORK_PER_CA`] requests are at it already.
+    pub fn begin_nonce_work(&self, label: &str) -> Option<NonceWork> {
+        match self.nonce_work.get(label) {
+            Some(slots) => slots
+                .clone()
+                .try_acquire_owned()
+                .ok()
+                .map(|p| NonceWork(Some(p))),
+            // No `[[ca]]` block: nothing signs or forwards for it.
+            None => Some(NonceWork(None)),
+        }
     }
 
     /// Outbound forwarding client for a CA label (F10/S8). `None` when the CA

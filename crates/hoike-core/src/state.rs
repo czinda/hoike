@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -34,6 +34,54 @@ pub struct StateStore {
     path: PathBuf,
     state: PersistedState,
     staged: bool,
+    /// Gaps this store's staged advances crossed, reported when the stage
+    /// is committed. Never persisted.
+    skips: Vec<ChainSkip>,
+}
+
+/// A chained full generation admitted without its link being checked: it is
+/// more than one epoch ahead of the generation held and names a predecessor
+/// this reader never saw ([`StateStore::check_continuity`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChainSkip {
+    pub producer_id: String,
+    /// Hex of the scope's issuer key hash.
+    pub issuer_key_hash: String,
+    /// The epoch held before.
+    pub held_epoch: u64,
+    /// The epoch admitted.
+    pub epoch: u64,
+}
+
+static CHAIN_SKIPS: std::sync::Mutex<BTreeMap<String, u64>> =
+    std::sync::Mutex::new(BTreeMap::new());
+
+/// How many generations this process has admitted across a gap in a chain,
+/// by producer. Each is also a `bundle_chain_skipped` audit event.
+pub fn chain_skips() -> BTreeMap<String, u64> {
+    CHAIN_SKIPS
+        .lock()
+        .map(|counts| counts.clone())
+        .unwrap_or_default()
+}
+
+fn report_chain_skips(skips: Vec<ChainSkip>) {
+    for skip in skips {
+        tracing::warn!(
+            target: "audit",
+            event = "bundle_chain_skipped",
+            producer = %skip.producer_id,
+            issuer_key_hash = %skip.issuer_key_hash,
+            held_epoch = skip.held_epoch,
+            epoch = skip.epoch,
+            skipped = skip.epoch - skip.held_epoch - 1,
+            "admitted a chained generation whose predecessor this node never held; \
+             its descent from the generation held was not checked"
+        );
+        if let Ok(mut counts) = CHAIN_SKIPS.lock() {
+            *counts.entry(skip.producer_id).or_default() += 1;
+        }
+    }
 }
 
 impl StateStore {
@@ -65,6 +113,7 @@ impl StateStore {
             path: path.to_path_buf(),
             state,
             staged: false,
+            skips: Vec::new(),
         })
     }
 
@@ -126,6 +175,7 @@ impl StateStore {
             path: path.to_path_buf(),
             state: PersistedState::default(),
             staged: false,
+            skips: Vec::new(),
         };
         store.persist()?;
         info!(path = %path.display(), "initialized fresh state directory");
@@ -195,6 +245,7 @@ impl StateStore {
         candidate.persist()?;
         crate::storage::crash_point("commit: descriptor durable");
         self.state = candidate.state;
+        report_chain_skips(candidate.skips);
         // Only collect after the new descriptor is durable. In-flight requests
         // hold heap bundles; an unlinked prior snapshot cannot change their data.
         let dir = self
@@ -340,7 +391,41 @@ impl StateStore {
         Ok(())
     }
 
+    /// The scopes of `bundle` for which admitting it crosses a gap that
+    /// [`Self::check_continuity`] lets pass unchecked: a full bundle that
+    /// names a predecessor, more than one epoch ahead of the generation
+    /// recorded, whose predecessor is not that generation.
+    pub fn skipped_generations(&self, bundle: &Bundle) -> Vec<ChainSkip> {
+        let Some(prev_digest) = &bundle.manifest.continuity.prev_manifest_digest else {
+            return Vec::new();
+        };
+        if bundle.manifest.bundle_type != ahu::BundleType::Full {
+            return Vec::new();
+        }
+        let producer_id = &bundle.manifest.producer_id;
+        let mut skips = Vec::new();
+        for scope in &bundle.manifest.ca_scopes {
+            let ikh = hex::encode(&scope.issuer_key_hash);
+            let (Some(recorded), Some(held_epoch)) = (
+                self.get_manifest_digest(producer_id, &ikh),
+                self.get_high_water(producer_id, &ikh),
+            ) else {
+                continue;
+            };
+            if scope.epoch > held_epoch.saturating_add(1) && *prev_digest != recorded {
+                skips.push(ChainSkip {
+                    producer_id: producer_id.clone(),
+                    issuer_key_hash: ikh,
+                    held_epoch,
+                    epoch: scope.epoch,
+                });
+            }
+        }
+        skips
+    }
+
     pub fn advance_from_bundle(&mut self, bundle: &Bundle) -> Result<()> {
+        let skips = self.skipped_generations(bundle);
         let mut candidate = self.clone();
         candidate.staged = true;
         let digest: [u8; 32] = Sha256::digest(&bundle.manifest_bytes).into();
@@ -356,6 +441,13 @@ impl StateStore {
             candidate.persist()?;
         }
         self.state = candidate.state;
+        // Reported once the advance is durable: now, or when the stage this
+        // store is gets committed.
+        if self.staged {
+            self.skips.extend(skips);
+        } else {
+            report_chain_skips(skips);
+        }
         Ok(())
     }
 

@@ -585,6 +585,16 @@ one building the delta from two bundles it was handed — MAY leave it empty
 (`seal_length = 0`); such a delta is of use only to a reader that
 materializes the target.
 
+A delta is unauthenticated input until step 4 has passed, and a reader bounds
+what it does with one. The carried manifest and seal are enough to apply every
+admission rule of §3 that does not read the records — the seal, the epoch, the
+predecessor link — and a reader SHOULD apply them before step 2. A reader
+SHOULD also refuse, before step 2, a delta whose index records together claim
+more payload than its data section holds, counting a payload shared by `ALIAS`
+records once: a delta laid out by §2 claims exactly its data section, and
+without the rule an index of many records over one range has the reader write
+that range out once for each. (hoike readers through 0.4.0 did neither.)
+
 Because the target is one bundle with one manifest digest whichever way it
 reached a node, a fleet fed partly by deltas and partly by full bundles holds
 identical generations, and predecessor continuity works unchanged.

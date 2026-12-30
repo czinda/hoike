@@ -99,7 +99,8 @@ pub trait LeaseStore: Send + Sync {
     ) -> Result<Option<Issued>, LeaseUnavailable>;
 
     /// Clear `digest` for publication at `epoch`. `false` when `holder` does
-    /// not hold `term`, it has expired, or `epoch` is not the last issued.
+    /// not hold `term`, it has expired, `epoch` is not the last issued, or
+    /// `epoch` has already been cleared for another digest.
     fn confirm(
         &self,
         scope: &str,
@@ -113,6 +114,35 @@ pub trait LeaseStore: Send + Sync {
     fn release(&self, scope: &str, holder: &str, term: u64) -> Result<(), LeaseUnavailable>;
 
     fn peek(&self, scope: &str) -> Result<Option<LeaseRow>, LeaseUnavailable>;
+}
+
+/// What an operator should know about a scope's numbering before a node
+/// takes its lease, from the store's row and the node's own high-water mark;
+/// `None` when the store's counter is at or past the node's mark.
+///
+/// The store's counter is what keeps a holder above the fleet, and a holder
+/// is never issued an epoch at or below its own mark. Neither helps when the
+/// counter is behind the fleet — a store that is new, emptied or restored —
+/// *and* the node that takes the lease is behind it too: that node repeats
+/// epochs the fleet has, and every other node refuses them.
+pub fn numbering_note(row: Option<&LeaseRow>, own_mark: Option<u64>) -> Option<String> {
+    let counter = row.map_or(0, |row| row.epoch);
+    match own_mark {
+        Some(mark) if counter < mark => Some(format!(
+            "the lease store's counter ({counter}) is behind the epoch this node holds ({mark}): \
+             a new or restored store. This node numbers on from its own mark; a signer that is \
+             not level with the fleet would repeat epochs the fleet holds — bring every signer \
+             level before it can take the lease"
+        )),
+        None if counter == 0 => Some(
+            "nothing has been numbered for this CA and this node holds no generation of it: as \
+             holder it starts at epoch 1. If a fleet already serves this CA, every node refuses \
+             that — install the current bundle here first (hoike import), or let a signer that \
+             is level take the lease first"
+                .to_string(),
+        ),
+        _ => None,
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -231,6 +261,10 @@ impl LeaseStore for MemoryLease {
         if row.holder != holder || row.term != term || row.expires_at <= now || row.epoch != epoch {
             return Ok(false);
         }
+        // One epoch, one cleared bundle.
+        if row.confirmed_epoch == epoch && row.confirmed_digest != Some(*digest) {
+            return Ok(false);
+        }
         row.confirmed_epoch = epoch;
         row.confirmed_digest = Some(*digest);
         Ok(true)
@@ -303,6 +337,9 @@ struct Held {
     deadline: Duration,
     /// Scopes with no generation confirmed since this node took them.
     fresh: BTreeSet<String>,
+    /// Per scope, the last epoch this node had cleared in this term, and its
+    /// manifest digest.
+    cleared: BTreeMap<String, ([u8; 32], u64)>,
 }
 
 /// A node's hold on the lease for the scopes it signs: all of them or none.
@@ -314,8 +351,15 @@ pub struct LeaseKeeper {
     clock: Clock,
     scopes: Vec<String>,
     held: Mutex<Option<Held>>,
+    /// A pass found the lease gone (`issue` or `confirm` was refused) and
+    /// no renewal has reported it yet.
+    lost_unreported: std::sync::atomic::AtomicBool,
     /// Why the store could not be asked, the last time it could not.
     trouble: Mutex<Option<String>>,
+    /// Scopes with an epoch issued to this node and not cleared since.
+    pending: Mutex<BTreeSet<String>>,
+    /// See [`unpublished_epochs`](Self::unpublished_epochs).
+    unpublished: std::sync::atomic::AtomicU64,
 }
 
 impl LeaseKeeper {
@@ -341,7 +385,10 @@ impl LeaseKeeper {
             clock,
             scopes,
             held: Mutex::new(None),
+            lost_unreported: std::sync::atomic::AtomicBool::new(false),
             trouble: Mutex::new(None),
+            pending: Mutex::new(BTreeSet::new()),
+            unpublished: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -403,8 +450,35 @@ impl LeaseKeeper {
             .is_some_and(|held| held.fresh.contains(scope))
     }
 
+    /// Whether a generation of `scope` at `epoch`, seen in another node's
+    /// hands, is one the lease accounts for — so not the work of a signer
+    /// outside it.
+    ///
+    /// Every epoch of a scope comes from the one counter, and what this node
+    /// is issued is above all that was issued before. So until this node has
+    /// had a generation cleared since it took the scope, whatever is out
+    /// there is the last holder's: a new holder need not have been given it,
+    /// and a holder cleared just before it lost the lease publishes late.
+    /// After that, an epoch below the one this node last had cleared is
+    /// older than its own, and that epoch itself is its own if the manifest
+    /// is. An epoch above it, or that epoch under another manifest, is not
+    /// accounted for.
+    ///
+    /// `false` when this node does not hold `scope`.
+    pub fn accounts_for(&self, scope: &str, epoch: u64, digest: &[u8; 32]) -> bool {
+        let held = self.lock();
+        let Some(held) = held.as_ref().filter(|held| held.terms.contains_key(scope)) else {
+            return false;
+        };
+        match held.cleared.get(scope) {
+            Some((cleared, at)) => epoch < *at || (epoch == *at && digest == cleared),
+            None => held.fresh.contains(scope),
+        }
+    }
+
     /// Acquire every scope, or extend them. Run on an interval.
     pub fn tick(&self) -> Tick {
+        use std::sync::atomic::Ordering;
         let started = (self.clock)();
         let was = self.holds();
         let mut terms = BTreeMap::new();
@@ -421,7 +495,9 @@ impl LeaseKeeper {
                     }
                     *self.lock() = None;
                     self.note(None);
-                    return Tick::NotHeld { lost: was };
+                    // Lost here, or by a pass since the last round.
+                    let lost = self.lost_unreported.swap(false, Ordering::SeqCst) || was;
+                    return Tick::NotHeld { lost };
                 }
                 Err(e) => {
                     self.note(Some(e.0));
@@ -433,6 +509,8 @@ impl LeaseKeeper {
             }
         }
         self.note(None);
+        // Held again: what a pass lost in between is this round's `gained`.
+        self.lost_unreported.store(false, Ordering::SeqCst);
         let mut held = self.lock();
         let fresh = match held.as_ref() {
             Some(prior) => terms
@@ -444,10 +522,22 @@ impl LeaseKeeper {
                 .collect(),
             None => terms.keys().cloned().collect(),
         };
+        let cleared = held
+            .as_ref()
+            .map(|prior| {
+                prior
+                    .cleared
+                    .iter()
+                    .filter(|(scope, _)| prior.terms.get(*scope) == terms.get(*scope))
+                    .map(|(scope, cleared)| (scope.clone(), *cleared))
+                    .collect()
+            })
+            .unwrap_or_default();
         *held = Some(Held {
             terms,
             deadline: started + self.ttl,
             fresh,
+            cleared,
         });
         Tick::Held { gained: !was }
     }
@@ -457,9 +547,17 @@ impl LeaseKeeper {
     pub fn issue(&self, scope: &str, floor: u64) -> Result<Issued, LeaseRefusal> {
         let term = self.term(scope).ok_or(LeaseRefusal::NotHeld)?;
         match self.store.issue(scope, &self.holder, term, floor) {
-            Ok(Some(issued)) => Ok(issued),
+            Ok(Some(issued)) => {
+                let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+                if !pending.insert(scope.to_owned()) {
+                    // The epoch before this one was never cleared.
+                    self.unpublished
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                Ok(issued)
+            }
             Ok(None) => {
-                *self.lock() = None;
+                self.lost_now();
                 Err(LeaseRefusal::Lost)
             }
             Err(e) => Err(LeaseRefusal::Unavailable(e.0)),
@@ -472,28 +570,59 @@ impl LeaseKeeper {
         let term = self.term(scope).ok_or(LeaseRefusal::NotHeld)?;
         match self.store.confirm(scope, &self.holder, term, epoch, digest) {
             Ok(true) => {
+                self.pending
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(scope);
                 if let Some(held) = self.lock().as_mut() {
                     held.fresh.remove(scope);
+                    held.cleared.insert(scope.to_owned(), (*digest, epoch));
                 }
                 Ok(())
             }
             Ok(false) => {
-                *self.lock() = None;
+                self.lost_now();
                 Err(LeaseRefusal::Lost)
             }
             Err(e) => Err(LeaseRefusal::Unavailable(e.0)),
         }
     }
 
+    /// How many epochs this node was issued and then asked for the next
+    /// one without having the first cleared: passes that signed, or began
+    /// to, and published nothing. Each is a gap in the CA's numbering. One
+    /// now and then is a pass that failed; a steady rate is a signer that
+    /// cannot publish, using up the distance an edge lets an epoch jump
+    /// (`MAX_EPOCH_JUMP`) while the fleet stays on its last generation.
+    /// Since this process started.
+    pub fn unpublished_epochs(&self) -> u64 {
+        self.unpublished.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The store refused a pass: the lease is gone, and the next renewal
+    /// says so.
+    fn lost_now(&self) {
+        if self.lock().take().is_some() {
+            self.lost_unreported
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
     /// Give every scope up, for a planned handover. Returns whether this
-    /// node held the lease.
+    /// node held the lease. A store that could not be told still has the
+    /// lease as live until it expires; [`last_error`](Self::last_error) then
+    /// says why, and is `None` after a release every scope's row heard.
     pub fn release(&self) -> bool {
         let Some(held) = self.lock().take() else {
             return false;
         };
+        let mut trouble = None;
         for (scope, term) in &held.terms {
-            let _ = self.store.release(scope, &self.holder, *term);
+            if let Err(e) = self.store.release(scope, &self.holder, *term) {
+                trouble.get_or_insert(e.0);
+            }
         }
+        self.note(trouble);
         true
     }
 
@@ -659,6 +788,147 @@ mod tests {
         store.set_unreachable(false);
         assert_eq!(b.tick(), Tick::Held { gained: true });
         assert_eq!(a.tick(), Tick::NotHeld { lost: false });
+    }
+
+    #[test]
+    fn a_holder_accounts_for_what_the_one_counter_numbered() {
+        let time = Hand::default();
+        let store = MemoryLease::new(time.clock());
+        let (a, b) = (keeper(&store, "a", &time), keeper(&store, "b", &time));
+        a.tick();
+        a.confirm(SCOPE, a.issue(SCOPE, 0).unwrap().epoch, &[1; 32])
+            .unwrap();
+        assert!(!b.accounts_for(SCOPE, 1, &[1; 32]), "b holds nothing");
+
+        // b takes over without ever having been given a's generation.
+        a.release();
+        b.tick();
+        assert!(b.accounts_for(SCOPE, 1, &[1; 32]));
+        let issued = b.issue(SCOPE, 0).unwrap();
+        assert!(
+            b.accounts_for(SCOPE, 1, &[1; 32]),
+            "until one of b's is cleared"
+        );
+        b.confirm(SCOPE, issued.epoch, &[2; 32]).unwrap();
+
+        // From then on: older than b's, or b's own. Nothing else.
+        assert!(b.accounts_for(SCOPE, 1, &[1; 32]));
+        assert!(b.accounts_for(SCOPE, issued.epoch, &[2; 32]));
+        assert!(!b.accounts_for(SCOPE, issued.epoch, &[9; 32]));
+        assert!(!b.accounts_for(SCOPE, issued.epoch + 1, &[9; 32]));
+        assert!(!b.accounts_for("another:scope", 1, &[1; 32]));
+        // Renewing forgets none of it.
+        b.tick();
+        assert!(!b.accounts_for(SCOPE, issued.epoch + 1, &[9; 32]));
+        assert!(b.accounts_for(SCOPE, issued.epoch, &[2; 32]));
+    }
+
+    /// A lease found lost by a pass, not by a renewal, is still reported as
+    /// lost by the renewal that follows: that report is the audit record.
+    #[test]
+    fn a_lease_a_pass_found_lost_is_reported_lost() {
+        let (hands, clock) = (Hand::default(), Hand::default());
+        let store = MemoryLease::new(hands.clock());
+        let (a, b) = (keeper(&store, "a", &clock), keeper(&store, "b", &clock));
+        assert_eq!(a.tick(), Tick::Held { gained: true });
+        // The database's clock runs past the lease; this node's has not.
+        hands.advance(61);
+        assert_eq!(b.tick(), Tick::Held { gained: true });
+        assert_eq!(a.issue(SCOPE, 0), Err(LeaseRefusal::Lost));
+        assert_eq!(a.tick(), Tick::NotHeld { lost: true });
+        // Said once.
+        assert_eq!(a.tick(), Tick::NotHeld { lost: false });
+    }
+
+    /// A release the store never heard leaves the lease live there until it
+    /// expires; the node says so instead of reporting a clean handover.
+    #[test]
+    fn a_release_the_store_did_not_hear_is_said() {
+        let clock = Hand::default();
+        let store = MemoryLease::new(clock.clock());
+        let a = keeper(&store, "a", &clock);
+        a.tick();
+        store.set_unreachable(true);
+        assert!(a.release());
+        assert!(
+            a.last_error().is_some(),
+            "the failed release is not reported"
+        );
+        store.set_unreachable(false);
+        assert!(store.peek(SCOPE).unwrap().unwrap().live);
+
+        // A release that reached the store leaves nothing to report.
+        a.tick();
+        assert!(a.release());
+        assert_eq!(a.last_error(), None);
+        assert!(!store.peek(SCOPE).unwrap().unwrap().live);
+    }
+
+    /// Epochs taken and not published are counted, for an alert: nothing
+    /// else shows a signer that signs and discards pass after pass.
+    #[test]
+    fn epochs_issued_and_never_cleared_are_counted() {
+        let clock = Hand::default();
+        let store = MemoryLease::new(clock.clock());
+        let a = keeper(&store, "a", &clock);
+        a.tick();
+        let first = a.issue(SCOPE, 0).unwrap();
+        a.confirm(SCOPE, first.epoch, &[1; 32]).unwrap();
+        a.issue(SCOPE, 0).unwrap();
+        assert_eq!(a.unpublished_epochs(), 0, "a pass in progress is not a gap");
+        a.issue(SCOPE, 0).unwrap();
+        a.issue(SCOPE, 0).unwrap();
+        assert_eq!(a.unpublished_epochs(), 2);
+        let last = a.issue(SCOPE, 0).unwrap();
+        a.confirm(SCOPE, last.epoch, &[2; 32]).unwrap();
+        a.issue(SCOPE, 0).unwrap();
+        assert_eq!(a.unpublished_epochs(), 3);
+    }
+
+    /// One epoch, one cleared bundle: the store does not clear a second
+    /// manifest under an epoch it has cleared, whoever asks. Two processes
+    /// under one holder name are one holder to the store, and this is what
+    /// is left to keep them from both publishing an epoch.
+    #[test]
+    fn an_epoch_is_cleared_for_one_bundle() {
+        let clock = Hand::default();
+        let store = MemoryLease::new(clock.clock());
+        assert_eq!(store.acquire(SCOPE, "a", TTL).unwrap(), Some(1));
+        let epoch = store.issue(SCOPE, "a", 1, 0).unwrap().unwrap().epoch;
+        assert!(store.confirm(SCOPE, "a", 1, epoch, &[1; 32]).unwrap());
+        // Asked again for the same bundle: the same answer.
+        assert!(store.confirm(SCOPE, "a", 1, epoch, &[1; 32]).unwrap());
+        // Another bundle under that epoch: no.
+        assert!(!store.confirm(SCOPE, "a", 1, epoch, &[2; 32]).unwrap());
+        let next = store.issue(SCOPE, "a", 1, 0).unwrap().unwrap();
+        assert_eq!(next.follows, Some([1; 32]));
+        assert!(store.confirm(SCOPE, "a", 1, next.epoch, &[2; 32]).unwrap());
+    }
+
+    #[test]
+    fn a_store_behind_the_node_is_said_before_the_lease_is_taken() {
+        let row = |epoch| LeaseRow {
+            holder: "a".into(),
+            term: 1,
+            live: true,
+            epoch,
+            confirmed_epoch: epoch,
+        };
+        // The usual case: the store has numbered at least what this node holds.
+        assert_eq!(numbering_note(Some(&row(500)), Some(500)), None);
+        assert_eq!(numbering_note(Some(&row(501)), Some(480)), None);
+        assert_eq!(numbering_note(Some(&row(3)), None), None);
+        // A new or restored store.
+        for row in [None, Some(row(120))] {
+            let note = numbering_note(row.as_ref(), Some(500)).unwrap();
+            assert!(
+                note.contains("behind the epoch this node holds (500)"),
+                "{note}"
+            );
+        }
+        // A new store and an empty node: epoch 1.
+        let note = numbering_note(None, None).unwrap();
+        assert!(note.contains("starts at epoch 1"), "{note}");
     }
 
     #[test]

@@ -141,3 +141,53 @@ fn verify_reports_an_edit_a_removal_and_a_file_cut_short() {
     assert_eq!(code, 0, "{out}");
     assert!(out.contains("sequence 1 to 7"), "{out}");
 }
+
+/// A file with nothing in it is not a chain that holds: it is what is left
+/// of an audit file that was emptied.
+#[test]
+fn verify_does_not_pass_a_file_with_no_records() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("audit.jsonl");
+    let file = path.to_str().unwrap();
+    std::fs::write(&path, b"").unwrap();
+    let (code, out) = verify(&[file]);
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("records:  0"), "{out}");
+    assert!(out.contains("no records in the files given"), "{out}");
+    assert!(!out.contains("the chain holds"), "{out}");
+
+    // One empty file beside one with records is a rotation that had just
+    // happened, and is not a fault.
+    let older = dir.path().join("audit.jsonl.1");
+    write(&older, 2);
+    let (code, out) = verify(&[older.to_str().unwrap(), file]);
+    assert_eq!(code, 0, "{out}");
+}
+
+/// The first records cut off leave a file that reads like a rotated one.
+/// `--from-start` is for whoever holds every file: it wants sequence 1.
+#[test]
+fn verify_from_start_wants_the_first_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("audit.jsonl");
+    let file = path.to_str().unwrap();
+    write(&path, 5);
+    let (code, out) = verify(&[file, "--from-start"]);
+    assert_eq!(code, 0, "{out}");
+
+    let original = std::fs::read_to_string(&path).unwrap();
+    let lines: Vec<&str> = original.lines().collect();
+    std::fs::write(&path, lines[2..].join("\n") + "\n").unwrap();
+    let (code, out) = verify(&[file]);
+    assert_eq!(code, 0, "{out}");
+    assert!(
+        out.contains("records before sequence 3 were not checked"),
+        "{out}"
+    );
+    let (code, out) = verify(&[file, "--from-start"]);
+    assert_eq!(code, 1, "{out}");
+    assert!(
+        out.contains("start:    the first record is sequence 3"),
+        "{out}"
+    );
+}

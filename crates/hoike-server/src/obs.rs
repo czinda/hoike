@@ -105,7 +105,8 @@ mod imp {
         );
         describe_counter!(
             "hoike_nonce_requests_total",
-            "Nonce handling outcomes, by CA, policy, and outcome"
+            "Nonce handling outcomes, by CA, policy, and outcome \
+             (ignored|live|forwarded|rejected|shed)"
         );
         describe_counter!(
             "hoike_serials_query_total",
@@ -145,6 +146,11 @@ mod imp {
         describe_counter!(
             "hoike_bundle_load_failures_total",
             "Bundle load/reload failures, by CA and reason"
+        );
+        describe_counter!(
+            "hoike_bundle_chain_skipped_total",
+            "Chained generations admitted without a check of their predecessor, \
+             being more than one epoch ahead of the generation held, by producer"
         );
         describe_counter!(
             "hoike_bundle_pull_total",
@@ -196,6 +202,11 @@ mod imp {
         describe_counter!(
             "hoike_signer_lease_renew_failures_total",
             "Rounds in which the lease store could not be reached"
+        );
+        describe_counter!(
+            "hoike_signer_lease_unpublished_epochs_total",
+            "Epochs this node was issued under the lease and did not publish \
+             (a pass that failed or was discarded); each is a gap in the numbering"
         );
         describe_gauge!(
             "hoike_signer_state",
@@ -319,9 +330,11 @@ mod imp {
 
     /// Export whether this node holds the signer lease. Called on each
     /// scrape, for a node with `[signer.lease]`.
-    pub fn update_signer_lease(held: bool) {
+    pub fn update_signer_lease(held: bool, unpublished_epochs: u64) {
         metrics::gauge!("hoike_signer_lease_held").set(if held { 1.0 } else { 0.0 });
         metrics::counter!("hoike_signer_lease_renew_failures_total").increment(0);
+        metrics::counter!("hoike_signer_lease_unpublished_epochs_total")
+            .absolute(unpublished_epochs);
     }
 
     pub fn record_foreign_signer(ca: &str) {
@@ -542,13 +555,18 @@ mod imp {
         };
         let last_seen = guard.get_or_insert_with(Default::default);
         for n in nodes {
+            // A node name is a label value, and a series is never taken
+            // back. In `required` mode a name needs a signature by its
+            // provisioned key; in `permissive` mode anything that reaches
+            // the gossip port can invent names, and the table they come
+            // from forgets a name after an hour and takes another. So both
+            // series are limited to the first 4096 names this process sees.
+            if last_seen.len() >= 4096 && !last_seen.contains_key(&n.node) {
+                continue;
+            }
             metrics::gauge!("hoike_fleet_node_epochs_behind", "node" => n.node.clone())
                 .set(n.epochs_behind as f64);
-            // Bounded: a table row needs a signed announcement from a known
-            // peer, and the table itself is capped.
-            if last_seen.len() < 4096 || last_seen.contains_key(&n.node) {
-                last_seen.insert(n.node.clone(), n.last_seen_unix);
-            }
+            last_seen.insert(n.node.clone(), n.last_seen_unix);
         }
         for (node, at) in last_seen.iter() {
             metrics::gauge!("hoike_fleet_node_last_heard_seconds", "node" => node.clone())
@@ -587,6 +605,19 @@ mod imp {
     /// Called on each `/metrics` scrape (collect-on-scrape), so the age and
     /// next-update figures are computed against the scrape-time clock.
     pub fn update_bundle_gauges(scopes: &[ScopeDetail], now: u64) {
+        // Counted where the generation is admitted (hoike-core, on every
+        // path: import, pull, push, poll, startup) and carried over here; at
+        // zero for every producer served, so a first skip is an increase.
+        let skips = hoike_core::chain_skips();
+        for producer in scopes
+            .iter()
+            .map(|s| &s.producer_id)
+            .chain(skips.keys())
+            .collect::<std::collections::BTreeSet<_>>()
+        {
+            metrics::counter!("hoike_bundle_chain_skipped_total", "producer" => producer.clone())
+                .absolute(skips.get(producer).copied().unwrap_or(0));
+        }
         for s in scopes {
             let labels = [
                 ("ca", s.ca_label.clone()),
@@ -629,7 +660,7 @@ mod imp {
     #[inline]
     pub fn record_lease_renew_failure() {}
     #[inline]
-    pub fn update_signer_lease(_held: bool) {}
+    pub fn update_signer_lease(_held: bool, _unpublished_epochs: u64) {}
     #[inline]
     pub fn record_foreign_signer(_ca: &str) {}
     #[inline]

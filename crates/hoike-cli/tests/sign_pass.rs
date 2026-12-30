@@ -1079,8 +1079,20 @@ fn a_pass_signs_for_what_it_wrote_in_the_audit_file() {
         ))
     };
 
+    // A key everyone can read: the pass signs with it, and says what that
+    // key is then worth.
+    let key_mode = |mode: u32| {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(root.join("audit-key.pem"), fs::Permissions::from_mode(mode)).unwrap();
+    };
+    key_mode(0o644);
     site.revoke(4);
-    ok(hoike(root, &["sign", "--config", "audited.toml"]));
+    let said = ok(hoike(root, &["sign", "--config", "audited.toml"]));
+    assert!(
+        said.contains("audit-key.pem is mode 0644") && said.contains("Make it 0400"),
+        "{said}"
+    );
+    key_mode(0o400);
     let records = audit_records(&audit);
     assert_eq!(records.last().unwrap().0, "audit_checkpoint", "{records:?}");
     let verified = verify();
@@ -1091,7 +1103,11 @@ fn a_pass_signs_for_what_it_wrote_in_the_audit_file() {
 
     // A failed pass too.
     fs::remove_file(root.join("test.crl")).unwrap();
-    refused(hoike(root, &["sign", "--config", "audited.toml"]));
+    let said = refused(hoike(root, &["sign", "--config", "audited.toml"]));
+    assert!(
+        !said.contains("is mode"),
+        "the key is its owner's now: {said}"
+    );
     let records = audit_records(&audit);
     let events: Vec<&str> = records.iter().map(|(event, _)| event.as_str()).collect();
     assert_eq!(
@@ -1103,5 +1119,79 @@ fn a_pass_signs_for_what_it_wrote_in_the_audit_file() {
     assert!(
         verified.contains(&format!("through sequence {}", records.len())),
         "{verified}"
+    );
+}
+
+/// Between two passes the audit file is whatever was left in it, and the
+/// second pass writes on from its last line. A last record changed in
+/// between passes the chain — nothing follows it to name it — so the pass
+/// holds the file to the head it kept in the state directory, and says so
+/// in the record of its start.
+#[test]
+fn a_pass_reports_an_audit_file_changed_since_the_one_before() {
+    let site = Site::new();
+    let root = site.root();
+    let audit = root.join("audit.jsonl");
+    let config = fs::read_to_string(root.join("signer.toml")).unwrap();
+    fs::write(
+        root.join("audited.toml"),
+        format!("{config}\n[audit]\npath = \"{}\"\n", audit.display()),
+    )
+    .unwrap();
+    let pass = || hoike(root, &["sign", "--config", "audited.toml"]);
+    let opened = || -> Vec<String> {
+        audit_records(&audit)
+            .into_iter()
+            .filter(|(event, _)| event == "audit_log_opened")
+            .map(|(_, line)| line)
+            .collect()
+    };
+
+    site.revoke(30);
+    ok(pass());
+    site.revoke(31);
+    ok(pass());
+    let starts = opened();
+    assert!(starts[0].contains("\"resume\":\"new\""), "{}", starts[0]);
+    assert!(
+        starts[1].contains("\"resume\":\"continues\""),
+        "{}",
+        starts[1]
+    );
+    ok(hoike(root, &["audit", "verify", "audit.jsonl"]));
+
+    // The last record now says another entry count. It is the last line, so
+    // the chain alone has nothing to hold it to.
+    let text = fs::read_to_string(&audit).unwrap();
+    let changed = text.replace("\"entry_count\":31", "\"entry_count\":13");
+    assert_ne!(changed, text);
+    fs::write(&audit, changed).unwrap();
+    ok(hoike(root, &["audit", "verify", "audit.jsonl"]));
+
+    site.revoke(32);
+    let said = ok(pass());
+    assert!(
+        said.contains("does not end where this node left it"),
+        "{said}"
+    );
+    let starts = opened();
+    assert!(
+        starts[2].contains("\"resume\":\"mismatch\""),
+        "{}",
+        starts[2]
+    );
+    let verified = refused(hoike(root, &["audit", "verify", "audit.jsonl"]));
+    assert!(
+        verified.contains("while the node was stopped"),
+        "{verified}"
+    );
+
+    // The pass after that found the file as the one before left it.
+    site.revoke(33);
+    ok(pass());
+    assert!(
+        opened()[3].contains("\"resume\":\"continues\""),
+        "{:?}",
+        opened()
     );
 }

@@ -355,7 +355,14 @@ zero-padding; readers refuse that bundle at load
 **Signer / combined.** Every `batch_interval` seconds the signer reads the
 revocation source, derives the next epoch, produces `<label>.ahu`, commits a
 snapshot and hot-reloads its own router. With `urgent_revocation = true` a
-newly seen revocation triggers an off-cycle pass for that scope alone. With
+newly seen revocation triggers an off-cycle pass for that scope alone. "Newly
+seen" is measured against what the node's generations state: after a
+scheduled pass, the revocations that pass signed; after a restart, the
+revocations in the generation the node holds. So a certificate revoked while
+a scheduled pass was running, while one failed, or while the signer was down
+gets its off-cycle pass at the next poll (releases through 0.4.0 compared
+with the source as read after the pass or at startup, and such a certificate
+waited for the next scheduled pass). With
 `urgent_revocation = "delta"` that pass signs only the newly revoked
 certificates and writes `<label>.delta.ahu` beside the bundle (see "Delta
 generations" below). With `incremental_signing = true` a scheduled or
@@ -477,7 +484,14 @@ that through ordinary admission. Nothing changes in an edge's configuration.
   is picked up by the reload poll; `hoike import --bundle <label>.delta.ahu`
   installs it on a stopped node. If the node does not hold the delta's base
   the file is ignored (`hoike import` says so and exits non-zero): copy the
-  full bundle.
+  full bundle. A running node looks at an ignored file again when the
+  generation it holds changes, so a delta that arrived before its base is
+  applied once the base has; and a delta whose installation failed on the
+  node's own disk is tried again at the next poll. A node configured without `[[ca]]` blocks does not apply
+  delta files — it has no label to look for one under — and passes over
+  them when it chooses its bundle: copy it the full bundle. (0.4.0 chose
+  the delta as the newest bundle there and refused it, so nothing in the
+  directory was loaded while the delta lay in it.)
 - A delta generation ends when the generation it was built on ends. It buys
   revocation latency, not validity: the scheduled pass must still run. If the
   current generation has under five minutes left, or the signer holds none it
@@ -498,7 +512,11 @@ Things to know before turning it on:
 - **The first bundle is still yours to deliver.** A node with no bundle does
   not start. `hoike import` it once; pull keeps it current afterwards.
 - **`allowed_hosts` is the security boundary of the fetch.** List exactly the
-  `host` or `host:port` of each peer's `advertise_bundle_url`. An announcement
+  `host` or `host:port` of each peer's `advertise_bundle_url`. An entry
+  without a port is the scheme's own port (443, or 80 with `insecure`) and no
+  other; case, a trailing dot, an internationalised name and the brackets of
+  an IPv6 address may be written either way. `hoike check` warns about an
+  entry that is not a host or host:port. An announcement
   naming any other host, another path, or `http://` (without `insecure`) is
   not requested at all (`result="refused_url"`). Do not widen it to a
   wildcard proxy or a load balancer that reaches other services.
@@ -509,8 +527,13 @@ Things to know before turning it on:
 - **Give the pulling node a writable `bundle_dir`.** The installation is
   committed to the state directory first and then written to
   `<bundle_dir>/<label>.ahu`; on a read-only bundle volume the node still
-  serves the new generation, logs `bundle_install_publication_warning`, and
-  after a restart recovers it from the state directory.
+  serves the new generation — from the snapshot in the state directory,
+  logging `bundle_install_publication_warning` and
+  `bundle_served_from_snapshot` — and after a restart recovers it from
+  there. Until the file is written, each directory poll reports the stale
+  file as a rollback (`hoike_bundle_load_failures_total`) and changes
+  nothing. (0.4.0 committed the generation and went on serving the one
+  before until a restart.)
 - **Stop the file delivery, or leave it — not half of it.** The directory
   poll keeps running. A file job that delivers an *older* bundle after a
   newer one was pulled is refused as a rollback and pages
@@ -519,7 +542,13 @@ Things to know before turning it on:
   for failover without a delivery job.
 - **Memory.** One download at a time, held in memory: budget
   `max_bundle_bytes` on top of the serving footprint, and the same per
-  concurrent transfer (at most 8) on a node that publishes.
+  concurrent transfer (at most 8) on a node that publishes. A transfer keeps
+  its slot until the client has taken the whole body or five minutes have
+  passed, whichever is first; a ninth request meanwhile is answered 503 with
+  `Retry-After` (`hoike_bundle_publish_total{result="busy"}`). The route is
+  unauthenticated, so eight clients that do not read can hold every slot for
+  those five minutes: keep it off an untrusted network, or put a proxy with
+  per-client limits in front of it.
 
 `hoike check` prints `Publish:` and `Pull:` lines for the effective posture.
 Watch `hoike_bundle_pull_total{result}`; the audit events
@@ -537,6 +566,7 @@ safe to keep running only as a **standby**:
 [signer]
 standby = true                  # sign nothing until activated
 on_foreign_signer = "stall"     # or "alert" (default); "stall" needs gossip
+other_signers = ["signer-2"]    # with "stall": the gossip.node_name of every other signer host
 chain_generations = true        # see "Chained generations" below
 sign_threads = 8                # threads that sign in a pass (default 1); see docs/performance.md
 ```
@@ -615,7 +645,25 @@ event `foreign_signer_seen`, and counts it in
 `hoike_signer_foreign_generation_total{ca}` (alert `HoikeForeignSignerSeen`).
 With `on_foreign_signer = "stall"` it also stops signing (`signer_stalled`,
 alert `HoikeSignerStalled`) and stays stopped until an administrator
-activates it. Detection needs gossip between the two signers; without gossip
+activates it — across restarts too: the stall is recorded in
+`<state_db>/signer-stalled.json`, a node that starts with that record signs
+nothing at start (`signer_stalled`, `trigger="startup"`), and `hoike sign
+--config` refuses. Activation removes the record. (0.4.0 kept the stall in
+memory, so a restart ended it and the node signed at once.) A stall that
+lands while a pass is signing stops that pass as well: the CA it is on is
+signed but not written (`signer_generation_discarded`), and the CAs it has
+not reached are not signed. **List the other signer hosts in `other_signers` whenever you
+use `"stall"`.** Every node announces the generations it holds, edges
+included, and a signer cannot tell from an announcement whether a signer made
+it. With the list empty, an announcement from *any* node that names one of
+this signer's CAs at a later epoch — or under a producer this signer has no
+generation from — stalls it: one compromised edge identity can stop signing,
+and with `gossip.auth_mode = "permissive"` so can anything that reaches the
+gossip port. With the list set, only those nodes stall this one; what any
+other node announces is still logged, audited (`action="alert"`) and counted,
+and signing continues. The list is only as good as the names in it, so pair
+it with `auth_mode = "required"`, which ties a node name to its key.
+Detection needs gossip between the two signers; without gossip
 the first sign of a second signer is an edge refusing a bundle
 (`reason="fork"` or `"rollback"`, §7). Live-nonce responses are not affected
 by a stall: they are signed per request and fork nothing.
@@ -647,6 +695,12 @@ The DSN follows the SQL mirror's rules (README, "SQL issuance mirror"):
 only by an explicit `disable` / `DISABLED`. The database need not be the
 mirror's. hoike creates one table, `signer_lease`, with one row per CA; the
 account needs `CREATE TABLE` once and `SELECT`, `INSERT`, `UPDATE` on it.
+"Once" is literal from this release on: each new connection still tries to
+create the table, and when that is refused it goes on if the table is there.
+(0.4.0 failed every connection for an account whose right to create had
+been withdrawn, so no signer got the lease.) The table can equally be
+created by a DBA beforehand from the statement in
+`crates/hoike-sign/src/mirror/lease.rs`.
 
 **What it guarantees.** The database, not the signer, numbers the
 generations. A pass asks it for the next epoch, signs, and then asks it to
@@ -665,6 +719,9 @@ gossip.
   `margin_secs` before its own deadline, measured on its monotonic clock from
   before the request that granted it. Wall-clock steps on a signer do not
   matter; the database's clock is the only one that judges expiry.
+  Renewal goes on while a pass signs, the pass at start included, so a
+  pass may be as long as it needs to be; what `ttl_secs` has to cover is the
+  path to the database, not the size of a CA.
 - Without the lease it behaves like a standby: state `no_lease`, `409` on
   `POST /api/admin/sign/*`, follows its bundle directory, pulls announced
   generations if `[gossip.pull]` is on, and does not count the holder's
@@ -694,6 +751,29 @@ competes again after `POST /api/admin/signer/activate` (or a restart, unless
 `signer.standby = true`). `activate` on a node in `no_lease` answers `409`:
 a lease is not granted by an operator, it is released by the holder.
 `signer.standby = true` still means "do not compete".
+If the database could not be told, the answer and the audit record carry
+`store_error`: this node has stopped signing, but the lease stays its own in
+the database until it expires, so the other signer takes over after up to a
+TTL, not a renewal interval.
+
+**Every signer needs a `holder` name of its own.** The name is all the
+database knows a signer by. Two hosts with the same one — a cloned
+configuration, a restored image, two hosts whose `gossip.node_name` is the
+same — are one holder to it: both hold the lease, and both sign. The
+database still numbers their generations apart, and refuses to clear one
+that is not the last number it gave out or a second bundle under a number
+it has cleared, so one of each colliding pair is discarded
+(`signer_lease_discarded`, and that host then reports the lease lost). They
+do not fork the fleet, but they take turns failing; nothing detects the
+shared name itself. Check it when adding a signer.
+
+**Every signer of a lease must be configured with the same CAs.** A node
+holds the lease for all of its CAs or for none, and hands back what it took
+when it cannot have the rest. Two signers whose `[[ca]]` sets overlap but
+differ can each be refused by the other for good — one holds CA A, the
+other wants A and B and gives B back each round — or trade the lease back
+and forth. `hoike check --online` on each signer prints the row per CA;
+the holder must be the same in all of them.
 
 **The database is now a signing dependency.** While no signer can reach it,
 no signer signs (`HoikeSignerLeaseStoreUnreachable`); serving is unaffected
@@ -708,6 +788,11 @@ properties are required of it:
    second time.
 2. *Its clock must not jump.* Lease expiry is the database server's clock.
 
+A database that takes a call and does not answer is treated as unreachable:
+a signer gives a call up after at most 16 s (less with a `ttl_secs` under
+30) and reports `signer_lease_store_error`, then tries a fresh connection
+at the next renewal.
+
 **After restoring the lease database from a backup**, its epoch counter may
 be behind the fleet. The holder's own state keeps it above anything it
 published or was given, so **bring every signer level with the fleet before
@@ -719,6 +804,18 @@ the fleet holds — an outage of signing progress, not a fork. `hoike check
 --online` prints each CA's row (holder, term, epoch); compare `epoch` with
 `hoike_bundle_epoch` on the edges before starting signers after a restore.
 
+**The same holds the first time the lease is enabled, and after the lease
+table is emptied**: the counter starts at zero, and the only thing that keeps
+the first holder above the fleet is that node's own mark. Start the signer
+that is level with the fleet first, alone, and let it publish one generation
+before any other signer can ask. `hoike check --online` warns for each CA
+whose counter is behind the epoch the node itself holds, and for a CA with
+no counter on a node that holds no generation of it (that node would start
+at epoch 1). A holder's first generation on a store that has cleared none is
+audited as `signer_lease_first_generation`, with the epoch and the node's
+own mark. Nothing refuses it: the node cannot tell a CA that is new from a
+fleet it has not heard from.
+
 **Chained generations with a lease.** With `chain_generations = true` the
 new holder's first generation names the last one the database cleared, even
 if that generation never reached the new holder. Recommended: it makes the
@@ -729,15 +826,41 @@ to the database; `--online` adds the rows. `GET /api/admin/signer` has a
 `lease` object: `held`, this node's `holder` name, `store_error` when the
 last renewal failed, and each CA's row. Metrics:
 `hoike_signer_lease_held` (0/1), `hoike_signer_lease_renew_failures_total`,
+`hoike_signer_lease_unpublished_epochs_total`,
 and `hoike_signer_state{state="no_lease"}`. Audit events:
 `signer_lease_acquired`, `signer_lease_lost`, `signer_lease_unavailable`,
-`signer_lease_released`, `signer_lease_discarded`.
+`signer_lease_released`, `signer_lease_discarded`,
+`signer_generation_discarded`, `signer_lease_first_generation`.
+
+**Epochs that are used and not published.** The database hands out an epoch
+before a pass signs. A pass that then fails, or is discarded, leaves that
+number unused: the next generation skips it. That is harmless one at a time,
+and edges accept a jump of up to 10,000. A signer that fails every pass for
+long enough — an HSM that is down, a source that is down — uses that
+distance up while the fleet stays on its last generation, and the first
+generation it does publish is then refused everywhere as an implausible
+jump. `hoike_signer_lease_unpublished_epochs_total` counts them per signer
+(it lags by one pass and restarts at zero with the process). No alert rule
+ships for it yet; a starting point is
+`increase(hoike_signer_lease_unpublished_epochs_total[6h]) > 50`, and
+`HoikeSignerPassFailing` already fires on the failing passes
+themselves. Compare the row's `epoch` and `confirmed` in `hoike check
+--online` for how far apart they are.
 
 **What it does not do.** It does not stop a host you have lost control of
 from *serving*, and it does not protect against two signers pointed at
 different lease databases, or one configured without `[signer.lease]` at
 all — `on_foreign_signer` detection (above) still covers those, and stays
-on. It has run against single PostgreSQL and MariaDB servers, not against
+on. What it treats as a second signer is narrower for the holder: every
+node announces what it holds, and a holder that took over without the last
+holder's last generation — or whose predecessor publishes one late — hears
+of epochs its own lease numbered. Until one of its own generations has been
+cleared it reports none of them; after that it reports an epoch past the one
+it last had cleared, or that epoch under another manifest. (0.4.0 stalled
+on any of them, which with `"stall"` stopped the new holder in its first
+pass.) **A stalled holder keeps the lease**: it goes on renewing, so no
+other signer takes over until it is activated or released — the stall is
+meant for the CA, not for one host. It has run against single PostgreSQL and MariaDB servers, not against
 managed or clustered databases (`docs/qualification/sql-mirrors.md`).
 
 ### Chained generations
@@ -748,6 +871,17 @@ then refuses a generation at the next epoch that was built on a different
 predecessor — the signature of two signers — in addition to the same-epoch
 check it always made. A full generation further ahead is admitted on its epoch
 and seal: an edge that missed a pass is not locked out.
+
+That admission is not a check of descent: nothing the edge holds says whether
+a generation two or more epochs ahead was built, some generations back, on
+the one it holds. Each one is logged as `bundle_chain_skipped` on the `audit`
+target (producer, `held_epoch`, `epoch`, the number `skipped`) and counted in
+`hoike_bundle_chain_skipped_total{producer}`. An edge that receives every
+generation never counts one; a steady rate means the edge is fed less often
+than the signer signs — a pull or poll interval longer than the shortest
+interval between passes, urgent ones included — and for that edge the chain
+detects a second signer only when it happens to receive the generation
+directly after the one it holds.
 
 **Upgrade every edge before switching this on.** Readers from 0.3.2 and
 earlier apply the link strictly: after one missed generation they refuse
@@ -907,7 +1041,7 @@ it a fresh bundle, and a fleet whose signer is down would restart in a loop.
 | `HoikeUnauthorizedSurge` | warning | A rising share of `unauthorized`. | Usually the good-serials trap in §4, a CertID the bundle does not cover, or a client querying the wrong responder. |
 | `HoikeRequestLatencyHigh` | warning | p99 above threshold. | Check bundle size and reload interval before blaming the network. |
 | `HoikeSignerGenerationSlow` | warning | Signing passes taking too long. | Source size, HSM latency, or contention with on-demand signing. |
-| `HoikeCrlFetchFailing` | warning | Every fetch of a CA's CRL (source configured by `url`) failed or was refused for 30 minutes. Signing continues from the cached CRL. | Check the CRL host. `rejected` and `replayed` results mean it is serving a CRL that does not verify or is older than the one held: read the `crl_fetch_rejected` / `crl_fetch_replayed` audit events. `hoike check --online` reproduces the fetch. |
+| `HoikeCrlFetchFailing` | warning | Every fetch of a CA's CRL (source configured by `url`) failed or was refused for 30 minutes. Signing continues from the cached CRL. | Check the CRL host. `rejected` and `replayed` results mean it is serving a CRL that does not verify or is older than the one held: read the `crl_fetch_rejected` / `crl_fetch_replayed` audit events. A `replayed` result names what decided it (`cRLNumber` when both CRLs carry one, else `thisUpdate`); a CA whose CRL numbers started again under the same key needs the files in `state_db/crl-cache/` removed, while a cache left by another key is discarded by itself (`crl_cache_discarded`). `hoike check --online` reproduces the fetch. |
 | `HoikeCrlExpiringSoon` | critical | The cached CRL has under two hours to `nextUpdate` and no newer one has arrived. | Restore the CRL host or the CA's CRL publication before it expires; after that every pass for the CA fails. Tune the threshold to the CA's CRL overlap. |
 | `HoikeSignerPassFailing` | warning | A signing pass failed in the last hour, or the node started on a failed first pass and no pass has succeeded since. The node is serving its last generation. | Read the `signer_generation_failed` audit event; usually the revocation source. `hoike check` on the signer rules out its own material. |
 | `HoikeForeignSignerSeen` | critical | A signer received another node's generation for a CA it signs, ahead of or forked from its own. Two signers are producing. | Stop one of them before anything else. `foreign_signer_seen` audit events and `GET /api/admin/signer` name both nodes. §5 (Signer failover). |
@@ -931,10 +1065,24 @@ release all three were counted as `forwarded`, so a dashboard that divides
 an upstream outage. `hoike_nonce_requests_total{outcome="forwarded"}` counts
 forward attempts, whatever came back.
 
+**Nonce work is bounded per CA.** A request with a nonce asks for a signature
+on this node (`nonce_policy = "live"`, and any miss in an
+authoritative-complete scope) or for a request to the signer
+(`forward_to`), and the OCSP listener takes such requests from anyone. One
+CA has at most 64 of them under way at a time — waiting for the responder
+key, signing, or forwarded and unanswered. A request beyond that is answered
+`tryLater` at once and counted as
+`hoike_nonce_requests_total{outcome="shed"}` and
+`hoike_requests_total{status="tryLater"}`; requests without a nonce are not
+affected. A steady `shed` rate means clients send nonces faster than the key
+or the signer answers: look at the signer first, and at who is asking.
+
 The `audit` tracing target is always compiled in, feature flags or not, and
 carries the operationally significant events: `bundle_admission`,
 `bundle_load_failed`, `bundle_install`, `bundle_install_committed`,
-`bundle_install_publication_warning`, `signer_generation`,
+`bundle_install_publication_warning`, `bundle_served_from_snapshot`,
+`bundle_chain_skipped`,
+`signer_generation`,
 `signer_generation_failed`, `signer_standby`, `signer_activated`,
 `foreign_signer_seen`, `signer_stalled`, `bundle_pull_started`,
 `bundle_pull_installed`, `bundle_pull_rejected`, `bundle_pull_fork`,
@@ -945,6 +1093,15 @@ carries the operationally significant events: `bundle_admission`,
 `key_rotation`,
 `audit_log_opened` and `audit_checkpoint` (in the audit file only). Route it to a longer-retention sink
 than ordinary diagnostics.
+
+Two of these a client of the OCSP listener causes at will: `request_rejected`
+(a request for a serial no bundle holds) and `routing_collision`. Each is
+recorded at most once every 10 seconds, and the record carries
+`unrecorded_since_last`, the number passed over since the record before it.
+Every request is counted, whatever is recorded:
+`hoike_requests_total{status="unauthorized"}` and
+`hoike_routing_collisions_total`. The audit trail is the record of what was
+done to the node; its size and pace are not something a client sets.
 
 ### The audit file
 
@@ -970,7 +1127,7 @@ its `bundle_install` records are in the command's own log output only.
 ```
 
 `prev` is the SHA-256 of the line before, and `seq` counts up by one, across
-restarts. So:
+restarts and rotations. So:
 
 ```bash
 hoike audit verify /var/log/hoike/audit.jsonl
@@ -984,6 +1141,20 @@ records:  1841 (sequence 1 to 1841)
 head:     1841:5b0e…c41a
 result:   the chain holds
 ```
+
+Files with no record in them at all are a fault (`empty:`, exit 1): that is
+what an emptied audit file looks like, and there is nothing in it to hold.
+
+**Nor does it protect the start of the set you give it.** A file whose first
+records were removed reads like a rotated file given alone, and verifies
+with the note that records before its first were not checked. When the
+files you give are the whole record, say so:
+
+```bash
+hoike audit verify --from-start audit.jsonl.1 audit.jsonl
+```
+
+That fails unless the first record is the first of its chain.
 
 **The chain does not protect the end of the file.** Someone who can write
 the file can cut records off the end, or write the whole file again with a
@@ -1007,15 +1178,41 @@ Operating it:
   set oldest first: `hoike audit verify audit.jsonl.1 audit.jsonl`. A newer
   file alone verifies with a note that it starts mid-chain.
   `copytruncate` breaks the chain.
+  A node that is not running when the file is renamed — a restart in
+  `postrotate`, a `hoike sign --config` host — finds no file at its next
+  start. It starts one there and numbers on from the head it kept
+  (`resume = "new_file"`), so the set still verifies oldest first and `seq`
+  still counts up across the restart. The same is what a start finds after
+  the audit file was removed: the new file names a record that is not in
+  it, and never reads as a chain from sequence 1.
 - **A write that fails** (disk full, directory gone) loses that record from
   the file. The node keeps serving, says so on stderr, and counts it in
   `hoike_audit_log_write_failures_total`; the event is still on the
   diagnostic stream. Alert on that counter if the file is your record.
+  A write that got part of a line down before it failed leaves that part
+  as a line of its own, which `verify` reports once, like a record cut
+  short by a crash; the records after it are whole and chained to it.
   `hoike_audit_log_records_total` counts what was written.
 - **Durability.** A record is handed to the operating system when the event
   happens and is not forced to disk, so a power loss can lose the last few.
   A record cut short by a crash stays in the file; the next start writes
   past it and `verify` reports that one line.
+- **Between runs.** A start takes the chain up from the last line of the
+  file, and that line is whatever was left there. So the node keeps the
+  number and digest of the last record it wrote in
+  `<state_db>/audit-head` (mode 0600; the state directory is the node's
+  alone, the audit file is read and rotated by others), and each start holds
+  the file to it. The `audit_log_opened` record carries the outcome as
+  `resume`: `new` (an empty file, nothing kept), `continues`, `new_file`
+  (an empty file and a head kept: see Rotation), `no_head` (records and
+  nothing kept: the first start of a version that keeps a head, or a new
+  state directory), or `mismatch`, with `expected_head` and
+  `found_head`. A `mismatch` is also said on stderr, and `verify` reports it
+  as a fault at that record: the end of the file was cut, changed or added
+  to while the node was stopped. A power loss does that too — neither file
+  is forced to disk — so after one, expect one such record. Whoever can
+  write the state directory can write the head: this holds against the
+  file's other writers, not against the `hoike` user.
 - **One writer.** The file belongs to one node. `hoike serve` and `hoike
   sign --config` open it only once they hold the state directory's lock, so
   one that is refused the lock — a second server started by mistake, a pass
@@ -1061,7 +1258,11 @@ result:   the chain holds
 
 With `--checkpoint-key`, every checkpoint must be signed by that key and
 there must be at least one; a file written again by someone without the key
-fails. Give the option more than once after replacing a key. Without the
+fails for as long as the node that holds the key has not started on it. A
+start signs for the file as it finds it, so what stands between a rewritten
+file and a signature is the head the node keeps ("Between runs" above): a
+start that finds another end than the one it left says `resume = "mismatch"`
+in the record it then signs, and `verify` reports that. Give the option more than once after replacing a key. Without the
 option, checkpoints are counted and not judged.
 
 What this does and does not give you:
@@ -1070,7 +1271,9 @@ What this does and does not give you:
   user, or as root, can read it and sign a rewritten file.** The signature
   holds against someone who can write the audit file and cannot read the
   key: log tooling, a backup that was altered, a copy handled off the host.
-  Mode 0400, owned by `hoike`. There is no HSM-held checkpoint key.
+  Mode 0400, owned by `hoike`. A key file that its group or everyone can
+  read or write is warned about by `hoike check` and at every start, and is
+  still used. There is no HSM-held checkpoint key.
 - Records after the last checkpoint are not signed for, and a file cut back
   to an earlier checkpoint still verifies. `signed: through` tells you how
   far the signatures reach; an off-host head, or the collector below, is
@@ -1078,7 +1281,8 @@ What this does and does not give you:
 - The key must be a key of its own. hoike refuses the gossip identity key
   here; the OCSP and seal keys are other algorithms and do not load.
 - A node stopped by a signal writes no last checkpoint. The next start
-  signs for those records.
+  signs for those records — as it finds them. They are the node's own if
+  that start's `audit_log_opened` says `resume = "continues"`.
 
 `hoike_audit_log_checkpoints_total` counts them. `hoike check` prints the
 public key the node will sign with.
@@ -1134,8 +1338,9 @@ What happens when something on the way is down:
 |---|---|
 | The collector | hoike does not know and does not wait. journald keeps the entries on the node; `systemd-journal-upload` keeps its position and sends from there when the collector answers again. Nothing is lost unless journald discards the entries first: size `SystemMaxUse=` and retention for your longest outage. |
 | journald on the node | The record is in the file and not in the journal. hoike keeps serving, says so on stderr, and counts it in `hoike_audit_log_journal_failures_total`. The collector's copy then has a gap, which `verify` reports there as a break. |
+| journald is there and not reading (stopped, hung, restarting behind a socket systemd holds) | Once its socket's queue is full, the record is in the file and not in the journal, and is counted in `hoike_audit_log_journal_failures_total`, as above. hoike does not wait for journald. |
 | journald at start | A node with `journal = true` and no journald socket does not start. `hoike check` reports it. |
-| journald's rate limit is reached | journald drops entries without telling hoike (default 10 000 per 30 s per unit). `request_rejected` events can reach that under a flood. The collector's copy has a gap; the node's file does not. Raise `LogRateLimitBurst=` in the unit if the collector's copy must be whole under load. |
+| journald's rate limit is reached | journald drops entries without telling hoike (default 10 000 per 30 s per unit). Events a client causes are paced (above), so this takes an unusual burst of the others. The collector's copy has a gap; the node's file does not. Raise `LogRateLimitBurst=` in the unit if the collector's copy must be whole under load. |
 
 A gap at the collector is not a loss: the node's file has every record, and
 the two can be compared.
@@ -1417,7 +1622,13 @@ order: provision an `identity_key` and the `peer_identities` map on every node �
 set `auth_mode = "permissive"` fleet-wide (unsigned legacy broadcasts still
 accepted, forged signed frames already rejected) → let every node start signing
 → switch to `"required"`. Skipping to `"required"` before every peer is
-provisioned partitions the fleet's broadcast plane. `hoike check` reports the
+provisioned partitions the fleet's broadcast plane. While a node is
+permissive it takes an unsigned broadcast under any node name, so anything
+that can reach the gossip port can speak for a node that does not sign yet:
+do not stay in this mode longer than the rollout takes. Once a node has heard
+a peer's signed broadcast it drops unsigned ones under that peer's name until
+it restarts — so a peer that is switched *back* to not signing goes unheard by
+the nodes that heard it sign, until they restart. `hoike check` reports the
 effective mode and whether unsigned frames are accepted.
 
 ---

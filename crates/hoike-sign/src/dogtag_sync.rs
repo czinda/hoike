@@ -45,8 +45,9 @@
 //!
 //! These are the forms Dogtag's record mappers write (`DateMapper`,
 //! `RevocationInfoMapper`, `BigIntegerMapper`). The serial is read from
-//! `cn`; `serialno` is a fallback and is read as a plain decimal or `0x`
-//! hex value, not in Dogtag's length-prefixed form.
+//! `cn` (a decimal, or hex with `0x`); `serialno` is the fallback for a
+//! record whose `cn` is not a serial, and is read in Dogtag's
+//! length-prefixed form or as `0x` hex, never as a plain decimal.
 //!
 //! # Sync protocol controls (RFC 4533)
 //!
@@ -59,6 +60,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use ldap3::{LdapConn, LdapConnSettings, LdapResult, Scope, SearchEntry, SearchOptions};
 
@@ -97,8 +99,9 @@ pub enum FeedKind {
     /// Gap detection (trimmed history) falls back to a full-poll
     /// reconciliation for that sync, never a silent skip.
     Changelog,
-    /// `(modifyTimestamp>=cursor)` search — incremental, cannot see
-    /// deletes; the delete view is bounded by `reconcile_secs` full-poll
+    /// `(modifyTimestamp>=cursor - overlap)` search — incremental, cannot
+    /// see deletes, nor a change that arrives more than the overlap after
+    /// its stamp; both are bounded by `reconcile_secs` full-poll
     /// reconciliations.
     Timestamp,
     /// RFC 4533 Content Synchronization — the retained primary path for
@@ -171,6 +174,17 @@ impl DogtagSyncConfig {
     }
 }
 
+/// How long connecting to the directory may take.
+const LDAP_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long one step of an exchange with the directory may take: the bind,
+/// and each wait for the next entry or the result of a search. It bounds
+/// silence, not the exchange: a refresh of any size passes as long as the
+/// directory keeps sending. Without it a directory that accepts the
+/// connection and stops answering held the sync, and with it the signer's
+/// passes for that CA, for as long as the process lived.
+const LDAP_OP_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 300 });
+
 /// Open an `LdapConn` honoring the configured transport security (FTP_ITC.1).
 ///
 /// - `"starttls"` sets `set_starttls(true)` so TLS is negotiated *before* the
@@ -182,7 +196,8 @@ impl DogtagSyncConfig {
 /// exactly that PEM anchor (via a rustls `ClientConfig` on the aws-lc-rs
 /// provider); otherwise the platform trust store is used.
 fn connect(ldap_url: &str, tls: &str, ca_cert: Option<&Path>) -> Result<LdapConn> {
-    let mut settings = LdapConnSettings::new();
+    // Covers the TCP connection, StartTLS and the TLS handshake.
+    let mut settings = LdapConnSettings::new().set_conn_timeout(LDAP_CONNECT_TIMEOUT);
 
     match tls {
         "starttls" => settings = settings.set_starttls(true),
@@ -311,6 +326,11 @@ fn decode_cursor(cursor: &str) -> Option<Vec<u8>> {
     hex::decode(cursor.strip_prefix("syncrepl:")?).ok()
 }
 
+/// The error that makes [`DogtagSyncSource::run_syncrepl`] start again from
+/// an initial refresh: the server refused the cookie (result code 4096), or
+/// the exchange could not be applied as an increment.
+const SYNC_REFRESH_REQUIRED: &str = "syncRefreshRequired";
+
 /// One syncrepl exchange's staged effect on the mirror.
 ///
 /// Entries accumulate in stream order and touch the store only in
@@ -414,6 +434,33 @@ impl SyncBatch {
             self.cookie = cookie;
         }
         self.refresh_deletes = refresh_deletes;
+    }
+
+    /// Decide what the entries this exchange did not mention mean, once the
+    /// SyncDone control is in.
+    ///
+    /// RFC 4533 reads "refreshDeletes FALSE" as: a present phase ran, so
+    /// delete whatever was not named present. 389 DS does not work that
+    /// way. On an incremental refresh it sends the changed entries and a
+    /// syncIdSet of deleted ones, names nothing as present, and still ends
+    /// with refreshDeletes FALSE. Taking that literally deletes every
+    /// unchanged certificate, the revoked ones with them.
+    ///
+    /// So absence prunes only when the server named something present. An
+    /// incremental exchange that named nothing is applied as changes only
+    /// when the server is a 389 DS. From any other server it is not applied
+    /// at all: the RFC reading would be "everything else is gone", and that
+    /// is established by reading the population again
+    /// ([`SYNC_REFRESH_REQUIRED`]), never by deleting on a server's silence.
+    fn settle_absent(&mut self, is_389ds: bool) -> Result<()> {
+        if self.rebuild || self.refresh_deletes || self.present_phase {
+            return Ok(());
+        }
+        if is_389ds {
+            self.changes_only = true;
+            return Ok(());
+        }
+        Err(SignError::Config(SYNC_REFRESH_REQUIRED.into()))
     }
 
     /// Apply the staged exchange to the mirror and stamp syncrepl meta.
@@ -665,7 +712,7 @@ impl DogtagSyncSource {
         resume: Option<&MirrorMeta>,
     ) -> Result<()> {
         match Self::do_sync(config, binding, store, resume) {
-            Err(SignError::Config(message)) if message == "syncRefreshRequired" => {
+            Err(SignError::Config(message)) if message == SYNC_REFRESH_REQUIRED => {
                 Self::do_sync(config, binding, store, None)
             }
             result => result,
@@ -686,10 +733,15 @@ impl DogtagSyncSource {
     ) -> Result<()> {
         use ldap3::controls::{EntryState, SyncDone, SyncInfo, SyncState, parse_syncinfo};
         let mut conn = connect(&config.ldap_url, &config.tls, config.ca_cert.as_deref())?;
-        conn.simple_bind(&config.bind_dn, &config.bind_password)
+        conn.with_timeout(LDAP_OP_TIMEOUT)
+            .simple_bind(&config.bind_dn, &config.bind_password)
             .map_err(|e| SignError::Config(format!("LDAP bind: {e}")))?
             .success()
             .map_err(|e| SignError::Config(format!("LDAP bind: {e}")))?;
+        // Asked before the exchange, not after it: what the answer decides is
+        // whether unmentioned entries survive, and a connection that fails
+        // once the refresh is read must not decide that by default.
+        let is_389ds = server_is_389ds(&mut conn)?;
         let mut batch = SyncBatch::new(crate::source::unix_now()?);
         let start_cookie = resume
             .and_then(|meta| meta.cursor.as_deref())
@@ -705,6 +757,7 @@ impl DogtagSyncSource {
             val: Some(encode_sync_request(1, batch.cookie.as_deref())),
         };
         let mut search = conn
+            .with_timeout(LDAP_OP_TIMEOUT)
             .with_controls(vec![control])
             .streaming_search(
                 &config.base_dn,
@@ -775,7 +828,7 @@ impl DogtagSyncSource {
         }
         let result = search.result();
         if result.rc == 4096 {
-            return Err(SignError::Config("syncRefreshRequired".into()));
+            return Err(SignError::Config(SYNC_REFRESH_REQUIRED.into()));
         }
         if result.rc == 12 {
             // unavailableCriticalExtension: this directory does not implement
@@ -810,21 +863,7 @@ impl DogtagSyncSource {
         }
         let done = done[0].1.parse::<SyncDone>();
         batch.finish(done.cookie, done.refresh_deletes);
-        // RFC 4533 reads "refreshDeletes FALSE" as: a present phase ran, so
-        // delete whatever was not named present. 389 DS does not work that
-        // way. On an incremental refresh it sends the changed entries and a
-        // syncIdSet of deleted ones, names nothing as present, and still
-        // ends with refreshDeletes FALSE. Taking that literally deletes
-        // every unchanged certificate. So when an incremental exchange
-        // named nothing present and the server says it is a 389 DS, entries
-        // it did not mention stay. Any other server keeps the RFC reading.
-        if !batch.rebuild
-            && !batch.refresh_deletes
-            && !batch.present_phase
-            && server_is_389ds(&mut conn)
-        {
-            batch.changes_only = true;
-        }
+        batch.settle_absent(is_389ds)?;
         let _ = conn.unbind();
         batch.apply(store, binding, resume)
     }
@@ -843,7 +882,8 @@ impl DogtagSyncSource {
     /// cost is a full poll per batch, which is negligible at lab scale.
     fn do_full_poll(config: &DogtagSyncConfig, binding: &str, store: &Store) -> Result<()> {
         let mut conn = connect(&config.ldap_url, &config.tls, config.ca_cert.as_deref())?;
-        conn.simple_bind(&config.bind_dn, &config.bind_password)
+        conn.with_timeout(LDAP_OP_TIMEOUT)
+            .simple_bind(&config.bind_dn, &config.bind_password)
             .map_err(|e| SignError::Config(format!("LDAP bind: {e}")))?
             .success()
             .map_err(|e| SignError::Config(format!("LDAP bind: {e}")))?;
@@ -854,9 +894,10 @@ impl DogtagSyncSource {
 
     /// Run one timestamp-feed sync for `binding`.
     ///
-    /// The incremental path searches `(modifyTimestamp>=<cursor>)` under
-    /// the configured base and filter — cheap and universally available,
-    /// but blind to deletions, so it only ever upserts. Deletions are
+    /// The incremental path searches `modifyTimestamp` from
+    /// [`TIMESTAMP_OVERLAP_SECS`] before the cursor ([`timestamp_filter`])
+    /// under the configured base and filter — cheap and universally
+    /// available, but blind to deletions, so it only ever upserts. Deletions are
     /// instead bounded by reconciliation: when the binding has no usable
     /// timestamp cursor (never bootstrapped, a cursor-less fullpoll or
     /// legacy-import meta, or a foreign syncrepl cursor after a feed
@@ -890,15 +931,12 @@ impl DogtagSyncSource {
             return Self::reconcile_timestamp(config, binding, store, now);
         }
         let cursor_secs = cursor_secs.expect("checked above");
-        let filter = format!(
-            "(&{}(modifyTimestamp>={}))",
-            config.filter,
-            generalized_time_from_unix(cursor_secs)
-        );
+        let filter = timestamp_filter(&config.filter, cursor_secs);
         let mut attrs = DogtagSyncConfig::attrs();
         attrs.push("modifyTimestamp");
         let mut conn = connect(&config.ldap_url, &config.tls, config.ca_cert.as_deref())?;
-        conn.simple_bind(&config.bind_dn, &config.bind_password)
+        conn.with_timeout(LDAP_OP_TIMEOUT)
+            .simple_bind(&config.bind_dn, &config.bind_password)
             .map_err(|e| SignError::Config(format!("LDAP bind: {e}")))?
             .success()
             .map_err(|e| SignError::Config(format!("LDAP bind: {e}")))?;
@@ -935,9 +973,9 @@ impl DogtagSyncSource {
                 // The cursor starts at the poll-start clock: entries
                 // modified during the enumeration may or may not be in its
                 // results, so the next incremental search re-delivers them
-                // (at-least-once). This assumes the directory's clock is
-                // not behind the signer's by more than the enumeration
-                // duration.
+                // (at-least-once). The directory's clock may be behind the
+                // signer's by up to `TIMESTAMP_OVERLAP_SECS`: the search
+                // starts that far before the cursor.
                 cursor: Some(generalized_time_from_unix(poll_started)),
                 complete: meta.complete,
                 last_sync: meta.last_sync,
@@ -1020,7 +1058,8 @@ impl DogtagSyncSource {
             return Self::reconcile_changelog(config, binding, store, resume);
         };
         let mut conn = connect(&config.ldap_url, &config.tls, config.ca_cert.as_deref())?;
-        conn.simple_bind(&config.bind_dn, &config.bind_password)
+        conn.with_timeout(LDAP_OP_TIMEOUT)
+            .simple_bind(&config.bind_dn, &config.bind_password)
             .map_err(|e| SignError::Config(format!("LDAP bind: {e}")))?
             .success()
             .map_err(|e| SignError::Config(format!("LDAP bind: {e}")))?;
@@ -1047,7 +1086,7 @@ impl DogtagSyncSource {
             // outside this binding's base, which were processed as no-ops.
             apply_changelog_batch(store, binding, &ops, last.changenumber, resume)?;
             cursor = last.changenumber;
-            if batch.entries.len() < CHANGELOG_BATCH_CAP as usize {
+            if batch.caught_up() {
                 return Ok(());
             }
         }
@@ -1066,7 +1105,8 @@ impl DogtagSyncSource {
         resume: Option<&MirrorMeta>,
     ) -> Result<()> {
         let mut conn = connect(&config.ldap_url, &config.tls, config.ca_cert.as_deref())?;
-        conn.simple_bind(&config.bind_dn, &config.bind_password)
+        conn.with_timeout(LDAP_OP_TIMEOUT)
+            .simple_bind(&config.bind_dn, &config.bind_password)
             .map_err(|e| SignError::Config(format!("LDAP bind: {e}")))?
             .success()
             .map_err(|e| SignError::Config(format!("LDAP bind: {e}")))?;
@@ -1085,7 +1125,28 @@ impl DogtagSyncSource {
 /// (value-diffing upsert plus delete of absent serials) and the binding's
 /// meta records the reconciliation. Split from the LDAP exchange so
 /// reconciliation behavior is testable without a directory.
+/// Refuse a full read that carries one serial twice.
+///
+/// Two directory entries with one serial is a clone misconfiguration, and
+/// the store's (binding, serial) key keeps whichever arrived last: one
+/// `VALID` and one `REVOKED` record would be signed `good` or `revoked` by
+/// the order of a search. The incremental batches refuse this before any
+/// write; a full read does too.
+fn reject_duplicate_serials(records: &[StoredRecord]) -> Result<()> {
+    let mut serials = BTreeSet::new();
+    for record in records {
+        if !serials.insert(record.serial.as_slice()) {
+            return Err(SignError::Config(format!(
+                "duplicate certificate serial {} in source",
+                hex::encode(&record.serial)
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn apply_full_poll(store: &Store, binding: &str, records: Vec<StoredRecord>) -> Result<()> {
+    reject_duplicate_serials(&records)?;
     let now = crate::source::unix_now()?;
     let rows: Vec<MirrorRow> = records.iter().map(|r| r.to_row(None, now)).collect();
     let record_count = rows.len() as u64;
@@ -1100,6 +1161,15 @@ fn apply_full_poll(store: &Store, binding: &str, records: Vec<StoredRecord>) -> 
             last_full_poll: Some(now),
             record_count,
         },
+    )
+}
+
+/// The timestamp feed's incremental search: everything under `filter`
+/// modified from [`TIMESTAMP_OVERLAP_SECS`] before the cursor onwards.
+fn timestamp_filter(filter: &str, cursor_secs: u64) -> String {
+    format!(
+        "(&{filter}(modifyTimestamp>={}))",
+        generalized_time_from_unix(cursor_secs.saturating_sub(TIMESTAMP_OVERLAP_SECS))
     )
 }
 
@@ -1181,6 +1251,19 @@ fn entry_modify_timestamp(entry: &SearchEntry) -> Result<u64> {
 
 // ── Retro changelog feed (389 DS) ────────────────────────────────────────
 
+/// How far behind its cursor the timestamp feed searches.
+///
+/// The cursor is the newest `modifyTimestamp` seen, and a change can arrive
+/// with an older one: a replica applies a change with the stamp the
+/// originating supplier gave it, some time after that supplier made it; and
+/// after a reconciliation the cursor is the signer's clock, which the
+/// directory's may be behind. A search from the cursor itself never returns
+/// such a change. Searching this far back does, as long as the lag or the
+/// skew is shorter; what the overlap delivers again is written only if it
+/// differs. Beyond it, only a full reconciliation (`reconcile_secs`) finds
+/// the change.
+const TIMESTAMP_OVERLAP_SECS: u64 = 300;
+
 /// Base of the 389 DS retro changelog (the plugin's default suffix).
 const CHANGELOG_BASE_DN: &str = "cn=changelog";
 
@@ -1236,6 +1319,19 @@ struct ChangelogEntry {
 /// result), ascending by `changenumber`.
 struct ChangelogBatch {
     entries: Vec<ChangelogEntry>,
+    /// The search ended with sizeLimitExceeded: the directory holds more
+    /// than it returned, whichever limit stopped it — the one this reader
+    /// asked for or a lower one of the server's.
+    truncated: bool,
+}
+
+impl ChangelogBatch {
+    /// Whether this read reached the end of the changelog. The result code
+    /// says so, not the number of entries: a server limit below
+    /// [`CHANGELOG_BATCH_CAP`] ends a read early with fewer.
+    fn caught_up(&self) -> bool {
+        !self.truncated
+    }
 }
 
 /// A changelog entry's staged effect on the mirror, resolved off the wire.
@@ -1446,10 +1542,15 @@ fn dn_under_base(target_dn: &str, base_dn: &str) -> bool {
 }
 
 /// Parse the serial from a changelog target DN's first RDN
-/// (`cn=<decimal-or-hex-serial>`), reusing the certificate-entry serial
-/// parsers. A delete whose target resolves to neither a uuid nor a serial
-/// cannot identify the row to remove and is a hard error (fail-closed),
-/// not a skip.
+/// (`cn=<decimal>` or `cn=0x<hex>`), with the parser a record's `cn` goes
+/// through ([`parse_cn_serial`]). A delete whose target resolves to neither
+/// a uuid nor a serial cannot identify the row to remove and is a hard
+/// error (fail-closed), not a skip.
+///
+/// A delete entry carries nothing of the deleted entry but its DN, so any
+/// entry under the base named `cn=<number>` deletes the certificate row
+/// with that serial. Under Dogtag's certificate repository only
+/// certificate records are; a wider `base_dn` is not supported (README).
 fn serial_from_target_dn(target_dn: &str) -> Result<SerialBytes> {
     let rdn = target_dn.split(',').next().unwrap_or(target_dn);
     let value = rdn
@@ -1459,13 +1560,11 @@ fn serial_from_target_dn(target_dn: &str) -> Result<SerialBytes> {
         .ok_or_else(|| {
             SignError::Config(format!("changelog target {target_dn:?} has no cn RDN"))
         })?;
-    parse_decimal_serial(value)
-        .or_else(|| parse_hex_serial(value))
-        .ok_or_else(|| {
-            SignError::Config(format!(
-                "changelog target {target_dn:?} has no parsable serial"
-            ))
-        })
+    parse_cn_serial(value).ok_or_else(|| {
+        SignError::Config(format!(
+            "changelog target {target_dn:?} has no parsable serial"
+        ))
+    })
 }
 
 /// Resolve parsed changelog entries to mirror ops by fetching target DNs.
@@ -1560,13 +1659,14 @@ fn resolve_changelog_entries(
 }
 
 /// Check the completion of one `cn=changelog` search: success and the
-/// expected sizeLimitExceeded (rc 4, a capped read) pass; anything else
+/// expected sizeLimitExceeded (rc 4, a capped read) pass, and the answer is
+/// whether the read was capped; anything else
 /// fails the exchange classified — an absent backend
 /// ([`ChangelogFailure::Absent`]) carries its [`CHANGELOG_ABSENT`]
 /// marker so the dispatch can escalate to a plain full poll.
-fn changelog_search_completion(res: LdapResult) -> Result<()> {
+fn changelog_search_completion(res: LdapResult) -> Result<bool> {
     if res.rc == 0 || res.rc == 4 {
-        return Ok(());
+        return Ok(res.rc == 4);
     }
     match ChangelogFailure::of_result_code(res.rc) {
         ChangelogFailure::Absent => Err(SignError::Config(format!(
@@ -1596,6 +1696,7 @@ fn read_changelog(conn: &mut LdapConn, cursor: Option<&str>) -> Result<Changelog
         }
     };
     let result = conn
+        .with_timeout(LDAP_OP_TIMEOUT)
         .with_search_options(SearchOptions::new().sizelimit(CHANGELOG_BATCH_CAP))
         .search(
             CHANGELOG_BASE_DN,
@@ -1608,13 +1709,13 @@ fn read_changelog(conn: &mut LdapConn, cursor: Option<&str>) -> Result<Changelog
     // the caller continues from the batch's last changenumber; anything
     // else fails the exchange classified (a missing `cn=changelog` base
     // escalates upstream, see `changelog_search_completion`).
-    changelog_search_completion(result.1)?;
+    let truncated = changelog_search_completion(result.1)?;
     let mut entries = Vec::with_capacity(result.0.len());
     for entry in result.0 {
         entries.push(parse_changelog_entry(&SearchEntry::construct(entry))?);
     }
     entries.sort_unstable_by_key(|entry| entry.changenumber);
-    Ok(ChangelogBatch { entries })
+    Ok(ChangelogBatch { entries, truncated })
 }
 
 /// Does the changelog still retain any entry with `changenumber <= cursor`?
@@ -1624,6 +1725,7 @@ fn read_changelog(conn: &mut LdapConn, cursor: Option<&str>) -> Result<Changelog
 fn changelog_retains_history(conn: &mut LdapConn, cursor: u64) -> Result<bool> {
     let filter = format!("(&(objectclass=changelogentry)(changenumber<={cursor}))");
     let result = conn
+        .with_timeout(LDAP_OP_TIMEOUT)
         .with_search_options(SearchOptions::new().sizelimit(1))
         .search(
             CHANGELOG_BASE_DN,
@@ -1648,6 +1750,7 @@ fn read_max_changenumber(conn: &mut LdapConn) -> Result<u64> {
     let exists = |conn: &mut LdapConn, from: u64| -> Result<bool> {
         let filter = format!("(&(objectclass=changelogentry)(changenumber>={from}))");
         let result = conn
+            .with_timeout(LDAP_OP_TIMEOUT)
             .with_search_options(SearchOptions::new().sizelimit(1))
             .search(
                 CHANGELOG_BASE_DN,
@@ -1682,11 +1785,13 @@ fn read_max_changenumber(conn: &mut LdapConn) -> Result<u64> {
 }
 
 /// Re-fetch one changelog target DN (base scope) and parse it as a
-/// certificate record. `Ok(None)` — an absent target — is the delete
-/// signal for add/modify entries; a malformed live target fails the
-/// exchange (fail-closed) rather than silently deleting.
+/// certificate record. `Ok(None)` — an absent target, which only
+/// `noSuchObject` says ([`changelog_target_is_present`]) — is the delete
+/// signal for add/modify entries; a malformed or unreadable live target
+/// fails the exchange (fail-closed) rather than silently deleting.
 fn fetch_target_entry(conn: &mut LdapConn, target_dn: &str) -> Result<Option<StoredRecord>> {
     let result = conn
+        .with_timeout(LDAP_OP_TIMEOUT)
         .search(
             target_dn,
             Scope::Base,
@@ -1694,16 +1799,32 @@ fn fetch_target_entry(conn: &mut LdapConn, target_dn: &str) -> Result<Option<Sto
             DogtagSyncConfig::attrs(),
         )
         .map_err(|e| SignError::Config(format!("LDAP target fetch: {e}")))?;
-    let res = result.1;
+    if !changelog_target_is_present(&result.1, result.0.len())? {
+        return Ok(None);
+    }
+    match result.0.into_iter().next() {
+        Some(entry) => parse_cert_entry(&SearchEntry::construct(entry)),
+        None => Ok(None),
+    }
+}
+
+/// Read the result of a base-scope search for a changelog target: is the
+/// entry there?
+///
+/// `noSuchObject` is the only answer that says it is gone. Success with no
+/// entry is not: the base exists, or the result would be `noSuchObject`,
+/// and `(objectclass=*)` matches every entry, so what is missing is this
+/// bind's right to read it. That fails the exchange (the feed falls back to
+/// a reconciliation); it is never taken for a deletion.
+fn changelog_target_is_present(res: &LdapResult, entries: usize) -> Result<bool> {
     match res.rc {
-        0 => match result.0.into_iter().next() {
-            Some(entry) => parse_cert_entry(&SearchEntry::construct(entry)),
-            // A base-scope hit returns its entry; zero entries with rc 0
-            // is treated as absent rather than trusted as a live target.
-            None => Ok(None),
-        },
-        // noSuchObject: the target is gone.
-        32 => Ok(None),
+        0 if entries > 0 => Ok(true),
+        0 => Err(SignError::Config(
+            "LDAP target fetch: the directory returned no entry and no error for a changelog \
+             target; the entry exists and this bind may not read it"
+                .into(),
+        )),
+        32 => Ok(false),
         _ => Err(SignError::Config(format!("LDAP target fetch: {res}"))),
     }
 }
@@ -1731,6 +1852,7 @@ fn search_certificates(
         Box::new(PagedResults::new(SEARCH_PAGE_SIZE)),
     ];
     let mut search = conn
+        .with_timeout(LDAP_OP_TIMEOUT)
         .streaming_search_with(adapters, base, Scope::Subtree, filter, attrs)
         .map_err(|e| SignError::Config(format!("LDAP search: {e}")))?;
     let mut entries = Vec::new();
@@ -1879,6 +2001,7 @@ fn apply_changelog_reconciliation(
     max_changenumber: u64,
     resume: Option<&MirrorMeta>,
 ) -> Result<()> {
+    reject_duplicate_serials(&records)?;
     degrade_changelog_position(store, binding, resume)?;
     let now = crate::source::unix_now()?;
     let rows: Vec<MirrorRow> = records.iter().map(|r| r.to_row(None, now)).collect();
@@ -2007,23 +2130,24 @@ impl RevocationSource for DogtagSyncSource {
     }
 }
 
-/// True when the root DSE names the server as a 389 Directory Server. A
-/// server that will not say is not treated as one.
-fn server_is_389ds(conn: &mut LdapConn) -> bool {
-    let Ok(result) = conn.search("", Scope::Base, "(objectClass=*)", vec!["vendorName"]) else {
-        return false;
-    };
-    let Ok((entries, _)) = result.success() else {
-        return false;
-    };
-    entries.into_iter().any(|entry| {
+/// Whether the root DSE names the server as a 389 Directory Server.
+///
+/// A server that answers without saying so — no `vendorName`, a root DSE
+/// the bind may not read, a result code other than success — is not one. A
+/// connection that fails is an error: nothing is known about the server.
+fn server_is_389ds(conn: &mut LdapConn) -> Result<bool> {
+    let ldap3::SearchResult(entries, _) = conn
+        .with_timeout(LDAP_OP_TIMEOUT)
+        .search("", Scope::Base, "(objectClass=*)", vec!["vendorName"])
+        .map_err(|e| SignError::Config(format!("LDAP root DSE read: {e}")))?;
+    Ok(entries.into_iter().any(|entry| {
         SearchEntry::construct(entry)
             .attrs
             .iter()
             .any(|(name, values)| {
                 name.eq_ignore_ascii_case("vendorName") && values.iter().any(|v| v.contains("389"))
             })
-    })
+    }))
 }
 
 // ── Entry parsing ────────────────────────────────────────────────────────
@@ -2044,13 +2168,7 @@ fn parse_cert_entry(entry: &SearchEntry) -> Result<Option<StoredRecord>> {
             })
     };
     let serial = attr("cn")
-        .and_then(|s| {
-            if s.starts_with("0x") || s.starts_with("0X") {
-                parse_hex_serial(s)
-            } else {
-                parse_decimal_serial(s)
-            }
-        })
+        .and_then(parse_cn_serial)
         .or_else(|| attr("serialno").and_then(parse_serialno))
         .ok_or_else(|| SignError::Config("missing or invalid certificate serial".into()))?;
     let status =
@@ -2200,21 +2318,38 @@ fn generalized_time_from_unix(secs: u64) -> String {
     format!("{year:04}{month:02}{day:02}{hour:02}{minute:02}{second:02}Z")
 }
 
-/// Parse a `serialno` value: `0x` hex, or a decimal. Dogtag writes the
-/// decimal with a two-digit length in front (`0242` is 42, `1012345678901`
-/// is 2345678901); a value whose first two digits give the length of the
-/// rest is read that way, so the prefix never becomes part of the serial.
+/// Parse a `cn` that names a certificate: a decimal, or hex with a `0x`
+/// prefix. The one reading for a record's `cn` and for the `cn` of a
+/// changelog target DN, so a deletion finds the row its record was stored
+/// under. Bare hex digits are not a serial: `10` would be two numbers.
+fn parse_cn_serial(s: &str) -> Option<SerialBytes> {
+    if s.starts_with("0x") || s.starts_with("0X") {
+        parse_hex_serial(s)
+    } else {
+        parse_decimal_serial(s)
+    }
+}
+
+/// Parse a `serialno` value: `0x` hex, or the form Dogtag's
+/// `BigIntegerMapper` writes, the decimal with its own length in two
+/// digits in front (`0242` is 42, `101234567890` is 1234567890).
+///
+/// Nothing else is read. A plain decimal cannot be accepted beside the
+/// prefixed form: `101234567890` is a valid value of both and names two
+/// different certificates, and the status would go to one of them.
 fn parse_serialno(s: &str) -> Option<SerialBytes> {
     if s.starts_with("0x") || s.starts_with("0X") {
         return parse_hex_serial(s);
     }
     if s.len() > 2 && s.is_char_boundary(2) {
         let (prefix, rest) = s.split_at(2);
-        if prefix.parse::<usize>().ok() == Some(rest.len()) {
+        if prefix.bytes().all(|b| b.is_ascii_digit())
+            && prefix.parse::<usize>().ok() == Some(rest.len())
+        {
             return parse_decimal_serial(rest);
         }
     }
-    parse_decimal_serial(s)
+    None
 }
 
 /// Parse a hex serial like `0x2a` or `2a` into bytes.
@@ -2652,6 +2787,49 @@ mod tests {
     }
 
     #[test]
+    fn a_full_read_with_one_serial_twice_is_refused_before_any_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_store(dir.path());
+        apply_full_poll(
+            &store,
+            "ca",
+            vec![stored_record(&[0x01], Some((55, Some(1))), false, None)],
+        )
+        .unwrap();
+        let before = (
+            store.snapshot_rows("ca").unwrap(),
+            store.get_meta("ca").unwrap(),
+        );
+
+        // Two records, one serial, one revoked and one not: which the
+        // mirror kept depended on the order the directory returned them in.
+        let twice = || {
+            vec![
+                stored_record(&[0x01], Some((55, Some(1))), false, None),
+                stored_record(&[0x02], None, false, None),
+                stored_record(&[0x01], None, false, None),
+            ]
+        };
+        let refused = apply_full_poll(&store, "ca", twice()).unwrap_err();
+        assert!(
+            refused
+                .to_string()
+                .contains("duplicate certificate serial 01"),
+            "{refused}"
+        );
+        let refused = apply_changelog_reconciliation(&store, "ca", twice(), 7, before.1.as_ref())
+            .unwrap_err();
+        assert!(refused.to_string().contains("duplicate"), "{refused}");
+        assert_eq!(
+            (
+                store.snapshot_rows("ca").unwrap(),
+                store.get_meta("ca").unwrap()
+            ),
+            before
+        );
+    }
+
+    #[test]
     fn full_poll_replaces_population() {
         let dir = tempfile::tempdir().unwrap();
         let store = open_store(dir.path());
@@ -2790,6 +2968,75 @@ mod tests {
         );
         let meta = store.get_meta("ca").unwrap().unwrap();
         assert_eq!(meta.cursor, Some("syncrepl:01".to_string()));
+    }
+
+    #[test]
+    fn an_incremental_exchange_without_a_present_phase_never_prunes_by_absence() {
+        use ldap3::controls::EntryState;
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_store(dir.path());
+        let record = |n: u8| stored_record(&[n], None, false, None);
+        let revoked = stored_record(&[2], Some((1_700_000_000, Some(1))), false, None);
+
+        // The population: 1 good, 2 revoked, 3 good.
+        let mut batch = SyncBatch::new(1_000);
+        batch.rebuild = true;
+        for (uuid, rec) in [(1, record(1)), (2, revoked), (3, record(3))] {
+            batch
+                .apply_entry(sync_state(EntryState::Add, [uuid; 16]), Some(rec))
+                .unwrap();
+        }
+        batch.finish(Some(vec![1]), false);
+        batch.settle_absent(false).unwrap();
+        batch.apply(&store, "ca", None).unwrap();
+        assert_eq!(store.snapshot_rows("ca").unwrap().len(), 3);
+
+        // An incremental exchange: one entry changed, nothing named present,
+        // refreshDeletes FALSE.
+        let incremental = || {
+            let mut batch = SyncBatch::new(2_000);
+            batch.cookie = Some(vec![1]);
+            batch
+                .apply_entry(sync_state(EntryState::Modify, [3; 16]), Some(record(3)))
+                .unwrap();
+            batch.finish(Some(vec![2]), false);
+            batch
+        };
+
+        // From a server that is not known to be a 389 DS it is not applied:
+        // the exchange asks for an initial refresh instead, which rebuilds
+        // the population whatever the server meant.
+        let mut batch = incremental();
+        let refused = batch.settle_absent(false).unwrap_err();
+        assert!(
+            matches!(&refused, SignError::Config(m) if m == SYNC_REFRESH_REQUIRED),
+            "{refused}"
+        );
+        assert_eq!(store.snapshot_rows("ca").unwrap().len(), 3);
+        assert_eq!(
+            store.get_meta("ca").unwrap().unwrap().cursor,
+            Some("syncrepl:01".to_string())
+        );
+
+        // From a 389 DS it is changes only: the revoked certificate the
+        // server did not mention is still there.
+        let mut batch = incremental();
+        batch.settle_absent(true).unwrap();
+        batch.apply(&store, "ca", None).unwrap();
+        let rows = store.snapshot_rows("ca").unwrap();
+        assert_eq!(rows.len(), 3);
+        assert!(matches!(rows[1].status, MirrorStatus::Revoked { .. }));
+
+        // A present phase is the one thing that prunes by absence.
+        let mut batch = SyncBatch::new(3_000);
+        batch.cookie = Some(vec![2]);
+        batch
+            .apply_entry(sync_state(EntryState::Present, [1; 16]), None)
+            .unwrap();
+        batch.finish(Some(vec![3]), false);
+        batch.settle_absent(false).unwrap();
+        batch.apply(&store, "ca", None).unwrap();
+        assert_eq!(store.snapshot_rows("ca").unwrap().len(), 1);
     }
 
     #[test]
@@ -3210,6 +3457,55 @@ mod tests {
     }
 
     #[test]
+    fn a_directory_that_stops_answering_fails_the_sync() {
+        // Accepts the connection, reads the bind and never answers.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let held: Vec<_> = listener.incoming().flatten().collect();
+            drop(held);
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(open_store(dir.path()));
+        let mut config = test_config(&dir.path().join("cookie"));
+        config.ldap_url = format!("ldap://127.0.0.1:{port}");
+        let (done, outcome) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done.send(DogtagSyncSource::do_full_poll(&config, "ca", &store));
+        });
+        let outcome = outcome
+            .recv_timeout(LDAP_OP_TIMEOUT + std::time::Duration::from_secs(10))
+            .expect("the sync is still waiting for the directory");
+        let refused = outcome.unwrap_err().to_string();
+        assert!(refused.contains("LDAP bind"), "{refused}");
+    }
+
+    #[test]
+    fn timestamp_search_reaches_back_past_the_cursor() {
+        // The cursor is the newest modifyTimestamp seen. A revocation made
+        // on another supplier ten seconds before it, and replicated after
+        // the sync that set it, carries the older stamp: the search must
+        // still return it.
+        let cursor = unix_from_generalized_time("20261222203000Z").unwrap();
+        let late_arrival = "20261222202950Z";
+        let filter = timestamp_filter("(objectClass=certificateRecord)", cursor);
+        let from = filter
+            .split("modifyTimestamp>=")
+            .nth(1)
+            .and_then(|rest| rest.strip_suffix("))"))
+            .unwrap();
+        // GeneralizedTime of one length in UTC orders as text.
+        assert!(from <= late_arrival, "search starts at {from}");
+        assert_eq!(
+            unix_from_generalized_time(from).unwrap(),
+            cursor - TIMESTAMP_OVERLAP_SECS
+        );
+        assert!(filter.starts_with("(&(objectClass=certificateRecord)(modifyTimestamp>="));
+        // Never before the epoch.
+        assert!(timestamp_filter("(a=b)", 5).contains("19700101000000Z"));
+    }
+
+    #[test]
     fn timestamp_feed_applies_no_deletes() {
         let dir = tempfile::tempdir().unwrap();
         let store = open_store(dir.path());
@@ -3469,6 +3765,101 @@ mod tests {
             ChangelogFallback::Reconcile,
             "a detected gap is the reconciliation trigger, not base-absence"
         );
+    }
+
+    #[test]
+    fn a_target_the_bind_cannot_read_is_not_a_deleted_one() {
+        // noSuchObject: the entry is gone, which for an add or modify means
+        // the certificate was deleted since.
+        assert!(!changelog_target_is_present(&ldap_completion(32), 0).unwrap());
+        assert!(changelog_target_is_present(&ldap_completion(0), 1).unwrap());
+        // Success with no entry: the base exists (or the search would have
+        // said noSuchObject) and `(objectclass=*)` matches anything, so the
+        // entry is there and this bind may not read it. Deleting the row
+        // would take a revoked certificate out of the mirror on an access
+        // rule.
+        let hidden = changelog_target_is_present(&ldap_completion(0), 0).unwrap_err();
+        assert!(hidden.to_string().contains("may not read"), "{hidden}");
+        assert!(changelog_target_is_present(&ldap_completion(50), 0).is_err());
+    }
+
+    #[test]
+    fn a_serial_is_read_one_way_wherever_it_is_written() {
+        // `serialno` as Dogtag writes it: two digits of length, then the
+        // decimal. Twelve digits that start with "10" are that form and
+        // nothing else; read as a plain decimal they would be a different
+        // certificate.
+        assert_eq!(parse_serialno("0242"), Some(vec![42]));
+        assert_eq!(
+            parse_serialno("101234567890"),
+            parse_decimal_serial("1234567890")
+        );
+        assert_eq!(parse_serialno("0x2a"), Some(vec![0x2a]));
+        // A value that is not in that form is no serial: there is no second
+        // reading to fall back on that the first could not also have been.
+        for not_prefixed in ["42", "1234", "0342", "02", "", "02 5", "024x"] {
+            assert_eq!(parse_serialno(not_prefixed), None, "{not_prefixed:?}");
+        }
+
+        // `cn`, in a record and in a changelog target DN: decimal, or hex
+        // with `0x`. Bare hex digits are not a serial in either place.
+        let entry = |cn: &str| SearchEntry {
+            dn: format!("cn={cn},{TEST_BASE_DN}"),
+            attrs: [
+                ("cn".to_string(), vec![cn.to_string()]),
+                ("certStatus".to_string(), vec!["VALID".to_string()]),
+            ]
+            .into(),
+            bin_attrs: Default::default(),
+        };
+        for (cn, serial) in [
+            ("42", vec![42u8]),
+            ("0x2a", vec![0x2a]),
+            ("0X2A", vec![0x2a]),
+        ] {
+            assert_eq!(
+                parse_cert_entry(&entry(cn)).unwrap().unwrap().serial,
+                serial
+            );
+            assert_eq!(
+                serial_from_target_dn(&format!("cn={cn},{TEST_BASE_DN}")).unwrap(),
+                serial
+            );
+        }
+        assert!(parse_cert_entry(&entry("2a")).is_err());
+        assert!(serial_from_target_dn(&format!("cn=2a,{TEST_BASE_DN}")).is_err());
+    }
+
+    #[test]
+    fn a_read_cut_short_by_the_server_is_not_caught_up() {
+        let entry = |n| {
+            parsed_changelog_entry(
+                n,
+                "modify",
+                "cn=1,ou=certificateRepository,ou=ca,o=test",
+                None,
+                "20010909014650Z",
+            )
+        };
+        // 389 DS stops a non-root search at 2,000 entries, under the 5,000
+        // this reader asks for. The rest of the backlog is still there.
+        let batch = ChangelogBatch {
+            entries: (1..=2000).map(entry).collect(),
+            truncated: true,
+        };
+        assert!(!batch.caught_up());
+        // The same entries with a clean result are the whole log, and so is
+        // a full batch that happened to end the log.
+        let batch = ChangelogBatch {
+            entries: (1..=2000).map(entry).collect(),
+            truncated: false,
+        };
+        assert!(batch.caught_up());
+        let batch = ChangelogBatch {
+            entries: (1..=CHANGELOG_BATCH_CAP as u64).map(entry).collect(),
+            truncated: false,
+        };
+        assert!(batch.caught_up());
     }
 
     #[test]
@@ -3834,8 +4225,8 @@ mod tests {
         assert!(matches!(&ops[0], ChangelogOp::DeleteUuid(uuid) if uuid == "uuid-b"));
 
         // Without targetuniqueid, the serial comes from the target DN's
-        // RDN (`cn=<decimal-or-hex-serial>`) — parse_cert_entry's serial
-        // parsers.
+        // RDN (`cn=<decimal>` or `cn=0x<hex>`) — parse_cert_entry's serial
+        // parser.
         let delete = parsed_changelog_entry(
             21,
             "delete",

@@ -97,20 +97,43 @@ fn signed_crl(issuer_key: &SigningKey, issuer_der: &[u8], now: u64, count: u16) 
     .unwrap()
 }
 
+/// Ports this process has given to a node. A port asked of the kernel and
+/// given back is free, not reserved: the next one asked for is the same one
+/// about once in ten thousand times, and two nodes told to listen on one
+/// port are one node — the second exits at `bind`, and everything the test
+/// asks of it is answered by the first.
+static PORTS_GIVEN: std::sync::Mutex<std::collections::BTreeSet<(bool, u16)>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// A loopback port that is free now and that no node of this process has
+/// been given.
+fn free_port(tcp: bool) -> u16 {
+    loop {
+        let port = if tcp {
+            TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port()
+        } else {
+            UdpSocket::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port()
+        };
+        if PORTS_GIVEN.lock().unwrap().insert((tcp, port)) {
+            return port;
+        }
+    }
+}
+
 fn free_tcp_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    free_port(true)
 }
 
 fn free_udp_port() -> u16 {
-    UdpSocket::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    free_port(false)
 }
 
 /// What every node of the fleet shares: the CA, the pinned seal pair, the
@@ -332,6 +355,20 @@ impl Host {
     }
 
     fn start(&mut self) {
+        if let Err(why) = self.try_start() {
+            panic!("{why}");
+        }
+    }
+
+    /// Start the node and wait until *it* answers on its port.
+    ///
+    /// That the port accepts a connection does not say who accepted it. A
+    /// node whose port is taken exits at `bind`; if what holds the port is
+    /// another node of the fleet, every later request "to this node" would
+    /// be answered by that one — with its epoch, under its operator — while
+    /// this node's files stay as they were. So the node is asked its name.
+    fn try_start(&mut self) -> Result<(), String> {
+        let name = self.dir.file_name().unwrap().to_str().unwrap().to_string();
         let mut child = self
             .command()
             .args(["serve", "--config", "hoike.toml"])
@@ -339,12 +376,15 @@ impl Host {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
+        let exited = |child: &mut Child, status: std::process::ExitStatus| {
+            let mut err = String::new();
+            let _ = child.stderr.take().unwrap().read_to_string(&mut err);
+            format!("node '{name}' exited before listening: {status}\n{err}")
+        };
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             if let Some(status) = child.try_wait().unwrap() {
-                let mut err = String::new();
-                let _ = child.stderr.take().unwrap().read_to_string(&mut err);
-                panic!("node exited before listening: {status}\n{err}");
+                return Err(exited(&mut child, status));
             }
             if TcpStream::connect_timeout(
                 &SocketAddr::from(([127, 0, 0, 1], self.port)),
@@ -354,10 +394,40 @@ impl Host {
             {
                 break;
             }
-            assert!(Instant::now() < deadline, "node did not start listening");
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("node '{name}' did not start listening"));
+            }
             std::thread::sleep(Duration::from_millis(100));
         }
+        let token = self.login();
+        let (status, config) = self.admin("GET", "/config", Some(&token), "");
+        let answering = config["gossip"]["node_name"].as_str().unwrap_or_default();
+        if status != 200 || answering != name {
+            // This node, if it lost the port, is exiting or has exited.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let ended = loop {
+                match child.try_wait().unwrap() {
+                    Some(status) => break exited(&mut child, status),
+                    None if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(50))
+                    }
+                    None => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break format!("node '{name}' was still running");
+                    }
+                }
+            };
+            return Err(format!(
+                "port {} is answered by node '{answering}' (status {status}), not by \
+                 '{name}': {ended}",
+                self.port
+            ));
+        }
         self.child = Some(child);
+        Ok(())
     }
 
     fn admin(
@@ -559,4 +629,33 @@ fn a_revocation_reaches_the_fleet_as_a_delta() {
         .unwrap();
     assert!(out.status.success(), "{out:?}");
     assert_eq!(fs::read(&rebuilt).unwrap(), second);
+}
+
+/// The harness, not the product: a node is started only when it is the one
+/// answering on its port.
+///
+/// Two nodes were once given the same port (each port was asked of the
+/// kernel and given back, one after the other). The serving node exited at
+/// `bind`, the signer answered for it, and `a_revocation_reaches_the_fleet_
+/// as_a_delta` found "the edge" at epoch 2 a few milliseconds after the
+/// signer, with generation 1 in its bundle file.
+#[test]
+fn a_node_is_not_taken_for_the_one_that_answers_on_its_port() {
+    let mut fleet = Fleet::new();
+    let ports: std::collections::BTreeSet<u16> = fleet.http.iter().copied().collect();
+    assert_eq!(ports.len(), NAMES.len(), "every node has its own port");
+
+    let mut signer = fleet.node(0, false);
+    signer.start();
+    fleet.http[1] = fleet.http[0];
+    let mut edge = fleet.node(1, true);
+    edge.import(&signer.bundle());
+    let refused = edge
+        .try_start()
+        .expect_err("the edge cannot listen where the signer does");
+    assert!(
+        refused.contains("Address already in use") || refused.contains("answered by node 'signer'"),
+        "{refused}"
+    );
+    assert!(edge.child.is_none());
 }

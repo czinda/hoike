@@ -714,3 +714,88 @@ fn a_running_responder_follows_a_delta_file() {
     assert_eq!(std::fs::read(destination(&config, "a")).unwrap(), two);
     assert!(responder.follow_delta_files().is_empty());
 }
+
+/// A delta that arrives before the generation it applies to is not for this
+/// node yet. When that generation is installed, the same file is.
+#[test]
+fn a_delta_that_came_before_its_base_is_applied_when_the_base_arrives() {
+    use hoike_core::{DeltaMismatch, DeltaOutcome};
+    let fixture = Fixture::new();
+    let config = fixture.config("[[ca]]\nlabel = 'a'\n");
+    fixture.init_state(&config);
+    let one = fixture.trusted("p", 1, None, IKH_A);
+    let two = fixture.trusted("p", 2, None, IKH_A);
+    let three = fixture.trusted("p", 3, None, IKH_A);
+    fixture.install(&config, "a", &one).unwrap();
+    let guard = Arc::new(StateDirectoryLock::acquire(&config.storage.state_db).unwrap());
+    let responder = ResponderState::load(config.clone(), guard).unwrap();
+    let epoch = || responder.bundle_scopes()[0].epoch;
+
+    let delta = ahu::build_delta(
+        &Bundle::from_bytes(&two).unwrap(),
+        &Bundle::from_bytes(&three).unwrap(),
+        |_| Ok(Vec::new()),
+    )
+    .unwrap();
+    std::fs::write(config.delta_destination("a").unwrap(), &delta).unwrap();
+    let results = responder.follow_delta_files();
+    assert!(matches!(
+        results[0].outcome,
+        Ok(DeltaOutcome::NotApplicable(DeltaMismatch::OtherBase))
+    ));
+    assert!(responder.follow_delta_files().is_empty());
+
+    // Its base arrives, as a full bundle.
+    responder.install("a", &two).unwrap();
+    assert_eq!(epoch(), 2);
+    let results = responder.follow_delta_files();
+    assert_eq!(results.len(), 1, "the file is looked at again");
+    assert!(
+        matches!(results[0].outcome, Ok(DeltaOutcome::Installed(_))),
+        "{:?}",
+        results[0].outcome
+    );
+    assert_eq!(epoch(), 3);
+    // And then left alone: it produces what the node holds.
+    let results = responder.follow_delta_files();
+    assert!(
+        results.is_empty()
+            || matches!(
+                results[0].outcome,
+                Ok(DeltaOutcome::NotApplicable(DeltaMismatch::AlreadyHeld))
+            )
+    );
+    assert!(responder.follow_delta_files().is_empty());
+}
+
+/// An installation across a gap in a chain is reported when it is
+/// committed, once: the node reloading what it installed is not a second.
+#[test]
+fn an_installation_across_a_gap_is_counted_once() {
+    let fixture = Fixture::new();
+    let config = fixture.config("[[ca]]\nlabel = 'a'\n");
+    fixture.init_state(&config);
+    let producer = "gap-installing-signer";
+    let digest =
+        |bytes: &[u8]| ahu::manifest_digest(&Bundle::from_bytes(bytes).unwrap().manifest_bytes);
+    let one = fixture.trusted(producer, 1, None, IKH_A);
+    let two = fixture.trusted(producer, 2, Some(digest(&one)), IKH_A);
+    let three = fixture.trusted(producer, 3, Some(digest(&two)), IKH_A);
+    let counted = || {
+        hoike_core::chain_skips()
+            .get(producer)
+            .copied()
+            .unwrap_or(0)
+    };
+    fixture.install(&config, "a", &one).unwrap();
+    let guard = Arc::new(StateDirectoryLock::acquire(&config.storage.state_db).unwrap());
+    let responder = ResponderState::load(config.clone(), guard).unwrap();
+    assert_eq!(counted(), 0);
+
+    responder.install("a", &three).unwrap();
+    assert_eq!(responder.bundle_scopes()[0].epoch, 3);
+    assert_eq!(counted(), 1);
+    responder.reload().unwrap();
+    responder.install("a", &three).unwrap();
+    assert_eq!(counted(), 1);
+}

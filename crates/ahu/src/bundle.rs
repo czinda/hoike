@@ -155,12 +155,12 @@ impl Bundle {
 }
 
 /// Builder for constructing ahu bundles.
-pub struct BundleBuilder {
+pub struct BundleBuilder<'a> {
     pub manifest: Manifest,
-    entries: Vec<(IndexRecord, Vec<u8>)>,
+    entries: Vec<(IndexRecord, std::borrow::Cow<'a, [u8]>)>,
 }
 
-impl BundleBuilder {
+impl<'a> BundleBuilder<'a> {
     pub fn new(manifest: Manifest) -> Self {
         BundleBuilder {
             manifest,
@@ -188,7 +188,7 @@ impl BundleBuilder {
                 flags: crate::index::IndexFlags::empty(),
                 discriminator,
             },
-            response_der,
+            response_der.into(),
         ));
     }
 
@@ -223,7 +223,7 @@ impl BundleBuilder {
                 flags,
                 discriminator,
             },
-            response_der.clone(),
+            response_der.clone().into(),
         ));
         self.entries.push((
             IndexRecord {
@@ -233,7 +233,7 @@ impl BundleBuilder {
                 flags,
                 discriminator,
             },
-            response_der,
+            response_der.into(),
         ));
     }
 
@@ -257,7 +257,31 @@ impl BundleBuilder {
                 flags,
                 discriminator,
             },
-            payload,
+            payload.into(),
+        ));
+    }
+
+    /// [`add_record`](Self::add_record) without a copy of the payload: the
+    /// builder reads it where it is when the bundle is built. For rebuilding
+    /// a bundle from the records of others, where a copy per record would
+    /// let an index of many records over one payload ask for that payload
+    /// many times over.
+    pub fn add_record_borrowed(
+        &mut self,
+        entry_key: [u8; 32],
+        discriminator: u16,
+        flags: crate::index::IndexFlags,
+        payload: &'a [u8],
+    ) {
+        self.entries.push((
+            IndexRecord {
+                entry_key,
+                data_offset: 0,
+                data_length: payload.len() as u32,
+                flags,
+                discriminator,
+            },
+            payload.into(),
         ));
     }
 
@@ -272,7 +296,7 @@ impl BundleBuilder {
                 flags: crate::index::IndexFlags::TOMBSTONE,
                 discriminator,
             },
-            Vec::new(),
+            Vec::new().into(),
         ));
     }
 
@@ -307,6 +331,10 @@ impl BundleBuilder {
         let mut index_records = Vec::with_capacity(self.entries.len());
         let mut payload_offsets: std::collections::HashMap<[u8; 32], (u64, u32)> =
             std::collections::HashMap::new();
+        // The digest of a borrowed payload, by where it is: records that
+        // share one range of another bundle are hashed once, not once each.
+        let mut borrowed_digests: std::collections::HashMap<(usize, usize), [u8; 32]> =
+            std::collections::HashMap::new();
 
         for (mut record, payload) in self.entries {
             if record.is_tombstone() {
@@ -317,7 +345,12 @@ impl BundleBuilder {
             }
 
             if record.is_alias() {
-                let digest: [u8; 32] = Sha256::digest(&payload).into();
+                let digest: [u8; 32] = match &payload {
+                    std::borrow::Cow::Borrowed(bytes) => *borrowed_digests
+                        .entry((bytes.as_ptr() as usize, bytes.len()))
+                        .or_insert_with(|| Sha256::digest(bytes).into()),
+                    std::borrow::Cow::Owned(bytes) => Sha256::digest(bytes).into(),
+                };
                 if let Some(&(offset, len)) = payload_offsets.get(&digest) {
                     record.data_offset = offset;
                     record.data_length = len;

@@ -985,10 +985,14 @@ type = "demo"
 /// and thus not visible across the crate boundary). The CRL is signed by the
 /// independently configured synthetic issuer and remains currently valid.
 fn build_round_trip_crl_der() -> (Vec<u8>, Vec<u8>) {
+    build_crl_der_under(&hoike_sign::demo_ecdsa_p256_key())
+}
+
+/// [`build_round_trip_crl_der`] for an issuer with `key`.
+fn build_crl_der_under(key: &p256::ecdsa::SigningKey) -> (Vec<u8>, Vec<u8>) {
     use der::Decode;
     use p256::ecdsa::signature::Signer;
-    let key = hoike_sign::demo_ecdsa_p256_key();
-    let cert_der = hoike_sign::generate_seal_cert(&key).unwrap();
+    let cert_der = hoike_sign::generate_seal_cert(key).unwrap();
     let cert = x509_cert::Certificate::from_der(&cert_der).unwrap();
     use der::asn1::{BitString, UtcTime};
     use spki::AlgorithmIdentifierOwned;
@@ -1230,6 +1234,190 @@ type = "demo"
         unauth.status(),
         200,
         "unauthenticated sign must be rejected"
+    );
+}
+
+/// One CA's source failing does not cost the others their generation: a
+/// pass over every CA publishes — reloads and announces — what it signed,
+/// and says which CA it could not sign.
+#[tokio::test]
+async fn a_pass_publishes_the_cas_it_signed_when_another_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let crl_path = dir.path().join("test.crl");
+    use base64::Engine;
+    use der::Decode;
+    use p256::pkcs8::EncodePrivateKey;
+    let (crl_der, cert_der) = build_round_trip_crl_der();
+    std::fs::write(&crl_path, crl_der).unwrap();
+    std::fs::write(dir.path().join("issuer.der"), &cert_der).unwrap();
+    let cert = x509_cert::Certificate::from_der(&cert_der).unwrap();
+    let issuer_name = base64::engine::general_purpose::STANDARD
+        .encode(cert.tbs_certificate.subject.to_der().unwrap());
+    let issuer_key = base64::engine::general_purpose::STANDARD.encode(
+        cert.tbs_certificate
+            .subject_public_key_info
+            .subject_public_key
+            .raw_bytes(),
+    );
+    let bundle_path = dir.path().join("round-trip-test.ahu");
+    // Persist distinct seal material so every signing pass uses the same pin.
+    let seal_key = p256::ecdsa::SigningKey::from_bytes((&[7u8; 32]).into()).unwrap();
+    let seal_cert = synthetic_issued_certificate(&seal_key, &seal_key, false);
+    std::fs::write(
+        dir.path().join("seal-key.der"),
+        seal_key.to_pkcs8_der().unwrap().as_bytes(),
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("seal-signer.der"), seal_cert).unwrap();
+
+    // A second CA, whose CRL will go missing.
+    let other = p256::ecdsa::SigningKey::from_bytes((&[9u8; 32]).into()).unwrap();
+    let (other_crl, other_cert_der) = build_crl_der_under(&other);
+    std::fs::write(dir.path().join("absent.crl"), other_crl).unwrap();
+    std::fs::write(dir.path().join("other-issuer.der"), &other_cert_der).unwrap();
+    let other_cert = x509_cert::Certificate::from_der(&other_cert_der).unwrap();
+    let other_name = base64::engine::general_purpose::STANDARD
+        .encode(other_cert.tbs_certificate.subject.to_der().unwrap());
+    let other_key = base64::engine::general_purpose::STANDARD.encode(
+        other_cert
+            .tbs_certificate
+            .subject_public_key_info
+            .subject_public_key
+            .raw_bytes(),
+    );
+
+    // `password_hash` below is a bcrypt hash of "test-password" (cost 4) — a
+    // synthetic, test-only credential, never a real secret.
+    let config_toml = format!(
+        r#"
+[server]
+mode = "combined"
+listen = "127.0.0.1:0"
+
+[server.admin]
+session_ttl_secs = 3600
+
+[[server.admin.operators]]
+name = "op"
+password_hash = "$2y$04$DM3Fnh2MyUkSAP1Q5Rk4/eyX2w.VlF4vWTGcTvhex.StxDFv7HzWq"
+role = "operator"
+
+[storage]
+bundle_dir = "{dir}"
+state_db = "{dir}/state"
+seal_signer_pins = ["{dir}/seal-signer.der"]
+
+[[ca]]
+label = "round-trip-test"
+issuer_name_der_b64 = "{issuer_name}"
+issuer_key_bytes_b64 = "{issuer_key}"
+bundle_file = "{bundle}"
+seal_key = "{dir}/seal-key.der"
+seal_cert = "{dir}/seal-signer.der"
+
+[ca.source]
+type = "crl"
+path = "{crl}"
+issuer_cert = "{dir}/issuer.der"
+
+[ca.signing_key]
+type = "demo"
+
+[[ca]]
+label = "broken"
+issuer_name_der_b64 = "{other_name}"
+issuer_key_bytes_b64 = "{other_key}"
+seal_key = "{dir}/seal-key.der"
+seal_cert = "{dir}/seal-signer.der"
+
+[ca.source]
+type = "crl"
+path = "{dir}/absent.crl"
+issuer_cert = "{dir}/other-issuer.der"
+
+[ca.signing_key]
+type = "demo"
+"#,
+        dir = dir.path().display(),
+        bundle = bundle_path.display(),
+        crl = crl_path.display(),
+    );
+    let config_path = dir.path().join("hoike.toml");
+    std::fs::write(&config_path, &config_toml).unwrap();
+
+    let config = hoike_core::Config::from_file(&config_path).unwrap();
+    init_state(&config);
+    let sources = hoike_sign::create_persistent_sources(&config).unwrap();
+    // Both CAs have a first generation; then one CA's source goes away.
+    let absent = dir.path().join("absent.crl");
+    assert_eq!(
+        hoike_sign::sign_and_write_all(&config, &sources)
+            .unwrap()
+            .len(),
+        2
+    );
+    std::fs::remove_file(&absent).unwrap();
+    let state = load(&config);
+    let ctx = hoike_server::SignerContext::new(sources);
+    let app_state = hoike_server::AppState::new(state, config)
+        .unwrap()
+        .with_signer_context(ctx);
+    let responder = app_state.responder.clone();
+    let app = hoike_server::build_router(app_state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let client = reqwest::Client::new();
+    let login = client
+        .post(format!("http://127.0.0.1:{port}/api/admin/session"))
+        .header("Content-Type", "application/json")
+        .body(r#"{"name":"op","password":"test-password"}"#)
+        .send()
+        .await
+        .unwrap();
+    let login: serde_json::Value = serde_json::from_str(&login.text().await.unwrap()).unwrap();
+    let token = login["session_token"].as_str().unwrap().to_string();
+    let serving = || {
+        responder
+            .bundle_scopes()
+            .iter()
+            .find(|scope| scope.ca_label == "round-trip-test")
+            .map(|scope| scope.epoch)
+    };
+    assert_eq!(serving(), Some(1));
+
+    let reply = client
+        .post(format!("http://127.0.0.1:{port}/api/admin/sign/all"))
+        .header("Authorization", format!("Bearer {token}"))
+        .send()
+        .await
+        .unwrap();
+    // The pass as a whole failed, and says where.
+    assert_eq!(reply.status(), 500);
+    let body: serde_json::Value = serde_json::from_str(&reply.text().await.unwrap()).unwrap();
+    assert!(
+        body["detail"].as_str().unwrap().contains("broken"),
+        "{body}"
+    );
+    assert_eq!(body["failed"][0]["ca_label"], "broken", "{body}");
+    assert_eq!(body["scopes"][0]["ca_label"], "round-trip-test", "{body}");
+    assert_eq!(body["scopes"][0]["epoch"], 2, "{body}");
+    // What it signed is on disk and is what the node serves now.
+    assert_eq!(
+        ahu::Bundle::from_file(&bundle_path)
+            .unwrap()
+            .manifest
+            .ca_scopes[0]
+            .epoch,
+        2
+    );
+    assert_eq!(
+        serving(),
+        Some(2),
+        "the signed CA's generation was not loaded"
     );
 }
 

@@ -204,6 +204,12 @@ enum AuditCommand {
         /// for a key that was replaced.
         #[arg(long, value_name = "FILE")]
         checkpoint_key: Vec<PathBuf>,
+        /// The files given are the whole record: the first record must be
+        /// the first of its chain. Without this, files whose first records
+        /// are missing verify with a note, as a rotated file given alone
+        /// does.
+        #[arg(long)]
+        from_start: bool,
     },
 }
 
@@ -231,8 +237,9 @@ fn main() {
                     files,
                     expect_head,
                     checkpoint_key,
+                    from_start,
                 },
-        } => run_audit_verify(files, expect_head, checkpoint_key),
+        } => run_audit_verify(files, expect_head, checkpoint_key, from_start),
         Commands::Serve { config } => {
             let rt = tokio::runtime::Runtime::new().expect("failed to create tokio runtime");
             rt.block_on(run_server(config));
@@ -318,8 +325,13 @@ fn main() {
 }
 
 /// `hoike audit verify`: report every place the chain does not hold, and the
-/// head to keep. Exit 1 on any fault.
-fn run_audit_verify(files: Vec<PathBuf>, expect_head: Option<String>, key_files: Vec<PathBuf>) {
+/// head to keep. Exit 1 on any fault; files without a single record are one.
+fn run_audit_verify(
+    files: Vec<PathBuf>,
+    expect_head: Option<String>,
+    key_files: Vec<PathBuf>,
+    from_start: bool,
+) {
     let keys: Vec<_> = key_files
         .iter()
         .map(|path| {
@@ -347,8 +359,20 @@ fn run_audit_verify(files: Vec<PathBuf>, expect_head: Option<String>, key_files:
                 );
             }
             println!("head:     {seq}:{digest}");
+            if from_start && report.starts_mid_chain {
+                faults += 1;
+                println!(
+                    "start:    the first record is sequence {first} and names a record before \
+                     it: the start of the chain is not in these files"
+                );
+            }
         }
-        _ => println!("records:  0"),
+        _ => {
+            // Nothing to hold: an emptied file is not a chain that holds.
+            faults += 1;
+            println!("records:  0");
+            println!("empty:    no records in the files given");
+        }
     }
     let last = report.head.as_ref().map_or(0, |(seq, _)| *seq);
     match (keys.is_empty(), report.signed_through) {
@@ -412,6 +436,11 @@ fn head_is_present(files: &[PathBuf], seq: u64, digest: &str) -> bool {
     })
 }
 
+/// In the state directory: the number and digest of the last record this
+/// node wrote to its audit file. The state directory is the node's alone;
+/// the audit file is read, rotated and copied by others.
+const AUDIT_HEAD_FILE: &str = "audit-head";
+
 /// What `[audit]` asks for besides the file: the checkpoint key, loaded,
 /// and journald's socket. `hoike check` and `hoike serve` both call this.
 fn audit_options(
@@ -442,6 +471,7 @@ fn audit_options(
     };
     Ok(hoike_server::audit_log::Options {
         checkpoint_key,
+        head_file: Some(config.storage.state_db.join(AUDIT_HEAD_FILE)),
         journal_socket: audit
             .journal
             .then(|| PathBuf::from(hoike_server::audit_log::JOURNAL_SOCKET)),
@@ -461,15 +491,49 @@ fn open_audit_file(config: &hoike_core::Config, command: &'static str) -> Result
     };
     let options = audit_options(config, audit).map_err(|e| format!("Configuration error: {e}"))?;
     let signs = options.checkpoint_key.is_some();
-    hoike_server::audit_log::open(&audit.path, options)
+    // Said at every start, and not refused: a node that starts today keeps
+    // starting. `hoike check` says the same.
+    if let Some(exposure) = audit
+        .checkpoint_key
+        .as_deref()
+        .and_then(hoike_core::audit_log::checkpoint_key_exposure)
+    {
+        warn!("audit.checkpoint_key {exposure}");
+    }
+    let resume = hoike_server::audit_log::open(&audit.path, options)
         .map_err(|e| format!("Failed to open audit file {}: {e}", audit.path.display()))?;
-    hoike_server::obs::audit!(
-        event = "audit_log_opened",
-        path = %audit.path.display(),
-        version = env!("CARGO_PKG_VERSION"),
-        command,
-        "audit file opened"
-    );
+    // The record of this start says how the file stood against the head
+    // this node kept of its own last record: the checkpoint below signs for
+    // everything in the file, and the file is whatever was left there.
+    let resume_as = resume.as_str().unwrap_or("unchecked");
+    match resume.mismatch() {
+        Some((expected_head, found_head)) => {
+            eprintln!(
+                "hoike: the audit file {} does not end where this node left it \
+                 (kept {expected_head}, found {found_head}); recorded, and \
+                 `hoike audit verify` will report it",
+                audit.path.display()
+            );
+            hoike_server::obs::audit!(
+                event = "audit_log_opened",
+                path = %audit.path.display(),
+                version = env!("CARGO_PKG_VERSION"),
+                command,
+                resume = resume_as,
+                expected_head = %expected_head,
+                found_head = %found_head,
+                "audit file opened: it does not end where this node left it"
+            );
+        }
+        None => hoike_server::obs::audit!(
+            event = "audit_log_opened",
+            path = %audit.path.display(),
+            version = env!("CARGO_PKG_VERSION"),
+            command,
+            resume = resume_as,
+            "audit file opened"
+        ),
+    }
     // Now, which signs for whatever an earlier run left unsigned.
     hoike_server::audit_log::checkpoint();
     Ok(signs)
@@ -647,9 +711,34 @@ async fn run_server(config_path: PathBuf) {
             trigger = "startup",
             "signer started in standby"
         );
+    } else if let Some(seen) = persistent_sources.as_ref().and_then(|_| {
+        hoike_server::signer_control::recorded_stall(&hoike_server::signer_control::stall_record(
+            &config.storage.state_db,
+        ))
+    }) {
+        // Stalled when it stopped: only an operator ends that, so the pass
+        // at start is not run either. Gossip is not up yet to say whether
+        // the other signer is still there.
+        warn!(
+            mode = config.server.mode.as_str(),
+            ca = %seen.ca,
+            origin_node = %seen.origin_node,
+            epoch = seen.epoch,
+            "this signer was stalled when it stopped and still is: no generation is \
+             produced until POST /api/admin/signer/activate"
+        );
+        hoike_server::obs::audit!(
+            event = "signer_stalled",
+            trigger = "startup",
+            ca = %seen.ca,
+            origin_node = %seen.origin_node,
+            epoch = seen.epoch,
+            "signer started stalled"
+        );
     } else if lease_keeper.as_ref().is_some_and(|keeper| {
-        // The first round, before anything is signed. Renewal takes over
-        // once the server is up.
+        // The first round, before anything is signed. The pass below
+        // renews around itself; the renewal task takes over once the server
+        // is up.
         let round = keeper.tick();
         hoike_server::lease::report(keeper, round, &mut false);
         !keeper.holds()
@@ -665,7 +754,14 @@ async fn run_server(config_path: PathBuf) {
             mode = config.server.mode.as_str(),
             "running initial bundle production"
         );
-        if let Err(e) = hoike_sign::sign_and_write_all(&config, sources) {
+        // Nothing else renews the lease yet, and a first pass over a large
+        // CA outlasts one grant.
+        let first_pass = || hoike_sign::sign_and_write_all(&config, sources);
+        let produced = match lease_keeper.as_deref() {
+            Some(keeper) => hoike_server::lease::renew_while(keeper, first_pass),
+            None => first_pass(),
+        };
+        if let Err(e) = produced {
             hoike_server::obs::record_signer_generation_failure("startup");
             hoike_server::obs::audit!(
                 event = "signer_generation_failed",
@@ -746,7 +842,11 @@ async fn run_server(config_path: PathBuf) {
     // Attach the shared signing context (holds the persistent sources behind a
     // mutex) so the admin API and the background loop serialize on one lock.
     if let Some(sources) = persistent_sources {
-        let ctx = hoike_server::SignerContext::from_config(sources, &config.signer);
+        let ctx = hoike_server::SignerContext::from_config_in(
+            sources,
+            &config.signer,
+            &config.storage.state_db,
+        );
         app_state = app_state.with_signer_context(ctx);
     }
 
@@ -1371,14 +1471,20 @@ async fn run_signer_loop(
     );
 
     // Seed the per-CA known-revoked sets so certificates already revoked at
-    // startup do not trigger an off-cycle pass on the first wake.
-    let mut known_revoked: std::collections::HashMap<String, std::collections::BTreeSet<Vec<u8>>> =
-        std::collections::HashMap::new();
+    // startup do not trigger an off-cycle pass on the first wake: those the
+    // generation this node holds already states revoked. One the source
+    // revoked while this node was down is not among them, and gets its pass.
+    let mut known_revoked = KnownRevoked::new();
     if any_urgent {
         let sources = ctx.sources.lock().await;
+        let committed = state.responder.committed_bundles();
         for ca in &config.ca {
             if ca.urgent_revocation.enabled() && ca.source.is_some() {
-                match hoike_sign::revoked_serials_for_scope(ca, &sources) {
+                let held = committed
+                    .iter()
+                    .find(|bundle| bundle.label == ca.label)
+                    .map(|bundle| bundle.path.as_path());
+                match seed_known_revoked(ca, &sources, held) {
                     Ok(set) => {
                         known_revoked.insert(ca.label.clone(), set);
                     }
@@ -1449,80 +1555,127 @@ async fn run_signer_loop(
 
         info!("signer loop: starting production cycle");
         let gen_start = std::time::Instant::now();
-        match hoike_sign::sign_and_write_all(&config, &sources) {
-            Ok(signed) => {
-                let gen_secs = gen_start.elapsed().as_secs_f64();
-                for s in &signed {
-                    hoike_server::obs::record_signer_generation(&s.label, gen_secs);
-                    let (signed, kept) = s.signed_and_kept();
-                    hoike_server::obs::record_signer_certificates(&s.label, signed, kept);
-                    // The completeness-downgrade audit event is emitted by
-                    // orchestrate at the downgrade decision; the loop adds
-                    // the operational log line and — like both admin sign
-                    // paths — the metric.
-                    if let Some(reason) = &s.completeness_downgrade {
-                        warn!(ca = %s.label, reason = %reason, "completeness downgraded");
-                        hoike_server::obs::record_completeness_downgrade(&s.label);
-                    }
-                    hoike_server::obs::audit!(
-                        event = "signer_generation",
-                        ca = %s.label,
-                        trigger = "scheduled",
-                        epoch = s.epoch,
-                        bundle_id = %s.bundle_id,
-                        entry_count = s.entry_count,
-                        signed,
-                        kept,
-                        "produced bundle on schedule"
-                    );
-                }
-                if let Err(e) = state.responder.reload() {
-                    hoike_server::obs::record_bundle_load_failure(
-                        "all",
-                        hoike_server::obs::load_failure_reason(&e),
-                    );
-                    hoike_server::obs::audit!(
-                        event = "bundle_load_failed",
-                        trigger = "scheduled_reload",
-                        reason = hoike_server::obs::load_failure_reason(&e),
-                        error = %e,
-                        "reload failed after scheduled production"
-                    );
-                    error!(error = %e, "signer loop: reload failed after production");
-                } else {
-                    info!(
-                        scopes = signed.len(),
-                        "signer loop: bundles produced and reloaded"
-                    );
-                    // Announce each new generation to the mesh (best-effort).
-                    for s in &signed {
-                        hoike_server::announce_bundle(&state, &s.bytes).await;
-                    }
-                }
+        // Off the worker: a pass blocks for as long as it signs, and the
+        // lease is renewed by a task of this runtime.
+        // Every CA is tried. What was signed is in the bundle directory
+        // whether or not another CA failed, so it is loaded and announced
+        // either way: left unloaded, this node's own mark would not move,
+        // and the next pass would give the same epoch to another manifest.
+        let pass = hoike_server::lease::off_the_worker(|| {
+            hoike_sign::sign_and_write_each(&config, &sources)
+        });
+        // The urgent-revocation detector goes on from what this pass
+        // signed — not from the source as it is once the pass has ended, and
+        // not at all for a CA the pass failed on.
+        rebaseline_after_pass(&mut known_revoked, &config, &pass.signed);
+        for (label, e) in &pass.failed {
+            hoike_server::obs::record_signer_generation_failure("scheduled");
+            hoike_server::obs::audit!(
+                event = "signer_generation_failed",
+                ca = %label,
+                trigger = "scheduled",
+                error = %e,
+                "scheduled production failed"
+            );
+            error!(ca = %label, error = %e, "signer loop: production failed");
+        }
+        let signed = pass.signed;
+        if signed.is_empty() {
+            continue;
+        }
+        let gen_secs = gen_start.elapsed().as_secs_f64();
+        for s in &signed {
+            hoike_server::obs::record_signer_generation(&s.label, gen_secs);
+            let (signed, kept) = s.signed_and_kept();
+            hoike_server::obs::record_signer_certificates(&s.label, signed, kept);
+            // The completeness-downgrade audit event is emitted by
+            // orchestrate at the downgrade decision; the loop adds
+            // the operational log line and — like both admin sign
+            // paths — the metric.
+            if let Some(reason) = &s.completeness_downgrade {
+                warn!(ca = %s.label, reason = %reason, "completeness downgraded");
+                hoike_server::obs::record_completeness_downgrade(&s.label);
             }
-            Err(e) => {
-                hoike_server::obs::record_signer_generation_failure("scheduled");
-                hoike_server::obs::audit!(
-                    event = "signer_generation_failed",
-                    trigger = "scheduled",
-                    error = %e,
-                    "scheduled production failed"
-                );
-                error!(error = %e, "signer loop: production failed");
+            hoike_server::obs::audit!(
+                event = "signer_generation",
+                ca = %s.label,
+                trigger = "scheduled",
+                epoch = s.epoch,
+                bundle_id = %s.bundle_id,
+                entry_count = s.entry_count,
+                signed,
+                kept,
+                "produced bundle on schedule"
+            );
+        }
+        if let Err(e) = state.responder.reload() {
+            hoike_server::obs::record_bundle_load_failure(
+                "all",
+                hoike_server::obs::load_failure_reason(&e),
+            );
+            hoike_server::obs::audit!(
+                event = "bundle_load_failed",
+                trigger = "scheduled_reload",
+                reason = hoike_server::obs::load_failure_reason(&e),
+                error = %e,
+                "reload failed after scheduled production"
+            );
+            error!(error = %e, "signer loop: reload failed after production");
+        } else {
+            info!(
+                scopes = signed.len(),
+                "signer loop: bundles produced and reloaded"
+            );
+            // Announce each new generation to the mesh (best-effort).
+            for s in &signed {
+                hoike_server::announce_bundle(&state, &s.bytes).await;
             }
         }
+    }
+}
 
-        // Re-baseline the urgent-revocation sets against the state just produced,
-        // so the next off-cycle check only fires on revocations newer than this
-        // scheduled pass.
-        if any_urgent {
-            for ca in &config.ca {
-                if ca.urgent_revocation.enabled() && ca.source.is_some() {
-                    if let Ok(set) = hoike_sign::revoked_serials_for_scope(ca, &sources) {
-                        known_revoked.insert(ca.label.clone(), set);
-                    }
-                }
-            }
+/// Per CA label, the revoked serials the urgent-revocation detector takes as
+/// dealt with: a generation states them.
+type KnownRevoked = std::collections::HashMap<String, std::collections::BTreeSet<Vec<u8>>>;
+
+/// Where the detector starts on a node that has just come up: the serials
+/// the source reports revoked that the generation held (the snapshot at
+/// `held`) also states revoked, or that a pass would archive. Without a generation, or with one that
+/// cannot be read, everything the source reports — as before a first pass.
+fn seed_known_revoked(
+    ca: &hoike_core::config::CaConfig,
+    sources: &hoike_sign::PersistentSources,
+    held: Option<&std::path::Path>,
+) -> std::result::Result<std::collections::BTreeSet<Vec<u8>>, String> {
+    match held.map(ahu::Bundle::from_file) {
+        Some(Ok(bundle)) => hoike_sign::revoked_serials_held(ca, sources, &bundle),
+        Some(Err(e)) => {
+            warn!(ca = ca.label, error = %e, "urgent-revocation seed: the held generation cannot be read");
+            hoike_sign::revoked_serials_for_scope(ca, sources)
+        }
+        None => hoike_sign::revoked_serials_for_scope(ca, sources),
+    }
+}
+
+/// Move the detector's baseline to what a scheduled pass signed
+/// ([`hoike_sign::SignedScope::revoked`]).
+///
+/// The source is not asked again: a certificate revoked after the pass read
+/// it is in no generation yet, and a baseline that included it would leave
+/// it `good` until the next scheduled pass. A pass that failed moves
+/// nothing — what it would have signed is still owed.
+fn rebaseline_after_pass(
+    known: &mut KnownRevoked,
+    config: &hoike_core::Config,
+    signed: &[hoike_sign::SignedScope],
+) {
+    for scope in signed {
+        let urgent = config
+            .ca
+            .iter()
+            .any(|ca| ca.label == scope.label && ca.urgent_revocation.enabled());
+        if let (true, Some(revoked)) = (urgent, &scope.revoked) {
+            known.insert(scope.label.clone(), revoked.clone());
         }
     }
 }
@@ -1536,7 +1689,7 @@ async fn urgent_revocation_pass(
     config: &hoike_core::Config,
     ctx: &Arc<hoike_server::SignerContext>,
     gossip: &Option<Arc<hoike_gossip::GossipNode>>,
-    known_revoked: &mut std::collections::HashMap<String, std::collections::BTreeSet<Vec<u8>>>,
+    known_revoked: &mut KnownRevoked,
 ) {
     let sources = ctx.sources.lock().await;
     if ctx.control.hold().is_some() {
@@ -1581,7 +1734,9 @@ async fn urgent_revocation_pass(
         let delta = if ca.urgent_revocation == hoike_core::config::UrgentRevocation::Delta {
             let newly_revoked: std::collections::BTreeSet<Vec<u8>> =
                 current.difference(previous).cloned().collect();
-            match hoike_sign::sign_and_write_scope_delta(config, &sources, ca, &newly_revoked) {
+            match hoike_server::lease::off_the_worker(|| {
+                hoike_sign::sign_and_write_scope_delta(config, &sources, ca, &newly_revoked)
+            }) {
                 Ok(Some(signed)) => {
                     form = "delta";
                     delta_bytes = signed.delta.len();
@@ -1604,7 +1759,9 @@ async fn urgent_revocation_pass(
         };
         let produced = match delta {
             Some(signed) => Ok(signed),
-            None => hoike_sign::sign_and_write_scope(config, &sources, ca),
+            None => hoike_server::lease::off_the_worker(|| {
+                hoike_sign::sign_and_write_scope(config, &sources, ca)
+            }),
         };
         match produced {
             Ok(signed) => {
@@ -1625,8 +1782,11 @@ async fn urgent_revocation_pass(
                     delta_bytes,
                     "produced off-cycle bundle on new revocation"
                 );
-                // Commit the new baseline only after a successful production.
-                *previous = current;
+                // Commit the new baseline only after a successful production:
+                // what a whole generation was signed from, or, for a delta
+                // (which signed the new revocations of `current` onto the
+                // generation before), what this pass compared.
+                *previous = signed.revoked.clone().unwrap_or(current);
                 if let Err(e) = state.responder.reload() {
                     error!(ca = ca.label, error = %e, "urgent: reload failed after production");
                 } else if let Some(g) = gossip.as_ref() {
@@ -2415,6 +2575,20 @@ fn check_signer_roles(config: &hoike_core::Config) {
                     "logged, audited and counted, and signing stops until activation",
             }
         );
+        if signer.on_foreign_signer == hoike_core::config::OnForeignSigner::Stall {
+            if signer.other_signers.is_empty() {
+                println!(
+                    "    WARNING:   signer.other_signers is empty — an announcement from ANY \
+                     gossip node, an edge included, stalls this signer; list the other signer \
+                     hosts"
+                );
+            } else {
+                println!(
+                    "    Stalled by: {} only; other nodes' announcements are reported",
+                    signer.other_signers.join(", ")
+                );
+            }
+        }
     } else {
         println!(
             "    2nd signer: NOT DETECTED — gossip is off, so this node cannot see another \
@@ -2506,7 +2680,19 @@ fn check_signer_lease(config: &hoike_core::Config, online: bool) {
     let Some(keeper) = keeper else {
         return;
     };
+    let marks = hoike_core::StateStore::open(&config.storage.state_db.join("state.json")).ok();
     for (scope, row) in keeper.rows() {
+        // What stands between this node's first epoch as holder and one the
+        // fleet already holds.
+        if let Ok(row) = &row {
+            let own_mark = marks.as_ref().and_then(|marks| {
+                let (producer, issuer_key_hash) = scope.split_once(':')?;
+                marks.get_high_water(producer, issuer_key_hash)
+            });
+            if let Some(note) = hoike_core::lease::numbering_note(row.as_ref(), own_mark) {
+                println!("    WARNING: lease {scope}: {note}.");
+            }
+        }
         match row {
             Ok(Some(row)) => println!(
                 "    Lease row: {scope}: holder \"{}\" ({}), term {}, epoch {} (confirmed {})",
@@ -2658,6 +2844,45 @@ fn check_crl_urls(config: &hoike_core::Config, online: bool) {
     if failed {
         std::process::exit(1);
     }
+}
+
+/// What `hoike check` says about a `dogtag-sync` source with `tls = "none"`
+/// (the default), or `None` when the URL is `ldaps://` and so is TLS anyway.
+///
+/// Certificate records are not signed, unlike a CRL: whoever can alter the
+/// search on the wire decides what the signer signs. That holds with or
+/// without a bind; a bind adds the password.
+fn dogtag_cleartext_warning(ldap_url: &str, has_bind_pw: bool) -> Option<String> {
+    if ldap_url.to_ascii_lowercase().starts_with("ldaps://") {
+        return None;
+    }
+    let password = if has_bind_pw {
+        " and the bind password crosses in cleartext"
+    } else {
+        ""
+    };
+    Some(format!(
+        "dogtag-sync reads {ldap_url} without TLS (tls = \"none\", the default): the \
+         directory's records are not signed, so anyone on the path can turn a revoked \
+         certificate into a valid one before it is signed{password}. Set tls = \"starttls\" or \
+         tls = \"ldaps\", with ca_cert (FTP_ITC.1)."
+    ))
+}
+
+/// What `hoike check` says about a timestamp feed with no reconciliation.
+///
+/// The feed finds a change by its `modifyTimestamp`. One that reaches the
+/// directory more than five minutes after the stamp it carries (a lagging
+/// replica, a clock far behind) is below the search and is never read; only
+/// a full reconciliation finds it, and without `reconcile_secs` none runs.
+fn timestamp_feed_warning(feed: Option<&str>, reconcile_secs: Option<u64>) -> Option<String> {
+    (feed == Some("timestamp") && reconcile_secs.is_none()).then(|| {
+        "dogtag-sync feed = \"timestamp\" has no reconcile_secs: a revocation that reaches \
+         this directory more than five minutes after its modifyTimestamp (replication lag, \
+         clock skew) is never read, and stays `good`. Set reconcile_secs, or use the \
+         changelog feed."
+            .to_string()
+    })
 }
 
 /// "45 s", "12 min", "5 h", "3 d" — enough to read a CRL's age at a glance.
@@ -2938,11 +3163,20 @@ fn check_trusted_channels(config: &hoike_core::Config) {
             match audit_options(config, audit) {
                 Ok(options) => {
                     match &options.checkpoint_key {
-                        Some(key) => println!(
-                            "               checkpoints signed every {} s at most, public key {}",
-                            audit.checkpoint_secs,
-                            key.public_hex()
-                        ),
+                        Some(key) => {
+                            println!(
+                                "               checkpoints signed every {} s at most, public key {}",
+                                audit.checkpoint_secs,
+                                key.public_hex()
+                            );
+                            if let Some(exposure) = audit
+                                .checkpoint_key
+                                .as_deref()
+                                .and_then(hoike_core::audit_log::checkpoint_key_exposure)
+                            {
+                                eprintln!("    WARNING: audit.checkpoint_key {exposure}.");
+                            }
+                        }
                         None => println!(
                             "               no checkpoint_key: the file is chained, not signed"
                         ),
@@ -3029,23 +3263,24 @@ fn check_trusted_channels(config: &hoike_core::Config) {
             bind_password,
             bind_password_env,
             tls,
+            feed,
+            reconcile_secs,
             ..
         }) = &ca.source
         {
+            if let Some(warning) = timestamp_feed_warning(feed.as_deref(), *reconcile_secs) {
+                eprintln!("    WARNING: CA '{}' {warning}", ca.label);
+            }
             let has_bind_pw = bind_password.is_some() || bind_password_env.is_some();
             match tls.as_str() {
                 "ldaps" | "starttls" => {
                     println!("    Syncrepl ({}): {tls} (FTP_ITC.1)", ca.label);
                 }
-                "none" if has_bind_pw => {
-                    eprintln!(
-                        "    WARNING: CA '{}' dogtag-sync uses plaintext {ldap_url} with a bind \
-                         password — the password crosses in cleartext. Set tls=\"ldaps\" or \
-                         tls=\"starttls\" (FTP_ITC.1).",
-                        ca.label
-                    );
+                "none" => {
+                    if let Some(warning) = dogtag_cleartext_warning(ldap_url, has_bind_pw) {
+                        eprintln!("    WARNING: CA '{}' {warning}", ca.label);
+                    }
                 }
-                "none" => {}
                 other => {
                     eprintln!(
                         "    FAIL: CA '{}' dogtag-sync tls={other:?} is invalid (expected \
@@ -3227,8 +3462,14 @@ fn check_trusted_channels(config: &hoike_core::Config) {
         );
     }
     match hoike_server::pull::PullSettings::from_config(config) {
-        Ok(Some(_)) => {
+        Ok(Some(settings)) => {
             let pull = config.gossip.as_ref().and_then(|g| g.pull.as_ref());
+            for entry in settings.unusable_hosts() {
+                println!(
+                    "    WARNING:   gossip.pull.allowed_hosts entry '{entry}' is not a host or \
+                     host:port; no URL matches it"
+                );
+            }
             if let Some(pull) = pull {
                 println!(
                     "    Pull:      announced generations are fetched from {} and admitted like \
@@ -3385,6 +3626,16 @@ fn run_sign_pass(config_path: PathBuf, only: Option<String>, delta_out: Option<P
         die(format!(
             "server.mode = \"{}\" does not sign; `hoike sign --config` needs a signer or combined configuration.",
             config.server.mode.as_str()
+        ));
+    }
+    if let Some(seen) = hoike_server::signer_control::recorded_stall(
+        &hoike_server::signer_control::stall_record(&config.storage.state_db),
+    ) {
+        die(format!(
+            "This signer is stalled: node '{}' announced epoch {} for CA '{}'. Confirm which \
+             signer should be active, then activate this one (POST /api/admin/signer/activate \
+             on the running node).",
+            seen.origin_node, seen.epoch, seen.ca
         ));
     }
     if config.signer.standby || config.signer.lease.is_some() {
@@ -4208,6 +4459,55 @@ mod signer_schedule_tests {
         )
     }
 
+    fn signed(label: &str, revoked: Option<&[u8]>) -> hoike_sign::SignedScope {
+        hoike_sign::SignedScope {
+            label: label.into(),
+            bytes: Vec::new(),
+            entry_count: 0,
+            epoch: 1,
+            completeness_downgrade: None,
+            bundle_id: uuid::Uuid::nil(),
+            carried_forward: None,
+            revoked: revoked.map(|serials| serials.iter().map(|s| vec![*s]).collect()),
+        }
+    }
+
+    /// The urgent detector's baseline after a scheduled pass is what the
+    /// pass signed, and a failed pass leaves it where it was.
+    #[test]
+    fn the_urgent_baseline_follows_what_a_pass_signed() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(
+            dir.path(),
+            &[
+                ca_block("urgent", 3600, true, ""),
+                ca_block("plain", 3600, false, ""),
+            ]
+            .concat(),
+        );
+        let set = |serials: &[u8]| -> std::collections::BTreeSet<Vec<u8>> {
+            serials.iter().map(|s| vec![*s]).collect()
+        };
+        let mut known = KnownRevoked::new();
+        known.insert("urgent".into(), set(&[1]));
+
+        // A pass that signed nothing of the CA: nothing is taken as dealt
+        // with.
+        rebaseline_after_pass(&mut known, &config, &[]);
+        assert_eq!(known["urgent"], set(&[1]));
+
+        // A pass that signed serials 1 and 2 revoked. Serial 3, revoked at
+        // the source since, is not in the baseline: the next poll finds it.
+        let produced = vec![signed("urgent", Some(&[1, 2])), signed("plain", Some(&[9]))];
+        rebaseline_after_pass(&mut known, &config, &produced);
+        assert_eq!(known["urgent"], set(&[1, 2]));
+        assert!(!known.contains_key("plain"));
+
+        // A generation that does not say what it was signed from.
+        rebaseline_after_pass(&mut known, &config, &[signed("urgent", None)]);
+        assert_eq!(known["urgent"], set(&[1, 2]));
+    }
+
     /// Run the schedule for `total` seconds; return `(time, wake)` per wake.
     fn run(schedule: &mut SignerSchedule, total: u64) -> Vec<(u64, SignerWake)> {
         let mut now = 0;
@@ -4330,6 +4630,29 @@ mod signer_schedule_tests {
                 (10000, true, vec![]),
             ]
         );
+    }
+
+    #[test]
+    fn check_warns_about_a_cleartext_directory_with_or_without_a_bind() {
+        let with_bind = dogtag_cleartext_warning("ldap://ds.example:389", true).unwrap();
+        assert!(with_bind.contains("not signed"), "{with_bind}");
+        assert!(with_bind.contains("bind password"), "{with_bind}");
+        // An anonymous read is altered on the wire just as easily.
+        let anonymous = dogtag_cleartext_warning("ldap://ds.example:389", false).unwrap();
+        assert!(anonymous.contains("not signed"), "{anonymous}");
+        assert!(!anonymous.contains("bind password"), "{anonymous}");
+        // An ldaps:// URL is TLS whatever `tls` says.
+        assert_eq!(dogtag_cleartext_warning("ldaps://ds.example", true), None);
+        assert_eq!(dogtag_cleartext_warning("LDAPS://ds.example", false), None);
+    }
+
+    #[test]
+    fn check_warns_about_a_timestamp_feed_that_never_reconciles() {
+        let warning = timestamp_feed_warning(Some("timestamp"), None).unwrap();
+        assert!(warning.contains("reconcile_secs"), "{warning}");
+        assert_eq!(timestamp_feed_warning(Some("timestamp"), Some(3600)), None);
+        assert_eq!(timestamp_feed_warning(Some("changelog"), None), None);
+        assert_eq!(timestamp_feed_warning(None, None), None);
     }
 
     #[test]

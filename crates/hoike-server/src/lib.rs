@@ -14,7 +14,7 @@ mod state;
 pub mod tls;
 
 pub use forwarding::build_forward_clients;
-pub use state::{AppState, LiveSignerState, SignerContext};
+pub use state::{AppState, LiveSignerState, NONCE_WORK_PER_CA, SignerContext};
 
 use axum::Router;
 
@@ -213,6 +213,7 @@ pub fn weigh_generation_announcement(
             ca: &ca,
             origin_node,
             producer_id,
+            issuer_key_hash,
             epoch: *epoch,
             manifest_digest,
         },
@@ -294,7 +295,7 @@ async fn metrics_handler(State(state): State<AppState>) -> Response {
             .collect();
         obs::update_signer_state(ctx.control.state_name(), &cas);
         if let Some(lease) = ctx.control.lease() {
-            obs::update_signer_lease(lease.holds());
+            obs::update_signer_lease(lease.holds(), lease.unpublished_epochs());
         }
     }
 

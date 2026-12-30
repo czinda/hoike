@@ -389,6 +389,17 @@ pub fn delta_link(delta: &Bundle) -> Result<Option<DeltaLink>> {
     )
 }
 
+/// The manifest and seal of the bundle a delta produces, as the delta
+/// carries them: `(manifest, seal)`. `None` when either is missing. Neither
+/// is checked here; [`materialize`] holds the delta's records to the
+/// manifest, and the caller's admission holds the manifest to the seal.
+pub fn delta_target(delta: &Bundle) -> Option<(&[u8], &[u8])> {
+    Some((
+        extension_bytes(&delta.manifest, EXT_TARGET_MANIFEST)?,
+        extension_bytes(&delta.manifest, EXT_TARGET_SEAL)?,
+    ))
+}
+
 /// Build the full bundle that results from laying `patch` over `base`: every
 /// record of `base` that `patch` does not replace, and every record of
 /// `patch`. Both are full bundles of one producer and CA; `patch` is the
@@ -684,6 +695,30 @@ pub fn materialize(base: &Bundle, delta: &Bundle) -> Result<Vec<u8>> {
         ));
     }
 
+    // The delta is not authenticated, and nothing below is checked against
+    // the seal until the whole bundle is rebuilt. Its index may not claim
+    // more payload than its data section holds: a record's payload once, and
+    // one shared by `ALIAS` records once however many share it — what the
+    // layout rules of §2 write. Without this, many records over one range
+    // have the reader write that range out once for each.
+    let mut shared = std::collections::BTreeSet::new();
+    let mut claimed = 0u64;
+    for record in &delta.index {
+        if record.is_tombstone()
+            || (record.is_alias() && !shared.insert((record.data_offset, record.data_length)))
+        {
+            continue;
+        }
+        claimed = claimed.saturating_add(u64::from(record.data_length));
+    }
+    if claimed > delta.data.len() as u64 {
+        return Err(AhuError::InvalidOperation(format!(
+            "the delta's records claim more payload than its data section holds \
+             ({claimed} bytes of {})",
+            delta.data.len()
+        )));
+    }
+
     let mut records: BTreeMap<RecordKey, (IndexFlags, &[u8])> = records_of(base)?;
     for record in &delta.index {
         let key = (record.entry_key, record.discriminator);
@@ -697,9 +732,11 @@ pub fn materialize(base: &Bundle, delta: &Bundle) -> Result<Vec<u8>> {
         }
     }
 
+    // No copy of a payload is made until the output is written, so what
+    // this holds is the base, the delta and the bundle rebuilt from them.
     let mut builder = BundleBuilder::new(target);
     for ((entry_key, discriminator), (flags, data)) in records {
-        builder.add_record(entry_key, discriminator, flags, data.to_vec());
+        builder.add_record_borrowed(entry_key, discriminator, flags, data);
     }
     // The builder writes the index and data digests it computed into the
     // manifest. If the result is the named manifest, bit for bit, then the
@@ -1120,6 +1157,67 @@ mod tests {
         // A full bundle is not a delta.
         assert!(delta_link(&target).is_err());
         assert!(materialize(&base, &target).is_err());
+    }
+
+    /// A delta is not authenticated. One whose index records together claim
+    /// more payload than its data section holds — many records over one
+    /// range — would have the reader copy that range once per record.
+    #[test]
+    fn a_delta_whose_records_claim_more_than_its_data_is_refused_before_any_copy() {
+        let base = full_bundle(1, &[(1, b"one")]);
+        let target = full_bundle(2, &[(1, b"one"), (2, b"two")]);
+        let good = Bundle::from_bytes(&build_delta(&base, &target, seal).unwrap()).unwrap();
+
+        let hostile = |flags: IndexFlags, ranges: &dyn Fn(u32) -> (u64, u32)| {
+            let mut delta = Bundle::from_bytes(&good.to_bytes().unwrap()).unwrap();
+            delta.data = vec![0x5A; 64 * 1024];
+            delta.index = (0..1000u32)
+                .map(|i| {
+                    let mut entry_key = [0u8; 32];
+                    entry_key[..4].copy_from_slice(&i.to_be_bytes());
+                    let (data_offset, data_length) = ranges(i);
+                    crate::index::IndexRecord {
+                        entry_key,
+                        data_offset,
+                        data_length,
+                        flags,
+                        discriminator: 0,
+                    }
+                })
+                .collect();
+            let mut index = Vec::new();
+            for record in &delta.index {
+                record.write_to(&mut index).unwrap();
+            }
+            delta.manifest.integrity.index_digest = Sha256::digest(&index).into();
+            delta.manifest.integrity.data_digest = Sha256::digest(&delta.data).into();
+            delta.manifest.entry_count = delta.index.len() as u64;
+            reseal(&mut delta);
+            // Structurally sound: this is what a reader is handed.
+            crate::verify_structure(&delta).unwrap();
+            delta
+        };
+        let whole = |_: u32| (0u64, 64 * 1024u32);
+        let staggered = |i: u32| (u64::from(i), 64 * 1024 - i);
+        for delta in [
+            // 1000 records over one 64 KiB range.
+            hostile(IndexFlags::empty(), &whole),
+            // The same as shared payloads, each range a little different.
+            hostile(IndexFlags::ALIAS | IndexFlags::MULTI, &staggered),
+        ] {
+            let err = materialize(&base, &delta).unwrap_err();
+            assert!(
+                err.to_string().contains("more payload than its data"),
+                "{err}"
+            );
+        }
+
+        // Shared payloads over one range are one payload, as the builder
+        // writes them: not refused for their number, only for not being
+        // the target.
+        let shared = hostile(IndexFlags::ALIAS | IndexFlags::MULTI, &whole);
+        let err = materialize(&base, &shared).unwrap_err();
+        assert!(err.to_string().contains("does not reproduce"), "{err}");
     }
 
     #[test]

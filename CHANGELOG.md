@@ -22,6 +22,652 @@ for what is built versus what is qualified.
   `crates/hoike-sign/tests/pkcs11_softhsm.rs`, `pkcs11_kryoptic.rs`
   (ML-DSA-65).
 
+- **A chained generation admitted across a gap is reported.** With
+  `chain_generations`, a full bundle more than one epoch ahead of the one a
+  node holds names a predecessor the node never saw and is admitted on its
+  epoch and seal; its descent from the generation held is not checked. That
+  was silent, so an edge that is always a generation or more behind — for
+  which the chain detects little — looked like one that follows every
+  generation. Each such admission now logs `bundle_chain_skipped` on the
+  `audit` target and counts in `hoike_bundle_chain_skipped_total{producer}`.
+  What is admitted has not changed. Tests:
+  `a_generation_admitted_across_a_gap_is_counted`
+  (`crates/hoike-core/tests/anti_rollback.rs`),
+  `an_installation_across_a_gap_is_counted_once`
+  (`crates/hoike-core/tests/installation.rs`).
+- **`hoike_signer_lease_unpublished_epochs_total`.** Under a lease the
+  database hands out the epoch before a pass signs, so a pass that fails or
+  is discarded leaves a gap in the numbering. A signer failing every pass
+  for long enough can use up the jump an edge accepts (10,000) while the
+  fleet waits. The counter makes that visible per signer; the runbook has a
+  starting expression for an alert. No rule ships yet, and the lease's
+  numbering is unchanged. Test: `epochs_issued_and_never_cleared_are_counted`
+  (`crates/hoike-core/src/lease.rs`).
+
+### Security
+
+These are findings of a review of 0.4.0's bundle transport and fleet
+statements. None lets a node serve a bundle its seal trust does not admit, or
+an older generation than it holds; each is a way for a gossip peer, or a
+client of the OCSP listener, to stop a node doing its work.
+
+- **A pulled bundle is installed only for the scope that was announced.**
+  With `[gossip.pull]` on and more than one `[[ca]]`, a gossip peer could
+  announce the next epoch of one CA under the manifest digest and URL of
+  another CA's current bundle. The node fetched that bundle — sealed, and
+  exactly the digest announced — and installed it under the first CA's
+  label, overwriting its bundle file; the first CA then went unanswered
+  until its bundle was delivered again by hand, because the node no longer
+  held a generation of it to compare announcements with. A pulled bundle, and
+  a pulled delta, must now be of the announced producer and issuer key (and,
+  for a bundle, at the announced epoch) or it is counted `rejected` and
+  nothing is installed. Test:
+  `a_bundle_of_another_ca_is_not_installed_for_the_announced_scope`
+  (`crates/hoike-server/tests/bundle_pull.rs`).
+
+- **One peer can no longer stop a node pulling from a host.** The back-off
+  after a failed fetch was kept per host. Any peer could announce a
+  generation "at" the signer's URL under a digest the signer does not hold;
+  the fetch failed with 404, and the node then skipped the signer's own
+  announcements for 30 seconds to 10 minutes — indefinitely, if the peer
+  repeated itself. The back-off is now kept per announcing peer and host: a
+  peer whose announcements fail is left alone, and nobody else's are.
+  `bundle_pull_rejected` and its `backoff_secs` are unchanged. Test:
+  `a_peer_that_lies_about_a_host_does_not_stop_pulls_from_it`.
+
+- **`signer.other_signers`: say which nodes may stall a signer.** With
+  `on_foreign_signer = "stall"`, a signer stopped on an announcement from
+  *any* node naming one of its CAs at a later epoch, or under a producer it
+  had no generation from. Since 0.4.0 every node announces what it holds, so
+  one compromised edge identity — or, with `auth_mode = "permissive"`,
+  anything that can reach the gossip port — could stop signing with one
+  packet, and again after each activation. `other_signers` lists the gossip
+  node names of the other signer hosts; when it is set, only their
+  announcements stall this node, and any other node's is reported
+  (`foreign_signer_seen`, `action="alert"`) while signing continues. **The
+  default is unchanged — an empty list, any node stalls — so a signer that
+  uses `"stall"` is exposed until the list is set;** `hoike check` now says
+  so. `GET /api/admin/signer` gains `other_signers`. Tests:
+  `only_a_listed_signer_stalls_when_the_other_signers_are_listed`
+  (`signer_control.rs`), `signer_block_is_for_signing_nodes_and_stall_needs_gossip`.
+
+- **The bundle route's transfer limit now bounds memory.** With
+  `server.publish_bundles`, each of the 8 transfer slots was given back when
+  the request handler returned — before any of the bundle had been written
+  to the client. Any number of clients could ask for a bundle and not read
+  it, and each unread response was a whole bundle in memory. A slot is now
+  kept until the body has been handed to the connection, the client goes
+  away, or five minutes pass (the rest of the body is then dropped and the
+  connection closed); further requests meanwhile get 503. A range request no
+  longer copies the part it sends. Tests:
+  `an_unread_bundle_keeps_its_transfer_slot`
+  (`crates/hoike-server/tests/bundle_publish_slots.rs`),
+  `a_transfer_keeps_its_slot_until_the_body_is_sent_or_the_deadline`.
+
+- **Permissive gossip: a node that signs cannot be spoken for unsigned.**
+  With `gossip.auth_mode = "permissive"`, an unsigned broadcast was accepted
+  under any node name, including the name of a peer whose key is provisioned
+  and which signs. Anything that could reach the gossip port could announce
+  as the signer — dated five minutes ahead, which made every receiver drop
+  the signer's own announcements as "not later" — or state what a stale edge
+  holds. A node now drops unsigned broadcasts under the name of any peer it
+  has heard a signed broadcast from since it started. A peer that has not
+  started signing is still accepted unsigned, as the staged rollout needs;
+  `"required"` is unchanged. **If you switch a peer back from signing to not
+  signing, restart the nodes that heard it sign.** The per-node fleet gauges
+  (`hoike_fleet_node_epochs_behind`, `hoike_fleet_node_last_heard_seconds`)
+  are both limited to the first 4096 node names a process sees; the first of
+  them had no limit. Test:
+  `permissive_handler_decodes_signed_and_unsigned_from_provisioned_peer`
+  (`crates/hoike-gossip/src/broadcast.rs`).
+
+- **An announced bundle URL may not carry encoded characters.** The puller
+  refused `..` in the path of an announced URL but not `%2e%2e%2f`, which a
+  reverse proxy in front of an allowed host may decode into a path outside
+  `/.well-known/ahu/`. The path after that prefix must now consist of ASCII
+  letters, digits, `.`, `-`, `_` and `/` — every URL hoike announces does —
+  or the URL is not requested (`result="refused_url"`). Test:
+  `only_the_bundle_route_on_an_allowed_host_is_fetched` (`pull.rs`).
+
+- **`gossip.pull.allowed_hosts` entries match however they are written.** An
+  entry was compared as typed with the host of the parsed URL, so
+  `ocsp.example:443`, `ocsp.example.`, an internationalised name and an
+  IPv6 address without brackets passed `hoike check` and matched nothing:
+  every offer was `refused_url` and the node never pulled. Entries are now
+  read the way a URL's host is. An entry with a port still admits only that
+  port, and one without only the scheme's own. `hoike check` warns about an
+  entry that is not a host or host:port; the node still starts. Test:
+  `an_allowed_host_matches_however_it_is_written` (`pull.rs`).
+
+- **A busy publishing node is asked again, not backed off; asking for deltas
+  takes no transfer slot.** `GET /.well-known/ahu/delta/<hex>` took one of
+  the 8 transfer slots and read every delta file before finding that it held
+  no such delta, so a client asking for invented digests could keep the
+  slots taken; other nodes then got 503 for the bundle itself, counted it as
+  a failed host, and stopped asking for 30 seconds to 10 minutes. The delta
+  search now has its own limit of two and takes a transfer slot only to
+  send a delta it found. A puller that is answered 503 waits for
+  `Retry-After` (at most 10 seconds), tries once more, and if the peer is
+  still busy records `result="error"` with `backoff_secs=0`: the next
+  announcement or catch-up pass asks again. Test:
+  `a_busy_peer_is_asked_again_and_not_backed_off`.
+
+- **One gossip node cannot fill the tables of what nodes have said.** The
+  tables a node keeps of announcements (4096 entries each) were bounded as a
+  whole and keyed by whatever producer and issuer key a sender wrote. One
+  node could fill them with invented scopes and keep them fresh; a node that
+  restarted, or a node new to the fleet, was then never heard by it — no
+  pull, no relay, no line in the fleet view. A node now gets at most 256
+  scopes in each table. In `"permissive"` mode a sender can still use many
+  node names; that is bounded only as a whole, as before. Tests:
+  `handler_bounds_new_scopes_and_payloads`,
+  `generation_storage_is_bounded_and_expires` (`crates/hoike-gossip`).
+
+- **Announcements that will not be fetched no longer hold up the puller.**
+  The one pull worker waited up to `gossip.pull.jitter_secs` before every
+  announcement newer than what it held, including one whose URL it refuses
+  or whose peer is in its back-off; a peer repeating such announcements kept
+  the worker asleep with real ones queued behind it. Only an announcement
+  that will be fetched waits now. Urgent revocation notices, which gossip
+  delivers in several copies and any peer can send, each ran a pass over
+  everything announced at once; a burst now runs one pass at once and one
+  more two seconds later. Tests:
+  `announcements_that_will_not_be_fetched_do_not_wait_out_the_jitter`,
+  `a_burst_of_urgent_notices_is_two_passes_not_one_each`.
+
+- **Requests to the bundle route do not wait for an installation.** With
+  `server.publish_bundles`, every `GET /.well-known/ahu/…` took the lock an
+  installation or a reload holds while it verifies and stores a bundle, and
+  took it on a thread that also answers OCSP. A few such requests during a
+  generation change could hold every such thread until the change was done.
+  What a node holds is now answered from a copy made when the working set
+  is put into service. Test:
+  `what_a_node_holds_is_answered_while_an_installation_holds_the_store`
+  (`crates/hoike-core/src/install.rs`).
+
+The following are findings of a review of 0.4.0's delta generations,
+incremental signing and chained admission.
+
+- **A delta cannot make a node write out more than it holds.** A delta is
+  not authenticated — what it rebuilds is — and its index could name one
+  range of its data section from any number of records. A node that held
+  the delta's base copied that range once per record before it found that
+  the result was not the bundle named: a few megabytes dropped in the bundle
+  directory as `<label>.delta.ahu`, or sent by a peer answering a pull, asked
+  for terabytes, the node was killed, and on restart it read the file again.
+  A node now refuses a delta whose records claim more payload than its data
+  section holds, rebuilds without copying a payload per record, and checks
+  the seal, epoch and predecessor of the manifest the delta names *before*
+  rebuilding anything, so a delta for a bundle the node would refuse costs
+  it one seal verification. `ahu-format-spec.md` §4.1 says so for other
+  readers. Tests:
+  `a_delta_whose_records_claim_more_than_its_data_is_refused_before_any_copy`
+  (`crates/ahu/src/ops.rs`),
+  `a_delta_cannot_carry_a_bundle_admission_would_refuse`
+  (`crates/hoike-core/src/install.rs`).
+
+- **A node serves the generation it committed, also when it cannot write
+  its bundle file.** A pulled bundle, a pulled delta or a delta file is
+  committed to the state directory and then written to
+  `<bundle_dir>/<label>.ahu`. When that write failed — a read-only or full
+  bundle volume — the node rebuilt its working set from the file all the
+  same, found the generation before in it, refused that as a rollback, and
+  went on serving it: the installation was committed and reported failed, a
+  certificate the new generation revokes was still answered `good`, and
+  nothing tried again until a restart. The same happened when another CA's
+  bundle file did not load. The working set is now built from the committed
+  snapshots in that case, as it is at a start; the audit event is
+  `bundle_served_from_snapshot`, and the directory poll goes on reporting
+  the stale file until it is replaced. Test:
+  `a_running_node_serves_what_it_committed_when_publication_fails`
+  (`crates/hoike-core/src/install.rs`).
+
+- **A delta file no longer stops a node without `[[ca]]` blocks loading
+  its bundle.** Such a node serves the `.ahu` file with the highest epoch
+  in its bundle directory. A delta has that extension and the epoch of the
+  bundle it produces: copied there alone it was chosen and refused on every
+  poll, and copied with its bundle the two tied and the directory's listing
+  order decided — so an urgent generation could go unserved until the next
+  scheduled one. Deltas are now passed over in that choice. Such a node
+  still does not apply them (`docs/operations.md`, "Delta generations").
+  Test: `a_delta_in_the_directory_is_not_chosen_as_the_bundle`
+  (`crates/hoike-core/tests/bundle_selection.rs`).
+
+- **A revocation is not missed by the urgent pass because of when it
+  happened.** With `urgent_revocation` on, the signer compares the source
+  with the revocations it takes as dealt with. That set was read from the
+  source again *after* each scheduled pass, whether the pass had succeeded
+  or not, and at startup. A certificate revoked while a scheduled pass was
+  signing, during a pass that failed, or while the signer was stopped was
+  therefore "known" without being in any generation, and stayed `good` until
+  the next scheduled pass — one `batch_interval`, or as long as scheduled
+  passes kept failing. The set is now what the last pass signed, is left
+  alone by a failed pass, and at startup is what the held generation states.
+  A signer restarted after such a revocation signs an off-cycle generation
+  at its first poll. This predates 0.4.0. Tests:
+  `the_urgent_baseline_follows_what_a_pass_signed`
+  (`crates/hoike-cli/src/main.rs`),
+  `a_generation_says_which_revocations_it_holds`
+  (`crates/hoike-sign/tests/incremental_signing.rs`).
+
+- **`hoike check` says what a cleartext `dogtag-sync` directory costs.** With
+  `tls = "none"` (still the default) the check warned only when a bind
+  password was configured, and only about the password. The larger exposure
+  is the data: certificate records are not signed, so anyone on the path can
+  turn `REVOKED` into `VALID` in the search and the signer signs `good`. The
+  warning now says so, and is printed for an anonymous read too; an
+  `ldaps://` URL, which is TLS whatever `tls` says, no longer draws it. It
+  stays a warning: `hoike check` is used as a readiness gate, and failing it
+  would stop deployments that run today. Whether `"none"` becomes an explicit
+  opt-in is the owner's decision (README, `dogtag-sync`). Test:
+  `check_warns_about_a_cleartext_directory_with_or_without_a_bind`
+  (`crates/hoike-cli/src/main.rs`).
+
+These are findings of a review of 0.4.0's audit file.
+
+- **A start no longer signs, unremarked, for records it did not write.** The
+  audit writer took the chain up from the last line of the file, and a node
+  with a `checkpoint_key` signed a checkpoint at each start "for whatever the
+  last run left unsigned". Someone able to write the file and not the key
+  could change or replace the records after the last checkpoint — or write
+  the whole file again without checkpoints — while the node was stopped; the
+  next start signed for it and `hoike audit verify --checkpoint-key` printed
+  "the chain holds". The node now keeps the number and digest of its last
+  record in `<state_db>/audit-head` and holds the file to it at each start.
+  `audit_log_opened` gains `resume` (`new`, `continues`, `no_head`,
+  `mismatch`) and, for a mismatch, `expected_head` and `found_head`; a
+  mismatch is said on stderr and `verify` reports it as a fault. Files
+  written by 0.4.0 verify as before, and their first start under this version
+  records `no_head`. Tests:
+  `a_file_changed_while_the_node_was_stopped_is_reported_by_the_next_start`
+  (`crates/hoike-core/src/audit_log.rs`),
+  `a_pass_reports_an_audit_file_changed_since_the_one_before`
+  (`crates/hoike-cli/tests/sign_pass.rs`).
+
+- **A rotation followed by a restart no longer starts the audit chain
+  again.** The chain crossed a rename only in the running writer's memory. A
+  node that restarted before writing to the new path (a restart in
+  logrotate's `postrotate`, a `hoike sign --config` host) found an empty
+  file and began at sequence 1 from the genesis value: the rotated set then
+  failed `verify` at the join, and the new file alone read as a complete
+  chain — which is also exactly what removing the audit file and restarting
+  the node left behind. A start on an empty file now numbers on from the
+  head kept in the state directory (`resume = "new_file"`), so its first
+  record names the last record of the file that is gone. Test:
+  `the_chain_goes_on_through_a_rotation_and_a_restart`
+  (`crates/hoike-core/src/audit_log.rs`).
+
+- **Requests no longer set the size and pace of the audit trail.** Every
+  request for a serial no bundle holds wrote a `request_rejected` audit
+  event, and every hit on a serial two scopes hold a `routing_collision`.
+  With `[audit]` each is a line in a kept file, written under a lock every
+  other audit record waits for, on the thread that answers the request: a
+  client of the unauthenticated listener could grow the file without bound,
+  and once the disk filled, the records of logins, installations and key
+  changes were the ones lost. Both events are now recorded at most once
+  every 10 seconds, with `unrecorded_since_last`; the request counters count
+  every one as before. **If you count `request_rejected` records, count
+  `hoike_requests_total{status="unauthorized"}` instead.** Tests:
+  `requests_do_not_set_the_pace_of_the_audit_trail`
+  (`crates/hoike-server/tests/audit_volume.rs`),
+  `a_paced_event_is_recorded_once_an_interval_with_the_count_between`
+  (`crates/hoike-core/src/audit_log.rs`).
+
+- **A POST body is read only as far as a request may be long, and only for
+  10 seconds.** `server.max_request` (8192) was compared with a body after
+  all of it had been taken into memory, up to the HTTP framework's own limit
+  of 2 MiB, and nothing bounded how long a client could take to send it: a
+  client of the OCSP listener could park 2 MiB per connection for as long as
+  it kept the connection. The body is now read to `max_request` and refused
+  at that point, and a body that has not arrived in 10 seconds is given up
+  on; both are answered `malformedRequest` as an over-long request was
+  before. Tests: `crates/hoike-server/tests/request_limits.rs`.
+
+- **Nonce work is bounded per CA.** Any request with a nonce for a stored
+  serial of a `live` or `forward` CA — or for any serial at all in an
+  authoritative-complete scope — cost a signature behind the responder key's
+  lock or an upstream request of up to ten seconds, with nothing limiting how
+  many were under way. A client of the OCSP listener could queue requests on
+  the key without bound, or have an edge hold ten times its request rate in
+  open requests to the signer. A CA now has at most 64 such requests under
+  way; one beyond that is answered `tryLater` at once
+  (`hoike_nonce_requests_total{outcome="shed"}`). Requests without a nonce
+  are untouched. Test: `crates/hoike-server/tests/nonce_work_bound.rs`.
+
+- **A checkpoint key others can read is warned about.** The audit
+  checkpoint key was loaded whatever its mode, although a checkpoint is worth
+  only what the key's secrecy is, and the audit file beside it is
+  group-readable by design. `hoike check`, `hoike serve` and `hoike sign
+  --config` now warn when `audit.checkpoint_key` is readable or writable by
+  its group or by everyone. The key is still used: refusing it would stop
+  nodes that start today. Tests:
+  `a_checkpoint_key_others_can_read_is_said_to_be_exposed`
+  (`crates/hoike-core/src/audit_log.rs`),
+  `a_pass_signs_for_what_it_wrote_in_the_audit_file`
+  (`crates/hoike-cli/tests/sign_pass.rs`).
+
+### Fixed
+
+- **A journald that stops reading no longer stops the node.** With `[audit]
+  journal = true` each record was handed to journald with a send that waits
+  when journald's socket queue is full, made while holding the audit file's
+  lock on the thread that raised the event. A journald that was stopped or
+  hung, with its socket still there, would in time block every thread that
+  had something to record, request threads included; the documentation
+  promised the node keeps serving when journald is away. The hand-over no
+  longer waits: a record journald has no room for stays in the file and is
+  counted in `hoike_audit_log_journal_failures_total`. Test:
+  `a_journal_that_is_not_reading_does_not_hold_the_writer`
+  (`crates/hoike-server/src/audit_log.rs`).
+
+- **`hoike audit verify` no longer passes an emptied audit file.** Files with
+  no record in them printed `records: 0`, `result: the chain holds` and
+  exited 0 unless a checkpoint key was given. That is now a fault (exit 1).
+  **A script that verifies a file which may legitimately be empty must check
+  for that first.** New: `--from-start` makes it a fault for the first
+  record given not to be the first of its chain — the way to notice the
+  oldest records having been removed, which otherwise reads as a rotated
+  file given alone (a note, exit 0, as before). Tests:
+  `verify_does_not_pass_a_file_with_no_records`,
+  `verify_from_start_wants_the_first_record`
+  (`crates/hoike-cli/tests/audit_verify.rs`).
+
+- **A failed audit write no longer takes the next record with it.** A write
+  that put part of a line down before failing (a full disk) left the writer
+  where it was, and the next record was written on the end of that part: one
+  line holding both, which `hoike audit verify` could not read, and a record
+  after it naming a line that was not in the file — two faults for good, and
+  a genuine record unreadable. The writer now ends the partial line first
+  and chains to it, as a start does after a crash: one damaged line is
+  reported and nothing else is lost. Test:
+  `a_write_that_fails_part_way_costs_one_line`
+  (`crates/hoike-core/src/audit_log.rs`).
+
+- **A delta file is looked at again when it may have become useful.** The
+  directory poll remembered a `<label>.delta.ahu` by size and time before it
+  knew what came of it. A delta copied to a node ahead of the generation it
+  applies to was `other_base` then and never read again, though the base
+  arrived a poll later; and one whose installation failed on a full state
+  directory was not retried. The poll now remembers a file together with
+  the generation the node held, and does not remember a failure to read the
+  file or write state. Tests:
+  `a_delta_that_came_before_its_base_is_applied_when_the_base_arrives`
+  (`crates/hoike-core/tests/installation.rs`),
+  `a_delta_file_is_tried_again_after_a_failure_that_was_not_its_own`
+  (`crates/hoike-core/src/install.rs`).
+
+- **An urgent delta pass does not mix signature algorithms in one
+  generation.** After `sig_alg` was changed on the same key and responder
+  certificate (RSA PKCS#1 to PSS, say), an `urgent_revocation = "delta"`
+  pass signed the newly revoked certificates the new way and kept every
+  other response of the generation before, signed the old way; that lasted
+  until the next scheduled pass. It now signs a whole generation, as a pass
+  with `incremental_signing` already did. Test:
+  `an_urgent_pass_does_not_mix_signature_algorithms`
+  (`crates/hoike-sign/tests/incremental_signing.rs`).
+
+- **A signing pass with `sign_threads` above 1 stops when one thread
+  fails.** The other threads went on to sign their whole share against the
+  key — on an HSM or a KMS, every remaining signature of a generation that
+  was already lost — before the error was reported. And a signing thread
+  that panicked while an earlier one had returned an error was never
+  joined, which turned the error into a panic of the signer process. All
+  threads are now told to stop and are joined, and the pass returns the
+  error. Tests: `a_failed_signing_thread_stops_the_others`,
+  `a_panic_in_a_signing_thread_is_an_error_not_a_panic`
+  (`crates/hoike-sign/src/generate.rs`).
+
+- **Syncrepl: a server's silence no longer empties the mirror.** An
+  incremental refresh from 389 DS names nothing as present and ends with
+  `refreshDeletes` false; 0.4.0 applied it as changes only when the root DSE
+  said the server was a 389 DS, and asked after the refresh had been read. A
+  connection that failed at that point, or a root DSE the bind could not read,
+  counted as "not 389 DS": every certificate the refresh had not mentioned was
+  deleted, the revoked ones with them, the mirror was marked complete and the
+  cookie advanced, so nothing brought them back. The server is now asked
+  before the refresh, and a failed read fails the sync. An incremental
+  refresh that names nothing present is applied as changes only from a 389 DS
+  and, from any other server, is not applied: the signer reads the population
+  again instead. Absence deletes only after a present phase. Test:
+  `an_incremental_exchange_without_a_present_phase_never_prunes_by_absence`
+  (`crates/hoike-sign/src/dogtag_sync.rs`); the 389 DS exchange itself is
+  shown by `dogtag_live.rs` in the lab only.
+
+- **Timestamp feed: a change that arrives late is still read.** The feed
+  searched `modifyTimestamp >= cursor`, the cursor being the newest stamp
+  seen. A revocation replicated from another supplier keeps that supplier's
+  stamp and can arrive after a newer one has been seen; after a
+  reconciliation the cursor is the signer's clock, which the directory's may
+  be behind. Either way the change was below the search, the certificate
+  stayed `good`, and only the next reconciliation corrected it — never, with
+  no `reconcile_secs`. The search now starts five minutes before the cursor
+  (rows that have not changed are not rewritten). A later arrival still needs
+  a reconciliation, and `hoike check` warns about a timestamp feed without
+  `reconcile_secs`. Tests: `timestamp_search_reaches_back_past_the_cursor`
+  (`crates/hoike-sign/src/dogtag_sync.rs`),
+  `check_warns_about_a_timestamp_feed_that_never_reconciles`
+  (`crates/hoike-cli/src/main.rs`). No replicated directory has been run.
+
+- **A directory that stops answering no longer stops the signer.** The
+  `dogtag-sync` feeds set no timeout on the connection, the bind or any
+  search. A directory that accepted the connection and then said nothing, or
+  a firewall that dropped the flow during a refresh, held the sync for as
+  long as the process lived, and with it every later pass for that CA; the
+  edges served the last generation until it expired. Connecting (with
+  StartTLS and the TLS handshake) now has 30 seconds, and the bind and each
+  wait for the next entry or result of a search have five minutes; the limit
+  is on silence, so a long refresh that keeps arriving is not cut. The sync
+  then fails with the LDAP error and the next pass tries again. Test:
+  `a_directory_that_stops_answering_fails_the_sync`
+  (`crates/hoike-sign/src/dogtag_sync.rs`).
+
+- **CRL by URL: a cache left by another key no longer blocks the CA's
+  CRLs.** The cache in `state_db/crl-cache/` was read back without being
+  checked against `issuer_cert`, and its `cRLNumber` was what every fetched
+  CRL had to beat. After a CA was re-keyed or replaced under the same label,
+  the new CA's CRLs (numbered from 1) were refused as `replayed` against a
+  cached CRL that itself no longer verified, and the signer produced nothing
+  for that CA until the cache files were deleted. A cache that does not
+  authenticate under the configured issuer is now ignored (audit event
+  `crl_cache_discarded`); an authentic one that has expired still stands. The
+  `replayed` error names `cRLNumber` when that is what decided. A CA whose
+  numbers restart under the *same* key is still refused, as a replay would
+  be. Test: `a_cache_from_another_issuer_key_is_not_a_replay_floor`
+  (`crates/hoike-sign/tests/crl_fetch.rs`).
+
+- **Changelog feed: a backlog is read in one sync whatever the server's size
+  limit.** The feed asks for 5,000 changes at a time and took fewer as the end
+  of the log. 389 DS stops a search by a non-root bind at 2,000 entries, so
+  each sync applied 2,000 changes and stopped; after an outage or a bulk load
+  a revocation at the end of the backlog waited one batch interval per 2,000
+  changes ahead of it (the changelog covers the whole directory). The feed
+  now keeps reading while the directory answers `sizeLimitExceeded`. Test:
+  `a_read_cut_short_by_the_server_is_not_caught_up`
+  (`crates/hoike-sign/src/dogtag_sync.rs`); a backlog above 2,000 changes has
+  not been run against a directory.
+
+- **A full read of the directory refuses one serial on two records.** The
+  syncrepl, timestamp and changelog batches already refused it; the
+  `fullpoll` feed and every reconciliation did not, and the mirror kept
+  whichever record the search returned last — a `VALID` and a `REVOKED`
+  record with one serial were signed by the order of a search. The sync now
+  fails with `duplicate certificate serial <hex> in source` and the mirror is
+  left as it was. Test:
+  `a_full_read_with_one_serial_twice_is_refused_before_any_write`
+  (`crates/hoike-sign/src/dogtag_sync.rs`).
+
+- **Changelog feed: a record the bind cannot read is not taken for a deleted
+  one.** For an add or modify the feed reads the record again, and treated
+  "success, no entry" like `noSuchObject`: the certificate's row was deleted
+  from the mirror. A directory answers that way for an entry that exists and
+  that an access rule hides, so a rule change could take revoked certificates
+  out of the mirror one modify at a time. Only `noSuchObject` now means gone;
+  the other answer fails the sync, which falls back to a full read as for any
+  changelog failure. Test:
+  `a_target_the_bind_cannot_read_is_not_a_deleted_one`
+  (`crates/hoike-sign/src/dogtag_sync.rs`). How 389 DS answers for a hidden
+  entry has not been run in the lab.
+
+- **Dogtag serials are read one way.** `serialno`, the fallback for a record
+  whose `cn` is not a serial, was read in Dogtag's length-prefixed form when
+  the first two digits matched the length of the rest and as a plain decimal
+  otherwise. A plain decimal such as `101234567890` matches by accident and
+  lost its first two digits, so its status went to another serial. `serialno`
+  is now read only in the prefixed form or as `0x` hex; a record with neither
+  that nor a serial `cn` fails the sync (`missing or invalid certificate
+  serial`) instead of being guessed at. Dogtag writes the prefixed form. And a
+  changelog deletion read the `cn` of the deleted entry as decimal, then as
+  bare hex, where a record's `cn` is decimal or `0x` hex: both now use one
+  parser. Test: `a_serial_is_read_one_way_wherever_it_is_written`
+  (`crates/hoike-sign/src/dogtag_sync.rs`).
+
+- **CRL by URL: `fetch_timeout_secs` covers the redirects too.** Each
+  request of a redirect chain had the whole timeout to itself, so a fetch
+  through three redirects could take four times `fetch_timeout_secs`. The
+  time is now counted once from the first request. Test:
+  `the_timeout_covers_the_whole_redirect_chain`
+  (`crates/hoike-sign/tests/crl_fetch.rs`).
+
+- **Signer lease: a pass longer than the lease is no longer thrown away.**
+  Two places signed with nothing renewing the lease. The pass a node runs at
+  start had the one grant it began with, so a first pass longer than
+  `ttl_secs - margin_secs` (45 s by default) was refused its own
+  publication; in `signer` mode the node then exited, and a supervisor
+  restarted it into the same pass. And every later pass ran on the runtime
+  thread it was started from, so on a host with one CPU (or a container
+  limited to one) the renewal task could not run while a pass did. The
+  start-up pass now renews around itself, and scheduled, urgent and
+  on-demand passes leave their thread to the runtime's other tasks. Tests:
+  `a_pass_longer_than_the_lease_is_renewed_around`,
+  `a_blocking_pass_leaves_the_only_worker_to_other_tasks`
+  (`crates/hoike-server/src/lease.rs`). Not run against two real processes:
+  the lease tests with a database have no pass that long.
+
+- **A stalled signer is still stalled after a restart.** With
+  `on_foreign_signer = "stall"` a signer that saw a second signer stops
+  "until an administrator activates it" — but the stall was held in memory,
+  so a crash, a supervisor restart or a reboot ended it, and the node signed
+  its start-up pass before gossip was up to show it the other signer again.
+  The stall is now recorded in `<state_db>/signer-stalled.json` when it
+  happens; a node that starts with the record runs no start-up pass, reports
+  `stalled`, and `hoike sign --config` refuses. `POST
+  /api/admin/signer/activate` removes the record. Tests:
+  `a_stalled_signer_is_still_stalled_after_a_restart`
+  (`crates/hoike-cli/tests/signer_failover.rs`),
+  `a_stall_outlives_the_process_and_ends_with_activation`
+  (`crates/hoike-server/src/signer_control.rs`).
+
+- **Signer lease: a new holder is not stalled by the fleet catching up.**
+  With `[signer.lease]` and `on_foreign_signer = "stall"`, a signer that took
+  the lease over while a generation behind — it was not delivered the last
+  holder's last one, or that holder published it late — stalled on the first
+  announcement of that generation, from the old holder or from any edge
+  re-announcing what it holds. It then kept the lease and signed nothing more
+  until an operator activated it, which is the failover the lease exists to
+  make unattended. A holder now leaves out the epochs its lease accounts
+  for: all of them until one of its own generations is cleared, and after
+  that any epoch below its own. An epoch past its own, its own epoch under
+  another manifest, and another producer are a second signer as before; a
+  node without a lease is unchanged. Tests:
+  `a_new_holder_behind_the_fleet_is_not_stalled_by_what_the_lease_numbered`
+  (`crates/hoike-server/src/signer_control.rs`),
+  `a_holder_accounts_for_what_the_one_counter_numbered`
+  (`crates/hoike-core/src/lease.rs`).
+
+- **A stall stops the pass that is running, not only the next one.** A
+  signer checked whether it was held once, before a pass. A second signer
+  seen while the pass was signing — minutes, for a large CA or several — was
+  audited as `signer_stalled`, and the pass still signed, wrote and
+  announced every CA it had left. A pass now asks again before each CA and
+  before each generation is cleared and written: the generation in hand is
+  dropped (`signer_generation_discarded`, and the sign routes answer with the
+  reason), and the remaining CAs are not signed. Tests:
+  `a_node_held_in_the_middle_of_a_pass_publishes_nothing`
+  (`crates/hoike-sign/tests/signer_lease.rs`),
+  `a_pass_under_way_is_told_of_a_stall`
+  (`crates/hoike-server/src/signer_control.rs`).
+
+- **One CA that cannot be signed no longer holds back the others.** A pass
+  over every CA (scheduled, or `POST /api/admin/sign/all`) stopped at the
+  first CA that failed and reported only the failure. The CAs signed before
+  it were already in the bundle directory, but the node neither loaded nor
+  announced them: a combined signer went on serving their old generation,
+  pull-on-announce edges were never told, and — without a lease — the node's
+  own mark did not move, so the next pass gave the same epoch to a different
+  manifest, which an edge reading a shared directory refuses as a fork. The
+  CAs after it were not signed at all. A pass now tries every CA, loads and
+  announces what it signed, and reports each failure under its CA
+  (`signer_generation_failed` now carries `ca` for these passes).
+  `sign/all` still answers `500` when any CA failed; the body adds `failed`
+  and lists the `scopes` that were signed. The start-up pass is unchanged.
+  Test: `a_pass_publishes_the_cas_it_signed_when_another_fails`
+  (`crates/hoike-server/tests/e2e.rs`). The scheduled loop shares the
+  function but has no test of its own.
+
+- **Signer lease: a store that is behind the fleet is said, not found out.**
+  The lease's counter keeps a holder's epochs above the fleet's only once it
+  has caught up with them. On a store that is new, emptied or restored, the
+  holder's own mark is all there is, and a holder that is not level repeats
+  epochs every other node refuses. `hoike check --online` now warns for a CA
+  whose counter is behind the epoch this node holds, and for a CA with no
+  counter on a node that holds none of its generations; a holder's first
+  generation on a store that has cleared none is audited as
+  `signer_lease_first_generation`. The runbook's restore procedure now
+  covers first enabling the lease. Nothing is refused. Test:
+  `a_store_behind_the_node_is_said_before_the_lease_is_taken`
+  (`crates/hoike-core/src/lease.rs`).
+
+- **Signer lease: a database that never answers cannot hold a signer.** A
+  call to the lease store was bounded by the database client's and the
+  server's own timeouts, and for PostgreSQL the server's statement timeout
+  was the only bound on a statement once sent. A server that accepted the
+  call and then went silent — frozen, or behind a device that acknowledges
+  and drops — could hold a renewal, and the signing pass waiting on it,
+  indefinitely, with nothing logged. A signer now gives a call up itself,
+  after three call timeouts and a second (16 s with the default `ttl_secs`),
+  reports the store unreachable, and uses a new connection for the next
+  call. Test: `a_call_the_store_never_answers_is_given_up`
+  (`crates/hoike-sign/src/mirror/lease.rs`), against a stand-in connection;
+  not exercised against a real hung PostgreSQL or MariaDB server.
+
+- **Signer lease: a lost lease and a failed release are reported.** Two
+  reports were missing. A lease that a signing pass found gone (the store
+  refused the epoch or the confirmation) was dropped quietly, and the
+  renewal after it reported "not held" without `signer_lease_lost` — the
+  audit record of the takeover as this node saw it. And `POST
+  /api/admin/signer/release` answered `ok` when the database could not be
+  told: the node stopped signing, but the lease stayed live in the database
+  for up to a TTL while the operator expected the other signer at once. The
+  renewal now reports the loss, and the release answer and
+  `signer_lease_released` carry `store_error` when the store was not told.
+  The runbook now says that every signer of a lease needs the same `[[ca]]`
+  set. Tests: `a_lease_a_pass_found_lost_is_reported_lost`,
+  `a_release_the_store_did_not_hear_is_said`
+  (`crates/hoike-core/src/lease.rs`).
+
+- **Signer lease: the database account needs the right to create a table
+  only once.** The runbook said so; the code ran `CREATE TABLE IF NOT
+  EXISTS` on every new connection, and both PostgreSQL and MariaDB refuse
+  that to an account without the right to create even when the table is
+  there. A signer whose account had been reduced to the rights on the table
+  could not connect, so no signer held the lease and none signed. A
+  connection now goes on when the table answers. Test:
+  `an_account_that_cannot_create_the_table_uses_the_one_that_is_there`
+  (`crates/hoike-sign/src/mirror/lease.rs`), on the rule alone: what each
+  server answers to an account without the right is for the SQL lab to show.
+
+- **Signer lease: the database clears one bundle per epoch.** The
+  confirmation that lets a signed bundle out checked the holder, the term
+  and that the epoch was the last one handed out, not whether that epoch had
+  already been cleared for a different bundle. The statement now refuses
+  that, in PostgreSQL, MariaDB and the in-memory store; asking again for
+  the same bundle is still answered yes. It is the store's last word when
+  two hosts run under one `holder` name, which the runbook now warns
+  against. The table is unchanged, and a signer on 0.4.0 and one on this
+  release share it. Test: `an_epoch_is_cleared_for_one_bundle`
+  (`crates/hoike-core/src/lease.rs`) for the in-memory store; the SQL
+  statements have the same assertion in the SQL lab tests, not run here.
+
 ## [0.4.0] — 2026-12-28
 
 Running more than one signer, moving only what changed, and seeing what a

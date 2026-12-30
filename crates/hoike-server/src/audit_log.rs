@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use hoike_core::audit_log::{ChainWriter, CheckpointKey};
+use hoike_core::audit_log::{ChainWriter, CheckpointKey, Resume};
 use tracing::field::{Field, Visit};
 use tracing_subscriber::Layer;
 
@@ -48,13 +48,19 @@ pub struct Options {
     pub checkpoint_key: Option<CheckpointKey>,
     /// Also hand every record to journald at this socket.
     pub journal_socket: Option<PathBuf>,
+    /// Keep the head of the chain in this file, and hold the audit file to
+    /// it at the next start (`ChainWriter::open_with_head`).
+    pub head_file: Option<PathBuf>,
 }
 
 /// Start writing audit records to `path`, continuing the chain in it.
 /// Called once, at startup; a second call is an error. A journal socket
 /// that is not there is an error too: a node told to send its records to
 /// journald and unable to does not start.
-pub fn open(path: &Path, options: Options) -> std::io::Result<()> {
+///
+/// Returns how the file stood against the head kept of it, for the caller
+/// to put in the record of this start.
+pub fn open(path: &Path, options: Options) -> std::io::Result<Resume> {
     let journal = match options.journal_socket {
         Some(socket) => {
             if !socket.exists() {
@@ -63,18 +69,24 @@ pub fn open(path: &Path, options: Options) -> std::io::Result<()> {
                     format!("no journald socket at {}", socket.display()),
                 ));
             }
-            Some((UnixDatagram::unbound()?, socket))
+            Some((journal_socket()?, socket))
         }
         None => None,
     };
+    let writer = match options.head_file.as_deref() {
+        Some(head) => ChainWriter::open_with_head(path, head)?,
+        None => ChainWriter::open(path)?,
+    };
+    let resume = writer.resume().clone();
     let sink = Sink {
-        writer: ChainWriter::open(path)?,
+        writer,
         key: options.checkpoint_key,
         unsigned: 0,
         journal,
     };
     SINK.set(Mutex::new(sink))
-        .map_err(|_| std::io::Error::other("the audit file is already open"))
+        .map_err(|_| std::io::Error::other("the audit file is already open"))?;
+    Ok(resume)
 }
 
 /// Whether [`open`] has named a file.
@@ -145,13 +157,32 @@ impl Sink {
         };
         // One entry per record: the record is one line, so the plain
         // `FIELD=value` form holds it. Priority 5 is "notice".
-        let entry = format!("PRIORITY=5\nSYSLOG_IDENTIFIER={JOURNAL_IDENTIFIER}\nMESSAGE={line}\n");
-        if let Err(e) = socket.send_to(entry.as_bytes(), path) {
+        if let Err(e) = hand_to_journal(socket, path, &line) {
             if JOURNAL_FAILURES.fetch_add(1, Ordering::Relaxed) % 1000 == 0 {
                 eprintln!("hoike: audit record not handed to journald: {e}");
             }
         }
     }
+}
+
+/// The socket records are handed to journald on.
+///
+/// Not one that waits. A datagram to a socket whose queue is full blocks
+/// the sender until the reader takes one, and the sender here holds the
+/// audit file's lock on the thread that raised the event: a journald that
+/// stopped reading would stop every thread with something to record, the
+/// ones answering requests among them. A record journald has no room for
+/// is counted as not handed over; it is in the file.
+fn journal_socket() -> std::io::Result<UnixDatagram> {
+    let socket = UnixDatagram::unbound()?;
+    socket.set_nonblocking(true)?;
+    Ok(socket)
+}
+
+/// Hand one record to journald at `path`.
+fn hand_to_journal(socket: &UnixDatagram, path: &Path, line: &str) -> std::io::Result<()> {
+    let entry = format!("PRIORITY=5\nSYSLOG_IDENTIFIER={JOURNAL_IDENTIFIER}\nMESSAGE={line}\n");
+    socket.send_to(entry.as_bytes(), path).map(|_| ())
 }
 
 /// The layer to add to the process's subscriber. It takes events on the
@@ -226,6 +257,32 @@ mod tests {
     use super::*;
     use tracing_subscriber::prelude::*;
 
+    /// journald reads its socket when it can. While it does not — stopped,
+    /// hung, or its socket held open by systemd with nothing behind it —
+    /// the socket's queue fills, and a record handed over then must fail,
+    /// not wait: the hand-over is made under the audit file's lock, on the
+    /// thread that raised the event.
+    #[test]
+    fn a_journal_that_is_not_reading_does_not_hold_the_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket_path = dir.path().join("journal.socket");
+        // Bound and never read.
+        let _journal = UnixDatagram::bind(&socket_path).unwrap();
+        let (done, outcome) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let socket = journal_socket().unwrap();
+            let line = "x".repeat(4096);
+            // Far more than a socket queues.
+            let refused =
+                (0..100_000).find_map(|_| hand_to_journal(&socket, &socket_path, &line).err());
+            let _ = done.send(refused.map(|e| e.kind()));
+        });
+        let refused = outcome
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("the hand-over waits for journald to read");
+        assert_eq!(refused, Some(std::io::ErrorKind::WouldBlock));
+    }
+
     /// One test: the file is process-wide.
     #[test]
     fn audit_events_and_nothing_else_reach_the_file_in_a_chain() {
@@ -252,6 +309,7 @@ mod tests {
             let options = Options {
                 checkpoint_key: Some(key),
                 journal_socket: Some(socket_path.clone()),
+                head_file: None,
             };
             open(&path, options).unwrap();
             assert!(open(&path, Options::default()).is_err());

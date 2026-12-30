@@ -394,6 +394,7 @@ max_request = 8192
 # [signer]                      # signer and combined nodes only
 # standby = false               # true: sign nothing until POST /api/admin/signer/activate
 # on_foreign_signer = "alert"   # or "stall": stop signing when another signer is seen (needs gossip)
+# other_signers = ["signer-2"]  # with "stall": only these gossip nodes stall this one; unset, any node does
 # chain_generations = false     # true: each generation names its predecessor; upgrade every edge first
 # sign_threads = 1              # threads that sign in a pass; the bundle is the same, the pass is shorter
 #
@@ -610,8 +611,9 @@ bytes are the announced manifest, and installs them with the same admission
 `hoike import` performs: seal trust, scope authorization, rollback and
 continuity. It fetches only `http(s)` URLs under `/.well-known/ahu/` on a host
 in `allowed_hosts`, follows no redirect, uses no proxy, and stops reading at
-`max_bundle_bytes`. A failed fetch leaves the node serving what it had and the
-host is left alone for 30 seconds, doubling to 10 minutes. An announcement of
+`max_bundle_bytes`. A failed fetch leaves the node serving what it had, and
+what that peer announces at that host is left alone for 30 seconds, doubling
+to 10 minutes; what another peer announces at the same host is still fetched. An announcement of
 the node's own epoch under a different manifest is reported as a fork
 (`bundle_pull_fork`) and not fetched. An active signer pulls nothing; a
 standby signer pulls like an edge. Gossip still carries no status: with
@@ -781,7 +783,8 @@ issuer_cert = "/etc/hoike/issuer.der"
   `error`, `rejected`, `replayed`), `hoike_crl_fetch_age_seconds{ca}`,
   `hoike_crl_next_update_seconds{ca}`; alerts `HoikeCrlFetchFailing` and
   `HoikeCrlExpiringSoon`. Audit events: `crl_fetched`, `crl_fetch_rejected`,
-  `crl_fetch_replayed`. The admin config view carries `crl_fetch` per CA.
+  `crl_fetch_replayed`, and `crl_cache_discarded` when the cache on disk does
+  not authenticate under `issuer_cert` (a re-keyed CA) and is ignored. The admin config view carries `crl_fetch` per CA.
 
 Build with `pkcs11` for that signing key, `dogtag-sync` for directory sources,
 and `tls` when configuring TLS/mTLS. A configured security feature that is not
@@ -1017,7 +1020,10 @@ mirror_backend = "sqlite"     # sqlite (default) | postgres | mariadb
 
 > **`tls` defaults to `"none"`, and that default is inconsistent with the rest
 > of the tree.** With `tls` unset, the directory bind password crosses the
-> network in cleartext. Every other transport added since requires an explicit
+> network in cleartext, and so do the certificate records, which unlike a CRL
+> are not signed: whoever can alter the search on the wire can make a revoked
+> certificate read `VALID`, and the signer signs `good`. `hoike check` warns
+> about both, with or without a bind. Every other transport added since requires an explicit
 > decision — cleartext forwarding needs `forward_insecure`, and the SQL mirror
 > backends take either verified TLS or `sslmode=disable` / `ssl-mode=DISABLED`
 > spelled out, which warns loudly at open. The LDAP path kept a permissive default for backward
@@ -1037,12 +1043,21 @@ Feed semantics and delete visibility:
   never a silent skip. Upgrading from a JSON checkpoint (which carries no
   changenumber cursor) runs one such reconciliation to establish the cursor;
   the population is reconciled in place, not cleared and re-bootstrapped.
+  A deletion is applied by the serial in the deleted entry's `cn`, and the
+  changelog does not say what kind of entry it was: `base_dn` must be the
+  certificate repository itself (`ou=certificateRepository,ou=ca,...`), not
+  a suffix that also holds other entries named `cn=<number>`.
   Needs the retro changelog plugin on the 389 DS instance; a directory
   without it (`cn=changelog` absent) escalates every sync to a warned full
   poll — run `feed = "timestamp"` (with `reconcile_secs`) or `"fullpoll"`
   there instead.
-- **`timestamp`** — searches `modifyTimestamp >= cursor`; cheap and universally
-  available, but **cannot see deletions** between reconciliations. A timestamp
+- **`timestamp`** — searches `modifyTimestamp` from five minutes before its
+  cursor; cheap and universally available, but **cannot see deletions**
+  between reconciliations, **nor a change that reaches the directory more
+  than five minutes after the stamp it carries** (a replica that lags its
+  supplier, a directory clock far behind the signer's). Such a revocation is
+  read only by the next reconciliation, so set `reconcile_secs` whatever the
+  completeness claim; `hoike check` warns when it is absent. A timestamp
   CA may claim `authoritative-complete` only with `reconcile_secs` set; a
   generation whose delete view is older than that bound is downgraded to
   `partial` loudly — an audit event, the

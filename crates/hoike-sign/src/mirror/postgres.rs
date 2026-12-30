@@ -978,6 +978,25 @@ mod tests {
             .to_string()
     }
 
+    /// A DSN that does not parse is reported without any of its text: an
+    /// unquoted password with a space in it makes the rest of the password
+    /// an "option", and the client library names the option it did not
+    /// know.
+    #[test]
+    fn a_malformed_dsn_is_reported_without_its_text() {
+        let none = MirrorTls::default();
+        for dsn in [
+            "host=db user=hoike password=correct horse=battery sslmode=disable",
+            "postgres://hoike:secret@db/mirror?hunter2=x&sslmode=disable",
+        ] {
+            let err = gate_err(dsn, &none);
+            assert!(err.contains("invalid DSN"), "{err}");
+            for part in ["horse", "battery", "hunter2", "secret", "correct"] {
+                assert!(!err.contains(part), "{err}");
+            }
+        }
+    }
+
     fn some_ca() -> MirrorTls {
         MirrorTls {
             ca: Some("/nonexistent/ca.pem".into()),

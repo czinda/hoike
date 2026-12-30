@@ -165,6 +165,12 @@ impl GossipVerifier {
         }
     }
 
+    /// Whether a signed frame this verifier accepts was signed by the key
+    /// provisioned for the node it names.
+    pub(crate) fn binds_origins(&self) -> bool {
+        !self.identities.is_empty()
+    }
+
     /// The explicit inbound policy this verifier enforces.
     pub fn auth_mode(&self) -> AuthMode {
         self.mode

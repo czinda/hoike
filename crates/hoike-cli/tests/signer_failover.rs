@@ -476,3 +476,67 @@ fn a_cold_standby_is_brought_level_with_hoike_import() {
     let (epoch, link, _) = epoch_and_link(&standby.bundle());
     assert_eq!((epoch, link), (3, Some(last_digest)));
 }
+
+/// A stall is the node's record that it saw a second signer, and only an
+/// operator ends it. A restart — a crash, a supervisor, a reboot — does not:
+/// the node comes back stalled, signs nothing at start, and says why.
+#[test]
+fn a_stalled_signer_is_still_stalled_after_a_restart() {
+    let root = tempfile::tempdir().unwrap();
+    let now = now();
+    let issuer_key = SigningKey::from_bytes((&[0x23; 32]).into()).unwrap();
+    let issuer_der = certificate(&issuer_key, now - 60, now + 86400);
+    let crl = signed_crl(&issuer_key, &issuer_der, now);
+
+    let mut signer = Host::new(root.path(), "signer", &issuer_der, &crl, false);
+    signer.start();
+    let first = fs::read(signer.bundle()).unwrap();
+    assert_eq!(epoch_and_link(&signer.bundle()).0, 1);
+    signer.kill();
+
+    // What the node writes when an announcement stalls it.
+    let record = signer.dir.join("state/signer-stalled.json");
+    fs::write(
+        &record,
+        r#"{"ca":"test","origin_node":"signer-b","producer_id":"hoike-combined","epoch":7,
+            "manifest_digest":"00","local_epoch":1,"seen_unix":1}"#,
+    )
+    .unwrap();
+
+    signer.start();
+    assert!(
+        fs::read(signer.bundle()).unwrap() == first,
+        "a stalled signer must not sign at start"
+    );
+    let token = signer.login();
+    let (status, body) = signer.admin("GET", "/signer", Some(&token), "");
+    assert_eq!(
+        (status, body["state"].as_str()),
+        (200, Some("stalled")),
+        "{body}"
+    );
+    assert_eq!(body["stalled_by"]["origin_node"], "signer-b", "{body}");
+    let (status, body) = signer.admin("POST", "/sign/all", Some(&token), "");
+    assert_eq!(status, 409, "{body}");
+    assert!(signer.answers_revoked(), "a stalled signer still answers");
+
+    // The one-pass command is the same signer.
+    let pass = signer
+        .command()
+        .args(["sign", "--config", "hoike.toml"])
+        .output()
+        .unwrap();
+    assert!(!pass.status.success(), "{pass:?}");
+
+    // An operator ends it, and it stays ended.
+    let (status, body) = signer.admin("POST", "/signer/activate", Some(&token), "");
+    assert_eq!(
+        (status, body["was"].as_str()),
+        (200, Some("stalled")),
+        "{body}"
+    );
+    assert!(!record.exists(), "activation removes the record");
+    signer.kill();
+    signer.start();
+    assert_eq!(epoch_and_link(&signer.bundle()).0, 2);
+}

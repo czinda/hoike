@@ -298,6 +298,9 @@ pub struct CommittedBundle {
 /// with persistent anti-rollback state.
 pub struct ResponderState {
     scope_map: ArcSwap<ScopeMap>,
+    /// What [`Self::committed_bundles`] answers: the working set's bundles
+    /// with their snapshot files, swapped whenever the working set is.
+    committed: ArcSwap<Vec<CommittedBundle>>,
     pub config: Config,
     state_store: Mutex<StateStore>,
     /// Retained writer lock (F04). Every clone of this responder — the
@@ -309,14 +312,20 @@ pub struct ResponderState {
     writer_guard: Arc<StateDirectoryLock>,
     /// Per CA label, the newest revocation served and the last measured lag.
     propagation: Mutex<HashMap<String, Propagation>>,
-    /// The delta file last examined for each CA, by size and modification
-    /// time, so that a poll does not parse the same file again.
-    delta_files_seen: Mutex<HashMap<String, (u64, std::time::SystemTime)>>,
+    /// The delta file last examined for each CA — its size and modification
+    /// time — and the generation this node held for the CA once that was
+    /// done, so that a poll does not parse the same file again for the same
+    /// generation.
+    delta_files_seen: Mutex<HashMap<String, DeltaFileSeen>>,
     /// The bundle files as they were when startup or a poll last loaded
     /// them. `None` after a start that recovered from committed snapshots
     /// and after any reload that failed.
     polled_files: Mutex<Option<Vec<FileStamp>>>,
 }
+
+/// A delta file as it was examined: size, modification time, and the
+/// manifest digest of the generation held afterwards (`None`: none held).
+type DeltaFileSeen = (u64, std::time::SystemTime, Option<[u8; 32]>);
 
 /// What identifies one bundle file on disk without reading it.
 ///
@@ -490,8 +499,10 @@ impl ResponderState {
                         &mut entries,
                     );
                     state_store.commit(candidate)?;
+                    let scope_map = ScopeMap::new(entries, vec![bundle]);
                     return Ok(Self {
-                        scope_map: ArcSwap::from_pointee(ScopeMap::new(entries, vec![bundle])),
+                        committed: ArcSwap::from_pointee(committed_in(&scope_map, &state_store)),
+                        scope_map: ArcSwap::from_pointee(scope_map),
                         config,
                         state_store: Mutex::new(state_store),
                         writer_guard: guard,
@@ -518,6 +529,7 @@ impl ResponderState {
         let mut propagation = HashMap::new();
         note_propagation(&mut propagation, &scope_map, unix_now());
         Ok(ResponderState {
+            committed: ArcSwap::from_pointee(committed_in(&scope_map, &state_store)),
             scope_map: ArcSwap::from_pointee(scope_map),
             config,
             state_store: Mutex::new(state_store),
@@ -690,11 +702,18 @@ impl ResponderState {
 
     /// Put a working set into service, noting what it says about how long
     /// revocations take to arrive. Every swap goes through here.
-    fn serve(&self, map: ScopeMap) {
+    fn serve(&self, map: ScopeMap, store: &StateStore) {
         if let Ok(mut seen) = self.propagation.lock() {
             note_propagation(&mut seen, &map, unix_now());
         }
+        self.committed.store(Arc::new(committed_in(&map, store)));
         self.scope_map.store(Arc::new(map));
+    }
+
+    /// Hold the state store as an installation or a reload does.
+    #[cfg(test)]
+    pub(crate) fn hold_state_store(&self) -> std::sync::MutexGuard<'_, StateStore> {
+        self.state_store.lock().unwrap()
     }
 
     /// Per-bundle scope details (label, epoch, completeness, entry count, and
@@ -794,10 +813,59 @@ impl ResponderState {
             .lock()
             .map_err(|e| CoreError::StateStore(format!("state store lock poisoned: {e}")))?;
         let result = crate::install::install_into(&self.config, label, bytes, &mut store)?;
-        let scope_map = load_scope_map(&self.config, &mut store)?;
-        self.serve(scope_map);
+        let from_snapshots = self.serve_installed(label, &mut store)?;
+        drop(store);
+        if from_snapshots {
+            self.forget_polled_files();
+        }
         info!(ca = label, "bundle installed on the running node");
         Ok(result)
+    }
+
+    /// Put into service what an installation for `label` has just committed.
+    ///
+    /// The working set is rebuilt from the configured bundle files, as a
+    /// reload does. That can fail after the commit: the configured path was
+    /// not published (`InstallResult::publication_warning`) and still holds
+    /// the generation before, which the marks just written refuse; or
+    /// another CA's file does not load. The installation stands either way —
+    /// the descriptor is the commit point — so the working set is then built
+    /// from the committed snapshots, as a start that finds its bundle files
+    /// refused does. Returns whether it was.
+    fn serve_installed(&self, label: &str, store: &mut StateStore) -> Result<bool> {
+        let configured = match load_scope_map(&self.config, store) {
+            Ok(scope_map) => {
+                self.serve(scope_map, store);
+                return Ok(false);
+            }
+            Err(error) => error,
+        };
+        let mut committed = self.config.clone();
+        for ca in &mut committed.ca {
+            match store.active_bundles().get(&ca.label) {
+                Some(snapshot) => ca.bundle_file = Some(snapshot.clone()),
+                None => return Err(configured),
+            }
+        }
+        let scope_map = load_scope_map(&committed, store)?;
+        self.serve(scope_map, store);
+        warn!(
+            target: "audit",
+            event = "bundle_served_from_snapshot",
+            ca = label,
+            error = %configured,
+            "the installation is committed, but the configured bundle files do not load; \
+             serving the committed snapshots"
+        );
+        Ok(true)
+    }
+
+    /// Make the next poll reload: the configured files are not what is
+    /// served, and a poll that found them unchanged would say nothing.
+    fn forget_polled_files(&self) {
+        if let Ok(mut polled) = self.polled_files.lock() {
+            *polled = None;
+        }
     }
 
     /// Install the full bundle a delta stands for on this running node.
@@ -816,8 +884,11 @@ impl ResponderState {
         let outcome =
             crate::install::install_delta_into(&self.config, label, delta_bytes, &mut store)?;
         if matches!(outcome, crate::install::DeltaOutcome::Installed(_)) {
-            let scope_map = load_scope_map(&self.config, &mut store)?;
-            self.serve(scope_map);
+            let from_snapshots = self.serve_installed(label, &mut store)?;
+            drop(store);
+            if from_snapshots {
+                self.forget_polled_files();
+            }
             info!(
                 ca = label,
                 "delta applied and installed on the running node"
@@ -840,19 +911,46 @@ impl ResponderState {
             let Ok(meta) = std::fs::metadata(&path) else {
                 continue;
             };
-            let stamp = (meta.len(), meta.modified().unwrap_or(std::time::UNIX_EPOCH));
-            {
-                let Ok(mut seen) = self.delta_files_seen.lock() else {
-                    continue;
-                };
-                if seen.get(&ca.label) == Some(&stamp) {
-                    continue;
-                }
-                seen.insert(ca.label.clone(), stamp);
+            let held = || {
+                self.committed
+                    .load()
+                    .iter()
+                    .find(|bundle| bundle.label == ca.label)
+                    .map(|bundle| bundle.manifest_digest)
+            };
+            let (len, modified) = (meta.len(), meta.modified().unwrap_or(std::time::UNIX_EPOCH));
+            // What a delta is to this node depends on the generation the
+            // node holds: one that came before its base is for this node
+            // once the base has. So the same file is looked at again when
+            // the generation held has changed since.
+            let examined = self
+                .delta_files_seen
+                .lock()
+                .is_ok_and(|seen| seen.get(&ca.label) == Some(&(len, modified, held())));
+            if examined {
+                continue;
             }
             let outcome = std::fs::read(&path)
                 .map_err(CoreError::from)
                 .and_then(|bytes| self.install_delta(&ca.label, &bytes));
+            // Remembered once it is decided: installed, not for this
+            // generation, or refused for what the file holds. A failure to
+            // read the file or to write state says nothing about the file,
+            // and the next poll tries again.
+            let undecided = matches!(
+                outcome,
+                Err(CoreError::Io(_)
+                    | CoreError::StateStore(_)
+                    | CoreError::StateLock(_)
+                    | CoreError::DurabilityUncertain { .. })
+            );
+            if let Ok(mut seen) = self.delta_files_seen.lock() {
+                if undecided {
+                    seen.remove(&ca.label);
+                } else {
+                    seen.insert(ca.label.clone(), (len, modified, held()));
+                }
+            }
             results.push(DeltaFileResult {
                 label: ca.label.clone(),
                 path,
@@ -865,35 +963,13 @@ impl ResponderState {
     /// The committed snapshot of every bundle being served, by CA label:
     /// the immutable file under `state_db/generations/`, never a configured
     /// path that a writer may be replacing.
+    ///
+    /// Answered from a copy made when the working set was last put into
+    /// service, without the state store: an installation or a reload holds
+    /// that for as long as it verifies, snapshots and syncs a bundle, and
+    /// this is called from request handlers on the OCSP listener.
     pub fn committed_bundles(&self) -> Vec<CommittedBundle> {
-        let Ok(store) = self.state_store.lock() else {
-            return Vec::new();
-        };
-        let map = self.scope_map.load();
-        let mut out: Vec<CommittedBundle> = Vec::new();
-        for entry in map.entries.scopes() {
-            if out.iter().any(|b| b.label == entry.ca_label) {
-                continue;
-            }
-            let Some(path) = store.active_bundles().get(&entry.ca_label) else {
-                continue;
-            };
-            let bundle = &map.bundles[entry.bundle_idx];
-            out.push(CommittedBundle {
-                label: entry.ca_label.clone(),
-                path: path.clone(),
-                producer_id: bundle.manifest.producer_id.clone(),
-                manifest_digest: ahu::manifest_digest(&bundle.manifest_bytes),
-                scopes: bundle
-                    .manifest
-                    .ca_scopes
-                    .iter()
-                    .map(|s| (s.issuer_key_hash.clone(), s.epoch))
-                    .collect(),
-            });
-        }
-        out.sort_by(|a, b| a.label.cmp(&b.label));
-        out
+        Vec::clone(&self.committed.load())
     }
 
     /// [`reload`](Self::reload), unless the bundle files are the ones the last
@@ -939,10 +1015,39 @@ impl ResponderState {
             .iter()
             .map(|b| b.manifest.entry_count)
             .sum();
-        self.serve(scope_map);
+        self.serve(scope_map, &store);
         info!(total_entries = total, "all bundles reloaded");
         Ok(())
     }
+}
+
+/// The bundles of a working set with the snapshot files `store` records for
+/// their labels, ordered by label.
+fn committed_in(map: &ScopeMap, store: &StateStore) -> Vec<CommittedBundle> {
+    let mut out: Vec<CommittedBundle> = Vec::new();
+    for entry in map.entries.scopes() {
+        if out.iter().any(|b| b.label == entry.ca_label) {
+            continue;
+        }
+        let Some(path) = store.active_bundles().get(&entry.ca_label) else {
+            continue;
+        };
+        let bundle = &map.bundles[entry.bundle_idx];
+        out.push(CommittedBundle {
+            label: entry.ca_label.clone(),
+            path: path.clone(),
+            producer_id: bundle.manifest.producer_id.clone(),
+            manifest_digest: ahu::manifest_digest(&bundle.manifest_bytes),
+            scopes: bundle
+                .manifest
+                .ca_scopes
+                .iter()
+                .map(|s| (s.issuer_key_hash.clone(), s.epoch))
+                .collect(),
+        });
+    }
+    out.sort_by(|a, b| a.label.cmp(&b.label));
+    out
 }
 
 /// The entry a request is answered from.
@@ -991,25 +1096,36 @@ fn find_entry<'m>(
         crate::certid::alternate_entry_key(&cert_id.certid_der).and_then(|other| search(&other))
     })?;
 
+    // Any client can ask for a serial two scopes hold, as often as it
+    // likes: the collision is said at a bounded pace, with how many were
+    // passed over. The server counts every one
+    // (`hoike_routing_collisions_total`, from `LookupResult::scopes_matched`).
+    static SAID: crate::audit_log::Paced = crate::audit_log::Paced::new();
     if found.matched > 1 {
-        warn!(
-            count = found.matched,
-            serial = hex::encode(&cert_id.serial_number),
-            issuer_key_hash = hex::encode(&cert_id.issuer_key_hash),
-            answered_from = found.entry.ca_label,
-            "multiple scopes hold entry for same serial — answering from first by config order"
-        );
-        // Audited as well as logged: a wrong-status investigation starts
-        // from the audit trail, and the warn! line above can be filtered out
-        // by level.
-        warn!(
-            target: "audit",
-            event = "routing_collision",
-            scopes = found.matched,
-            serial = %hex::encode(&cert_id.serial_number),
-            ca = found.entry.ca_label,
-            "several CA scopes answer for one serial"
-        );
+        if let Some(unrecorded_since_last) =
+            SAID.due_now(crate::audit_log::CLIENT_EVENT_INTERVAL_SECS)
+        {
+            warn!(
+                count = found.matched,
+                serial = hex::encode(&cert_id.serial_number),
+                issuer_key_hash = hex::encode(&cert_id.issuer_key_hash),
+                answered_from = found.entry.ca_label,
+                unrecorded_since_last,
+                "multiple scopes hold entry for same serial — answering from first by config order"
+            );
+            // Audited as well as logged: a wrong-status investigation starts
+            // from the audit trail, and the warn! line above can be filtered
+            // out by level.
+            warn!(
+                target: "audit",
+                event = "routing_collision",
+                scopes = found.matched,
+                serial = %hex::encode(&cert_id.serial_number),
+                ca = found.entry.ca_label,
+                unrecorded_since_last,
+                "several CA scopes answer for one serial"
+            );
+        }
     }
     Some(found)
 }
@@ -1255,6 +1371,18 @@ fn find_newest_bundle(dir: &Path) -> Result<std::path::PathBuf> {
     let mut best: Option<(std::path::PathBuf, u64)> = None;
     for path in &ahu_files {
         let max_epoch = match ahu::Bundle::from_file(path) {
+            // A delta has the extension and its target's epoch, and is
+            // never what is served. Chosen, it is refused at admission and
+            // the bundle beside it is not loaded. (It is not applied here
+            // either: that needs a `[[ca]]` block to name the bundle it
+            // belongs to.)
+            Ok(bundle) if bundle.manifest.bundle_type == ahu::BundleType::Delta => {
+                tracing::debug!(
+                    path = %path.display(),
+                    "a delta is not a bundle to serve; not considered"
+                );
+                continue;
+            }
             Ok(bundle) => bundle
                 .manifest
                 .ca_scopes

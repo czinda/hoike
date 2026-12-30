@@ -35,6 +35,20 @@ pub fn authenticate_bundle(
     now: u64,
 ) -> Result<SealVerification> {
     verify_structure(bundle)?;
+    authenticate_seal(bundle, storage, now)
+}
+
+/// [`authenticate_bundle`] without the structural check: the CMS seal over
+/// `manifest_bytes` under the configured trust, and the scope restrictions
+/// against the decoded manifest. Says nothing about the index and data
+/// sections. For a manifest and seal that arrive ahead of their records (a
+/// delta's target), so that a seal this node does not accept is refused
+/// before the records are put together.
+pub(crate) fn authenticate_seal(
+    bundle: &Bundle,
+    storage: &StorageConfig,
+    now: u64,
+) -> Result<SealVerification> {
     let has_trust_anchors = storage
         .seal_trust_anchors
         .as_ref()

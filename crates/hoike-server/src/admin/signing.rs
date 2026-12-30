@@ -52,7 +52,11 @@ pub async fn sign_ca(
             .into_response();
     }
     let gen_start = std::time::Instant::now();
-    let signed = match hoike_sign::sign_and_write_scope(&state.admin.config, &sources, ca_config) {
+    // Off the worker, like the signer loop's passes: the lease renewal is a
+    // task of this runtime.
+    let signed = match crate::lease::off_the_worker(|| {
+        hoike_sign::sign_and_write_scope(&state.admin.config, &sources, ca_config)
+    }) {
         Ok(signed) => signed,
         Err(e) => {
             crate::obs::record_signer_generation_failure("on_demand");
@@ -154,25 +158,42 @@ pub async fn sign_all(State(state): State<AppState>, auth: Authenticated) -> imp
             .into_response();
     }
     let gen_start = std::time::Instant::now();
-    let signed = match hoike_sign::sign_and_write_all(&state.admin.config, &sources) {
-        Ok(signed) => signed,
-        Err(e) => {
-            crate::obs::record_signer_generation_failure("on_demand_all");
-            crate::obs::audit!(
-                event = "signer_generation_failed",
-                trigger = "on_demand_all",
-                operator = %auth.operator_name,
-                error = %e,
-                "on-demand signing (all scopes) failed"
-            );
+    // Every CA is tried, and what was signed is loaded and announced below
+    // whether or not another CA failed: it is in the bundle directory.
+    let pass = crate::lease::off_the_worker(|| {
+        hoike_sign::sign_and_write_each(&state.admin.config, &sources)
+    });
+    for (label, e) in &pass.failed {
+        crate::obs::record_signer_generation_failure("on_demand_all");
+        crate::obs::audit!(
+            event = "signer_generation_failed",
+            ca = %label,
+            trigger = "on_demand_all",
+            operator = %auth.operator_name,
+            error = %e,
+            "on-demand signing (all scopes) failed"
+        );
+    }
+    let failure = pass.failure();
+    let failed: Vec<serde_json::Value> = pass
+        .failed
+        .iter()
+        .map(|(label, e)| serde_json::json!({"ca_label": label, "error": e}))
+        .collect();
+    let signed = pass.signed;
+    if signed.is_empty() {
+        if let Some(failure) = failure {
             return (
                 axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({"detail": format!("signing failed: {e}")})),
+                Json(serde_json::json!({
+                    "detail": format!("signing failed: {failure}"),
+                    "failed": failed,
+                })),
             )
                 .into_response();
         }
-    };
-    // Attribute the elapsed time to each produced scope. `sign_and_write_all`
+    }
+    // Attribute the elapsed time to each produced scope. `sign_and_write_each`
     // does not time scopes individually, so this records the whole-pass duration
     // per label — a conservative upper bound useful for alerting on slow passes.
     let gen_secs = gen_start.elapsed().as_secs_f64();
@@ -228,6 +249,20 @@ pub async fn sign_all(State(state): State<AppState>, auth: Authenticated) -> imp
             })
         })
         .collect();
+    if let Some(failure) = failure {
+        // Not `ok`: a caller that reads only the status must not take a
+        // pass that left a CA unsigned for one that signed them all.
+        return (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({
+                "detail": format!("signing failed: {failure}"),
+                "failed": failed,
+                "signed_count": signed.len(),
+                "scopes": scopes,
+            })),
+        )
+            .into_response();
+    }
     Json(serde_json::json!({
         "status": "ok",
         "signed_count": signed.len(),

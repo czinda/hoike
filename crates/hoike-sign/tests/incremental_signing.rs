@@ -18,7 +18,8 @@ use hoike_sign::generate::{CertIdCompat, entry_keys, response_validity};
 use hoike_sign::source::unix_now;
 use hoike_sign::{
     CaIdentity, CertificateStatus, Epoch, PersistentSources, RevocationSource, SignedScope,
-    StatusChange, StatusSnapshot, sign_and_write_scope, sign_and_write_scope_delta,
+    StatusChange, StatusSnapshot, revoked_in_generation, revoked_serials_for_scope,
+    revoked_serials_held, sign_and_write_scope, sign_and_write_scope_delta,
 };
 
 type Records = BTreeMap<Vec<u8>, CertificateStatus>;
@@ -428,4 +429,113 @@ fn it_is_off_unless_asked_for() {
     let second = signer.sign();
     assert_eq!(second.carried_forward, None);
     assert_eq!(second.signed_and_kept(), (5, 0));
+}
+
+/// The urgent-revocation detector compares the source with what it takes
+/// as dealt with. That is what a generation states — the snapshot it was
+/// signed from, or its responses read back — not whatever the source says
+/// a moment after the pass.
+#[test]
+fn a_generation_says_which_revocations_it_holds() {
+    let root = tempfile::tempdir().unwrap();
+    let directory = Directory::issued(1..6);
+    // A serial with its high bit set is written with a leading zero in a
+    // response; it is still the source's serial.
+    directory.issue(0x90);
+    directory.revoke(2);
+    directory.revoke(0x90);
+    let signer = Node::new(root.path(), "signer", &directory, "");
+    let ca = &signer.config.ca[0];
+
+    let first = signer.sign();
+    let signed_from = BTreeSet::from([vec![2], vec![0x90]]);
+    assert_eq!(first.revoked, Some(signed_from.clone()));
+
+    // Revoked after the pass read the source.
+    directory.revoke(4);
+    let source_now = revoked_serials_for_scope(ca, &signer.sources).unwrap();
+    assert_eq!(source_now.len(), 3);
+    let bundle = ahu::Bundle::from_bytes(&first.bytes).unwrap();
+    assert_eq!(
+        revoked_in_generation(&bundle, source_now.clone()),
+        signed_from
+    );
+    // What a restarted signer starts from: serial 4 is still owed a pass.
+    assert_eq!(
+        revoked_serials_held(ca, &signer.sources, &bundle).unwrap(),
+        signed_from
+    );
+
+    // A delta generation was not signed from a whole snapshot and says
+    // nothing itself; its responses do.
+    let urgent = sign_and_write_scope_delta(
+        &signer.config,
+        &signer.sources,
+        ca,
+        &BTreeSet::from([vec![4]]),
+    )
+    .unwrap()
+    .expect("a delta");
+    assert_eq!(urgent.scope.revoked, None);
+    let bundle = ahu::Bundle::from_bytes(&urgent.scope.bytes).unwrap();
+    assert_eq!(
+        revoked_in_generation(&bundle, source_now.clone()),
+        source_now
+    );
+}
+
+/// A generation has one signer and one way of signing. A scheduled pass
+/// with `incremental_signing` holds to that; so must the urgent pass that
+/// signs a few certificates onto the generation before. After a change of
+/// `sig_alg` on the same key there is nothing to build a delta on.
+#[test]
+fn an_urgent_pass_does_not_mix_signature_algorithms() {
+    use aws_lc_rs::encoding::AsDer;
+    let root = tempfile::tempdir().unwrap();
+    let directory = Directory::issued(1..6);
+    let key_path = root.path().join("ocsp-rsa.p8");
+    let pkcs8 = aws_lc_rs::rsa::KeyPair::generate(aws_lc_rs::rsa::KeySize::Rsa2048)
+        .unwrap()
+        .as_der()
+        .unwrap();
+    std::fs::write(&key_path, pkcs8.as_ref()).unwrap();
+    let mut signer = Node::with_key(
+        root.path(),
+        "signer",
+        &directory,
+        "sig_alg = \"rsa-pkcs1-sha256\"",
+        Some(&key_path),
+    );
+    signer.sign();
+
+    // The same algorithm: a delta.
+    directory.revoke(2);
+    let urgent = sign_and_write_scope_delta(
+        &signer.config,
+        &signer.sources,
+        &signer.config.ca[0],
+        &BTreeSet::from([vec![2]]),
+    )
+    .unwrap()
+    .expect("a delta");
+    signer.take(&urgent.scope.bytes).unwrap();
+
+    // The same key under another algorithm.
+    signer.config.ca[0].sig_alg = "rsa-pss-sha256".into();
+    directory.revoke(3);
+    let urgent = sign_and_write_scope_delta(
+        &signer.config,
+        &signer.sources,
+        &signer.config.ca[0],
+        &BTreeSet::from([vec![3]]),
+    )
+    .unwrap();
+    assert!(
+        urgent.is_none(),
+        "the generation before is signed another way: a whole generation is due"
+    );
+    // Which is what the caller signs next, and every response in it is PSS.
+    let whole = signer.sign();
+    assert_eq!(whole.carried_forward, None);
+    responses(&whole.bytes, &directory);
 }

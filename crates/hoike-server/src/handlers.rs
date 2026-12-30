@@ -1,7 +1,7 @@
 use axum::body::{Body, Bytes};
 use axum::extract::{Path, State};
+use axum::http::HeaderValue;
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, ETAG, EXPIRES, LAST_MODIFIED};
-use axum::http::{HeaderMap, HeaderValue};
 use axum::response::Response;
 use tracing::{debug, warn};
 
@@ -37,12 +37,17 @@ pub async fn handle_get(State(state): State<AppState>, Path(path): Path<String>)
     process_request(&state, &der_bytes, "get").await
 }
 
+/// How long a client has to send the body of a POST. A request is at most
+/// `server.max_request` octets, so this is generous for any link; without a
+/// limit a client that starts a body and stops holds its request, and what
+/// was read of it, for as long as it keeps the connection.
+const REQUEST_BODY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 pub async fn handle_post(
     State(state): State<AppState>,
-    headers: HeaderMap,
-    body: Bytes,
+    request: axum::http::Request<Body>,
 ) -> Response {
-    if let Some(ct) = headers.get(CONTENT_TYPE) {
+    if let Some(ct) = request.headers().get(CONTENT_TYPE) {
         if let Ok(ct_str) = ct.to_str() {
             if !ct_str
                 .split(';')
@@ -54,12 +59,28 @@ pub async fn handle_post(
         }
     }
 
+    // The body is read here, to the length a request may have and no
+    // further: taken whole by an extractor, it would be buffered up to the
+    // framework's own limit (2 MiB) before its length was looked at.
     let max = state.responder.config.server.max_request;
-    if body.len() > max {
-        debug!(size = body.len(), max, "POST body too large");
-        crate::obs::record_request("unknown", "post", "malformed");
-        return ocsp_error_response(MALFORMED_REQUEST);
-    }
+    let body = match tokio::time::timeout(
+        REQUEST_BODY_TIMEOUT,
+        axum::body::to_bytes(request.into_body(), max),
+    )
+    .await
+    {
+        Ok(Ok(body)) => body,
+        Ok(Err(e)) => {
+            debug!(error = %e, max, "POST body too large, or not read");
+            crate::obs::record_request("unknown", "post", "malformed");
+            return ocsp_error_response(MALFORMED_REQUEST);
+        }
+        Err(_) => {
+            debug!("POST body did not arrive in time");
+            crate::obs::record_request("unknown", "post", "malformed");
+            return ocsp_error_response(MALFORMED_REQUEST);
+        }
+    };
 
     process_request(&state, &body, "post").await
 }
@@ -208,6 +229,9 @@ async fn process_request_inner<'a>(
             if has_nonce {
                 match result.nonce_policy {
                     "live" => {
+                        let Some(_work) = state.begin_nonce_work(ca) else {
+                            return shed_nonce_work(ca, "live");
+                        };
                         crate::obs::record_nonce(ca, "live", "live");
                         if let Some(live) = state.live_signer_for(ca) {
                             let nonce_bytes = parsed.nonce.as_ref().unwrap();
@@ -272,6 +296,9 @@ async fn process_request_inner<'a>(
                         return (ocsp_error_response(INTERNAL_ERROR), ca, "internalError");
                     }
                     "forward" => {
+                        let Some(_work) = state.begin_nonce_work(ca) else {
+                            return shed_nonce_work(ca, "forward");
+                        };
                         crate::obs::record_nonce(ca, "forward", "forwarded");
                         if let Some(url) = result.forward_to {
                             // F10/S8: select the startup-validated client built
@@ -338,6 +365,11 @@ async fn process_request_inner<'a>(
                 if !scope.window_is_active(now) {
                     return (ocsp_error_response(TRY_LATER), ca, "tryLater");
                 }
+                // A serial nobody was issued costs a client nothing to
+                // make up: this is the work most easily asked for.
+                let Some(_work) = state.begin_nonce_work(ca) else {
+                    return shed_nonce_work(ca, scope.nonce_policy);
+                };
                 if let Some(live) = state.live_signer_for(ca) {
                     let nonce_bytes = parsed.nonce.as_ref().unwrap();
                     crate::obs::record_nonce(ca, "live", "live");
@@ -386,6 +418,14 @@ async fn process_request_inner<'a>(
     }
 }
 
+/// `tryLater` for a request with a nonce that arrived while its CA had as
+/// much nonce work under way as it may (`state::NONCE_WORK_PER_CA`).
+/// `policy` is the CA's configured nonce policy.
+fn shed_nonce_work<'a>(ca: &'a str, policy: &str) -> (Response, &'a str, &'static str) {
+    crate::obs::record_nonce(ca, policy, "shed");
+    (ocsp_error_response(TRY_LATER), ca, "tryLater")
+}
+
 /// `unauthorized` for a serial this node cannot answer for: an issuer it does
 /// not serve, or a serial its bundle does not hold in a scope that cannot
 /// prove the serial was never issued.
@@ -396,12 +436,22 @@ fn unauthorized_miss(cert_id: &hoike_core::ParsedCertId) -> (Response, &'static 
         "no entry — returning unauthorized"
     );
     crate::obs::record_certid_alg(UNKNOWN_CA, &cert_id.hash_alg_oid);
-    crate::obs::audit!(
-        event = "request_rejected",
-        reason = "unauthorized",
-        serial = %hex::encode(&cert_id.serial_number),
-        "no bundle entry for requested serial"
-    );
+    // Anyone can send these, at any rate, and an audit record is a line in
+    // a file that is kept: one is recorded at most every few seconds, with
+    // the number passed over since. `hoike_requests_total{status=
+    // "unauthorized"}` counts every one.
+    static RECORDED: hoike_core::audit_log::Paced = hoike_core::audit_log::Paced::new();
+    if let Some(unrecorded_since_last) =
+        RECORDED.due_now(hoike_core::audit_log::CLIENT_EVENT_INTERVAL_SECS)
+    {
+        crate::obs::audit!(
+            event = "request_rejected",
+            reason = "unauthorized",
+            serial = %hex::encode(&cert_id.serial_number),
+            unrecorded_since_last,
+            "no bundle entry for requested serial"
+        );
+    }
     (
         ocsp_error_response(UNAUTHORIZED),
         UNKNOWN_CA,

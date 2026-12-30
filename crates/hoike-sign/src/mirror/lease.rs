@@ -22,21 +22,25 @@
 //! A failed call drops the connection and reports
 //! [`LeaseUnavailable`]; the next call connects again. Every call is bounded
 //! by a timeout, because a signer waiting on the lease store is a signer
-//! that is not renewing.
+//! that is not renewing — twice: by the clients' and the server's own
+//! timeouts, and by a deadline the caller keeps itself (`hard_bound`), for
+//! the server that keeps none of them.
 
 use std::sync::Arc;
-#[cfg(any(feature = "mirror-postgres", feature = "mirror-mariadb"))]
+#[cfg(any(test, feature = "mirror-postgres", feature = "mirror-mariadb"))]
 use std::sync::Mutex;
 use std::time::Duration;
 
 use hoike_core::config::LeaseConfig;
 use hoike_core::lease::LeaseStore;
+#[cfg(any(test, feature = "mirror-postgres", feature = "mirror-mariadb"))]
+use hoike_core::lease::LeaseUnavailable;
 #[cfg(any(feature = "mirror-postgres", feature = "mirror-mariadb"))]
-use hoike_core::lease::{Issued, LeaseRow, LeaseUnavailable};
+use hoike_core::lease::{Issued, LeaseRow};
 
 use super::tls::{Channel, MirrorTls};
 
-#[cfg(any(feature = "mirror-postgres", feature = "mirror-mariadb"))]
+#[cfg(any(test, feature = "mirror-postgres", feature = "mirror-mariadb"))]
 type Outcome<T> = std::result::Result<T, LeaseUnavailable>;
 
 /// Trust material for the lease connection, from `[signer.lease]`.
@@ -143,50 +147,126 @@ fn digest_of(bytes: Option<Vec<u8>>) -> Outcome<Option<[u8; 32]>> {
     }
 }
 
-#[cfg(any(feature = "mirror-postgres", feature = "mirror-mariadb"))]
-/// One connection, made on first use and dropped on any error.
+/// One connection to the lease store, and the bound on a call to it.
+#[cfg(any(test, feature = "mirror-postgres", feature = "mirror-mariadb"))]
 struct Link<C> {
-    conn: Mutex<Option<C>>,
+    conn: Arc<Mutex<Option<C>>>,
+    /// See [`hard_bound`].
+    bound: Duration,
 }
 
-#[cfg(any(feature = "mirror-postgres", feature = "mirror-mariadb"))]
-impl<C> Link<C> {
-    fn new() -> Self {
+/// How long a caller waits for one call before it stops waiting, whatever
+/// the database client is doing. The clients' own timeouts (connect, the
+/// server's statement timeout, the socket's) are each `timeout` and are
+/// what normally ends a call; a call is at most a connect, the session
+/// setup and a statement or three. This is the bound that does not depend
+/// on any of them being kept — a server that accepts and acknowledges and
+/// never answers keeps none.
+#[cfg(any(test, feature = "mirror-postgres", feature = "mirror-mariadb"))]
+fn hard_bound(timeout: Duration) -> Duration {
+    timeout * 3 + Duration::from_secs(1)
+}
+
+#[cfg(any(test, feature = "mirror-postgres", feature = "mirror-mariadb"))]
+impl<C: Send + 'static> Link<C> {
+    #[cfg(any(feature = "mirror-postgres", feature = "mirror-mariadb"))]
+    fn new(timeout: Duration) -> Self {
+        Self::bounded(hard_bound(timeout))
+    }
+
+    fn bounded(bound: Duration) -> Self {
         Link {
-            conn: Mutex::new(None),
+            conn: Arc::new(Mutex::new(None)),
+            bound,
         }
     }
 
     /// Run `call` on the connection, on a thread of its own: the database
     /// clients block, and one of them runs a runtime of its own inside,
     /// which a caller on an async runtime's thread could not enter.
-    fn with<T: Send>(
+    ///
+    /// The caller waits no longer than the bound. Past it the call is
+    /// reported as failed and its thread is left behind with the connection
+    /// it was using, which is dropped when the client lets go; the next
+    /// call connects again. A call abandoned before it reached the
+    /// database is not made at all.
+    fn with<T: Send + 'static>(
         &self,
-        connect: impl FnOnce() -> Outcome<C> + Send,
-        call: impl FnOnce(&mut C) -> Outcome<T> + Send,
-    ) -> Outcome<T>
-    where
-        C: Send,
-    {
-        std::thread::scope(|threads| {
-            threads
-                .spawn(|| {
-                    let mut slot = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-                    let mut conn = match slot.take() {
+        connect: impl FnOnce() -> Outcome<C> + Send + 'static,
+        call: impl FnOnce(&mut C) -> Outcome<T> + Send + 'static,
+    ) -> Outcome<T> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let slot = self.conn.clone();
+        let abandoned = Arc::new(AtomicBool::new(false));
+        let (gave_up, answer) = (abandoned.clone(), std::sync::mpsc::channel());
+        let (answer, answered) = answer;
+        let spawned = std::thread::Builder::new()
+            .name("hoike-lease-call".into())
+            .spawn(move || {
+                // The connection is taken out for the call, not held under
+                // the lock: a call that never returns must not be what the
+                // next one waits behind.
+                let held = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+                let outcome = (|| {
+                    let mut conn = match held {
                         Some(conn) => conn,
                         None => connect()?,
                     };
+                    if gave_up.load(Ordering::SeqCst) {
+                        return Err(LeaseUnavailable("the lease store call timed out".into()));
+                    }
                     let outcome = call(&mut conn);
-                    if outcome.is_ok() {
-                        *slot = Some(conn);
+                    if outcome.is_ok() && !gave_up.load(Ordering::SeqCst) {
+                        *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(conn);
                     }
                     outcome
-                })
-                .join()
-        })
-        .unwrap_or_else(|_| Err(LeaseUnavailable("the lease store call failed".into())))
+                })();
+                let _ = answer.send(outcome);
+            });
+        if spawned.is_err() {
+            return Err(LeaseUnavailable(
+                "the lease store call could not be started".into(),
+            ));
+        }
+        match answered.recv_timeout(self.bound) {
+            Ok(outcome) => outcome,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                abandoned.store(true, Ordering::SeqCst);
+                Err(LeaseUnavailable(format!(
+                    "the lease store did not answer within {} s",
+                    self.bound.as_secs()
+                )))
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                Err(LeaseUnavailable("the lease store call failed".into()))
+            }
+        }
     }
 }
+
+/// Make sure the lease table is there, on a new connection. `create` is the
+/// `CREATE TABLE IF NOT EXISTS`; both servers check the right to create
+/// before they look whether the table exists, so for an account that was
+/// given that right once, to make the table, and has since only the rights
+/// on the table, it fails on every connection. A table that answers `probe`
+/// is all the lease needs: only when it does not is the failure to create
+/// it the error.
+#[cfg(any(test, feature = "mirror-postgres", feature = "mirror-mariadb"))]
+fn ensure_table<C, E>(
+    conn: &mut C,
+    create: impl Fn(&mut C) -> std::result::Result<(), E>,
+    probe: impl FnOnce(&mut C) -> std::result::Result<(), E>,
+) -> std::result::Result<(), E> {
+    match create(conn) {
+        Ok(()) => Ok(()),
+        Err(refused) => probe(conn).map_err(|_| refused),
+    }
+}
+
+/// Answers on any table with the lease's columns, whatever it holds.
+#[cfg(any(feature = "mirror-postgres", feature = "mirror-mariadb"))]
+const PROBE: &str = "SELECT scope, holder, term, epoch, confirmed_epoch, confirmed_digest
+    FROM signer_lease WHERE 1 = 0";
 
 #[cfg(feature = "mirror-postgres")]
 mod pg {
@@ -221,9 +301,12 @@ mod pg {
         WHERE scope = $1 AND holder = $2 AND term = $3 AND expires_at > clock_timestamp()
         RETURNING epoch, confirmed_digest";
 
+    // The last line: an epoch already cleared is cleared again only for
+    // the same bundle.
     const CONFIRM: &str = "UPDATE signer_lease SET confirmed_epoch = $4, confirmed_digest = $5
         WHERE scope = $1 AND holder = $2 AND term = $3 AND epoch = $4
-          AND expires_at > clock_timestamp()";
+          AND expires_at > clock_timestamp()
+          AND (confirmed_epoch < $4 OR confirmed_digest = $5)";
 
     const RELEASE: &str = "UPDATE signer_lease SET expires_at = clock_timestamp()
         WHERE scope = $1 AND holder = $2 AND term = $3 AND expires_at > clock_timestamp()";
@@ -251,13 +334,12 @@ mod pg {
                 dsn,
                 tls,
                 timeout,
-                link: Link::new(),
+                link: Link::new(timeout),
             }
         }
 
-        fn connect(&self) -> Outcome<Client> {
-            let timeout = self.timeout;
-            let mut client = crate::mirror::postgres::connect(&self.dsn, &self.tls, |config| {
+        fn connect(dsn: &str, tls: &MirrorTls, timeout: Duration) -> Outcome<Client> {
+            let mut client = crate::mirror::postgres::connect(dsn, tls, |config| {
                 let millis = timeout.as_millis();
                 let options = format!(
                     "{} -c statement_timeout={millis} -c lock_timeout={millis}",
@@ -271,21 +353,31 @@ mod pg {
             .map_err(|e| LeaseUnavailable(lease_wording(e)))?;
             // Two nodes starting together can both find no table and both
             // create it; PostgreSQL fails the second. It is there by then.
-            if client.batch_execute(SCHEMA).is_err() {
-                client.batch_execute(SCHEMA).map_err(gone)?;
-            }
+            ensure_table(
+                &mut client,
+                |client| client.batch_execute(SCHEMA),
+                |client| client.batch_execute(PROBE),
+            )
+            .map_err(gone)?;
             Ok(client)
         }
 
-        fn call<T: Send>(&self, call: impl FnOnce(&mut Client) -> Outcome<T> + Send) -> Outcome<T> {
-            self.link.with(|| self.connect(), call)
+        fn call<T: Send + 'static>(
+            &self,
+            call: impl FnOnce(&mut Client) -> Outcome<T> + Send + 'static,
+        ) -> Outcome<T> {
+            let (dsn, tls, timeout) = (self.dsn.clone(), self.tls.clone(), self.timeout);
+            self.link
+                .with(move || Self::connect(&dsn, &tls, timeout), call)
         }
     }
 
     impl LeaseStore for PostgresLease {
         fn acquire(&self, scope: &str, holder: &str, ttl: Duration) -> Outcome<Option<u64>> {
+            let scope = scope.to_owned();
+            let holder = holder.to_owned();
             let ttl_ms = signed(ttl.as_millis() as u64, "ttl")?;
-            self.call(|client| {
+            self.call(move |client| {
                 let row = client
                     .query_opt(ACQUIRE, &[&scope, &holder, &ttl_ms])
                     .map_err(gone)?;
@@ -301,8 +393,10 @@ mod pg {
             term: u64,
             floor: u64,
         ) -> Outcome<Option<Issued>> {
+            let scope = scope.to_owned();
+            let holder = holder.to_owned();
             let (term, floor) = (signed(term, "term")?, signed(floor, "epoch")?);
-            self.call(|client| {
+            self.call(move |client| {
                 let Some(row) = client
                     .query_opt(ISSUE, &[&scope, &holder, &term, &floor])
                     .map_err(gone)?
@@ -324,19 +418,26 @@ mod pg {
             epoch: u64,
             digest: &[u8; 32],
         ) -> Outcome<bool> {
+            let scope = scope.to_owned();
+            let holder = holder.to_owned();
+            let digest = *digest;
             let (term, epoch) = (signed(term, "term")?, signed(epoch, "epoch")?);
-            let digest = digest.as_slice();
-            self.call(|client| {
+            self.call(move |client| {
                 let rows = client
-                    .execute(CONFIRM, &[&scope, &holder, &term, &epoch, &digest])
+                    .execute(
+                        CONFIRM,
+                        &[&scope, &holder, &term, &epoch, &digest.as_slice()],
+                    )
                     .map_err(gone)?;
                 Ok(rows == 1)
             })
         }
 
         fn release(&self, scope: &str, holder: &str, term: u64) -> Outcome<()> {
+            let scope = scope.to_owned();
+            let holder = holder.to_owned();
             let term = signed(term, "term")?;
-            self.call(|client| {
+            self.call(move |client| {
                 client
                     .execute(RELEASE, &[&scope, &holder, &term])
                     .map_err(gone)?;
@@ -345,7 +446,8 @@ mod pg {
         }
 
         fn peek(&self, scope: &str) -> Outcome<Option<LeaseRow>> {
-            self.call(|client| {
+            let scope = scope.to_owned();
+            self.call(move |client| {
                 let Some(row) = client.query_opt(PEEK, &[&scope]).map_err(gone)? else {
                     return Ok(None);
                 };
@@ -400,13 +502,13 @@ mod my {
                 dsn,
                 tls,
                 timeout,
-                link: Link::new(),
+                link: Link::new(timeout),
             }
         }
 
-        fn connect(&self) -> Outcome<Conn> {
-            let timeout = Some(self.timeout);
-            let mut conn = crate::mirror::mariadb::connect(&self.dsn, &self.tls, |opts| {
+        fn connect(dsn: &str, tls: &MirrorTls, bound: Duration) -> Outcome<Conn> {
+            let timeout = Some(bound);
+            let mut conn = crate::mirror::mariadb::connect(dsn, tls, |opts| {
                 opts.tcp_connect_timeout(timeout)
                     .read_timeout(timeout)
                     .write_timeout(timeout)
@@ -416,22 +518,36 @@ mod my {
             // a row lock is not waited for longer than a call may take.
             conn.query_drop(format!(
                 "SET time_zone = '+00:00', innodb_lock_wait_timeout = {}",
-                self.timeout.as_secs().max(1)
+                bound.as_secs().max(1)
             ))
             .map_err(gone)?;
-            conn.query_drop(SCHEMA).map_err(gone)?;
+            ensure_table(
+                &mut conn,
+                |conn| conn.query_drop(SCHEMA),
+                |conn| conn.query_drop(PROBE),
+            )
+            .map_err(gone)?;
             Ok(conn)
         }
 
-        fn call<T: Send>(&self, call: impl FnOnce(&mut Conn) -> Outcome<T> + Send) -> Outcome<T> {
-            self.link.with(|| self.connect(), call)
+        fn call<T: Send + 'static>(
+            &self,
+            call: impl FnOnce(&mut Conn) -> Outcome<T> + Send + 'static,
+        ) -> Outcome<T> {
+            let (dsn, tls, timeout) = (self.dsn.clone(), self.tls.clone(), self.timeout);
+            self.link
+                .with(move || Self::connect(&dsn, &tls, timeout), call)
         }
     }
 
     impl LeaseStore for MariadbLease {
         fn acquire(&self, scope: &str, holder: &str, ttl: Duration) -> Outcome<Option<u64>> {
+            let scope = scope.to_owned();
+            let holder = holder.to_owned();
             let ttl_us = signed(ttl.as_micros() as u64, "ttl")?;
-            self.call(|conn| {
+            self.call(move |conn| {
+                let scope = scope.as_str();
+                let holder = holder.as_str();
                 // An expired placeholder nobody holds, so that there is
                 // always a row to lock. On its own, before the transaction:
                 // inside it, the shared lock a duplicate insert leaves on
@@ -484,8 +600,12 @@ mod my {
             term: u64,
             floor: u64,
         ) -> Outcome<Option<Issued>> {
+            let scope = scope.to_owned();
+            let holder = holder.to_owned();
             let (term, floor) = (signed(term, "term")?, signed(floor, "epoch")?);
-            self.call(|conn| {
+            self.call(move |conn| {
+                let scope = scope.as_str();
+                let holder = holder.as_str();
                 let mut tx = conn.start_transaction(TxOpts::default()).map_err(gone)?;
                 let row: Option<(i64, Option<Vec<u8>>)> = tx
                     .exec_first(
@@ -525,22 +645,35 @@ mod my {
             epoch: u64,
             digest: &[u8; 32],
         ) -> Outcome<bool> {
+            let scope = scope.to_owned();
+            let holder = holder.to_owned();
+            let digest = *digest;
             let (term, epoch) = (signed(term, "term")?, signed(epoch, "epoch")?);
-            self.call(|conn| {
+            self.call(move |conn| {
+                let scope = scope.as_str();
+                let holder = holder.as_str();
                 let mut tx = conn.start_transaction(TxOpts::default()).map_err(gone)?;
                 // Locked and read first: the server counts changed rows, not
                 // matched ones, so the UPDATE alone cannot say it held.
-                let row: Option<(i64,)> = tx
+                let row: Option<(i64, Option<Vec<u8>>)> = tx
                     .exec_first(
                         format!(
-                            "SELECT epoch FROM signer_lease
+                            "SELECT confirmed_epoch, confirmed_digest FROM signer_lease
                              WHERE scope = ? AND holder = ? AND term = ? AND epoch = ?
                                AND expires_us > {NOW_US} FOR UPDATE"
                         ),
                         (scope, holder, term, epoch),
                     )
                     .map_err(gone)?;
-                if row.is_none() {
+                // An epoch already cleared is cleared again only for the
+                // same bundle.
+                let clear = match &row {
+                    None => false,
+                    Some((confirmed, cleared)) => {
+                        *confirmed < epoch || cleared.as_deref() == Some(digest.as_slice())
+                    }
+                };
+                if !clear {
                     tx.rollback().map_err(gone)?;
                     return Ok(false);
                 }
@@ -556,8 +689,12 @@ mod my {
         }
 
         fn release(&self, scope: &str, holder: &str, term: u64) -> Outcome<()> {
+            let scope = scope.to_owned();
+            let holder = holder.to_owned();
             let term = signed(term, "term")?;
-            self.call(|conn| {
+            self.call(move |conn| {
+                let scope = scope.as_str();
+                let holder = holder.as_str();
                 conn.exec_drop(
                     format!(
                         "UPDATE signer_lease SET expires_us = {NOW_US}
@@ -570,7 +707,9 @@ mod my {
         }
 
         fn peek(&self, scope: &str) -> Outcome<Option<LeaseRow>> {
-            self.call(|conn| {
+            let scope = scope.to_owned();
+            self.call(move |conn| {
+                let scope = scope.as_str();
                 let row: Option<(String, i64, bool, i64, i64)> = conn
                     .exec_first(
                         format!(
@@ -625,6 +764,107 @@ mod tests {
             assert_eq!(timeout, Duration::from_secs(secs), "ttl {ttl}");
             assert!(timeout < Duration::from_secs(ttl) / 3, "ttl {ttl}");
         }
+    }
+
+    /// A store that takes the call and never answers costs the caller the
+    /// bound and no more, and the next call is not behind it.
+    #[test]
+    fn a_call_the_store_never_answers_is_given_up() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let link: Link<u32> = Link::bounded(Duration::from_millis(200));
+        assert_eq!(hard_bound(Duration::from_secs(5)), Duration::from_secs(16));
+        let connections = Arc::new(AtomicU32::new(0));
+        let connect = || {
+            let connections = connections.clone();
+            move || Ok(connections.fetch_add(1, Ordering::SeqCst) + 1)
+        };
+        // An ordinary call, on the first connection, which is kept.
+        assert_eq!(link.with(connect(), |conn| Ok(*conn)).unwrap(), 1);
+        assert_eq!(link.with(connect(), |conn| Ok(*conn)).unwrap(), 1);
+
+        // The store hangs: longer than any test waits.
+        let (release, hung) = std::sync::mpsc::channel::<()>();
+        let began = std::time::Instant::now();
+        let error = link
+            .with(connect(), move |_| {
+                let _ = hung.recv_timeout(Duration::from_secs(30));
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(error.0.contains("did not answer"), "{error}");
+        assert!(
+            began.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            began.elapsed()
+        );
+
+        // The next call does not wait for it, and has a connection of its own.
+        let began = std::time::Instant::now();
+        assert_eq!(link.with(connect(), |conn| Ok(*conn)).unwrap(), 2);
+        assert!(
+            began.elapsed() < Duration::from_millis(150),
+            "{:?}",
+            began.elapsed()
+        );
+
+        // The hung call coming back does not put its connection in place of
+        // the new one.
+        drop(release);
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(link.with(connect(), |conn| Ok(*conn)).unwrap(), 2);
+
+        // A call given up while it was still connecting is never made.
+        let made = Arc::new(AtomicU32::new(0));
+        let (seen, slow) = (
+            made.clone(),
+            Link::<u32> {
+                conn: Arc::new(Mutex::new(None)),
+                bound: Duration::from_millis(50),
+            },
+        );
+        let late = slow.with(
+            || {
+                std::thread::sleep(Duration::from_millis(300));
+                Ok(9)
+            },
+            move |_| {
+                seen.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+        );
+        assert!(late.is_err());
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(made.load(Ordering::SeqCst), 0);
+    }
+
+    /// An account that may use the table but not create one connects, as
+    /// the runbook says it does; with no table, the refusal to create it is
+    /// the error.
+    #[test]
+    fn an_account_that_cannot_create_the_table_uses_the_one_that_is_there() {
+        // (may create, table exists) -> the connection's verdict.
+        let connect = |may_create: bool, exists: bool| {
+            let mut asked = Vec::new();
+            let verdict = ensure_table(
+                &mut asked,
+                |asked| {
+                    asked.push("create");
+                    may_create.then_some(()).ok_or("permission denied")
+                },
+                |asked| {
+                    asked.push("probe");
+                    exists.then_some(()).ok_or("no such table")
+                },
+            );
+            (verdict, asked)
+        };
+        assert_eq!(connect(true, false), (Ok(()), vec!["create"]));
+        assert_eq!(connect(true, true), (Ok(()), vec!["create"]));
+        assert_eq!(connect(false, true), (Ok(()), vec!["create", "probe"]));
+        assert_eq!(
+            connect(false, false),
+            (Err("permission denied"), vec!["create", "probe"])
+        );
     }
 
     #[test]
@@ -712,6 +952,8 @@ mod tests {
         assert!(store.confirm(&scope, "a", 1, 43, &digest).unwrap());
         // Asking twice is the same answer.
         assert!(store.confirm(&scope, "a", 1, 43, &digest).unwrap());
+        // For the same bundle: an epoch is cleared for one.
+        assert!(!store.confirm(&scope, "a", 1, 43, &[8u8; 32]).unwrap());
         let next = store.issue(&scope, "a", 1, 0).unwrap().unwrap();
         assert_eq!((next.epoch, next.follows), (44, Some(digest)));
 

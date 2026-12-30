@@ -44,7 +44,17 @@ pub struct PersistentSources {
     /// configured. With one, every pass takes its epoch from the lease and
     /// is published only once the lease has cleared it.
     lease: Option<Arc<hoike_core::lease::LeaseKeeper>>,
+    /// Whether this node may still publish: see [`PublishGate`].
+    gate: Option<PublishGate>,
 }
+
+/// Asked by a pass for each CA, before it starts on it and again before the
+/// generation it signed is cleared and written: `Err` says why this node
+/// must not publish now. A node's hold on signing is checked before a pass,
+/// but a pass is long and a hold can land in the middle of one — a second
+/// signer is seen while this one signs. What the pass has in hand is then
+/// dropped, and the CAs it has not reached are not signed.
+pub type PublishGate = Arc<dyn Fn() -> std::result::Result<(), String> + Send + Sync>;
 
 impl PersistentSources {
     /// An empty set (the `HashMap::new` this type used to be).
@@ -76,6 +86,34 @@ impl PersistentSources {
     /// Sign under `lease` from now on.
     pub fn set_lease(&mut self, lease: Arc<hoike_core::lease::LeaseKeeper>) {
         self.lease = Some(lease);
+    }
+
+    /// Ask `gate` before each CA of a pass is signed and before it is
+    /// published.
+    pub fn set_publish_gate(&mut self, gate: PublishGate) {
+        self.gate = Some(gate);
+    }
+
+    /// The gate's answer for a generation of `label`. `signed`: the epoch of
+    /// one that is signed and would now be published.
+    fn may_publish(&self, label: &str, signed: Option<u64>) -> std::result::Result<(), String> {
+        let Some(Err(why)) = self.gate.as_ref().map(|gate| gate()) else {
+            return Ok(());
+        };
+        Err(match signed {
+            None => format!("CA '{label}': not signed: {why}"),
+            Some(epoch) => {
+                tracing::warn!(
+                    target: "audit",
+                    event = "signer_generation_discarded",
+                    ca = %label,
+                    epoch,
+                    reason = %why,
+                    "a signed generation was discarded: this node was held while it was signing"
+                );
+                format!("CA '{label}': epoch {epoch} was signed but not published: {why}")
+            }
+        })
     }
 
     /// The signer lease this node keeps, if it is configured with one.
@@ -184,6 +222,12 @@ pub struct SignedScope {
     /// Set when the pass kept responses of the generation before it
     /// (`incremental_signing`): how many certificates it kept and signed.
     pub carried_forward: Option<CarryForward>,
+    /// The serials the snapshot this generation was signed from reported
+    /// revoked: what the generation states, whatever the source says by the
+    /// time the pass has ended. `None` for a generation that was not signed
+    /// from one whole snapshot (a delta pass keeps the responses of the
+    /// generation before); [`revoked_in_generation`] reads those.
+    pub revoked: Option<std::collections::BTreeSet<crate::source::SerialBytes>>,
 }
 
 impl SignedScope {
@@ -622,6 +666,21 @@ fn next_epoch(
             let issued = lease
                 .issue(&lease_scope(&issuer_key_hash), high_water)
                 .map_err(|refusal| format!("no epoch was issued: {refusal}"))?;
+            if issued.follows.is_none() {
+                // The store has cleared nothing for this CA: it is new, or
+                // was emptied. Only this node's own mark stood between the
+                // epoch just issued and one the fleet already holds, so say
+                // what that mark was.
+                tracing::warn!(
+                    target: "audit",
+                    event = "signer_lease_first_generation",
+                    scope = %lease_scope(&issuer_key_hash),
+                    epoch = issued.epoch,
+                    own_mark = high_water,
+                    "the lease store has cleared no generation of this CA yet: this epoch \
+                     follows this node's own mark, which must be level with the fleet"
+                );
+            }
             (issued.epoch, issued.follows.or(local))
         }
     };
@@ -749,6 +808,14 @@ fn sign_ca_scope_under(
         completeness_downgrade,
         bundle_id,
         carried_forward: carried,
+        revoked: Some(
+            snapshot
+                .entries
+                .iter()
+                .filter(|(_, status)| matches!(status, crate::CertificateStatus::Revoked { .. }))
+                .map(|(serial, _)| serial.clone())
+                .collect(),
+        ),
     })
 }
 
@@ -1009,8 +1076,9 @@ const MIN_BASE_VALIDITY_SECS: u64 = 300;
 /// next scheduled pass renews both.
 ///
 /// `Ok(None)` when there is nothing to build on — no committed generation,
-/// one this signer did not produce, or one about to expire — and the caller
-/// should sign a whole generation instead.
+/// one this signer did not produce, one signed under another algorithm, or
+/// one about to expire — and the caller should sign a whole generation
+/// instead.
 pub fn sign_ca_scope_delta(
     config: &Config,
     ca_config: &CaConfig,
@@ -1104,6 +1172,46 @@ fn sign_ca_scope_delta_under(
     let patch_bytes = produce_scope_bundle(ca_config, material, &snapshot, &gen_config)?;
     let patch = ahu::Bundle::from_bytes(&patch_bytes)
         .map_err(|e| format!("CA '{label}': produced records: {e}"))?;
+    // A generation has one signer and one way of signing, and the manifest
+    // does not say which (`signature_algorithm` is not filled in), so
+    // `overlay` cannot tell. `base_is_this_signers` has held one response of
+    // the base to the key and certificate; the same key under another
+    // `sig_alg` passes that. Every generation this signer makes is of one
+    // profile throughout, so one response of the base stands for all of it.
+    let profile_of = |bundle: &ahu::Bundle| {
+        let mut profiles = std::collections::BTreeSet::new();
+        for record in &bundle.index {
+            profiles.insert(
+                bundle
+                    .entry_bytes(record)
+                    .and_then(crate::generate::signer_profile),
+            );
+        }
+        profiles
+    };
+    let base_profile = base
+        .index
+        .iter()
+        .find_map(|record| base.entry_bytes(record))
+        .and_then(crate::generate::signer_profile);
+    let discriminators = |bundle: &ahu::Bundle| {
+        bundle
+            .index
+            .iter()
+            .map(|record| record.discriminator)
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    if base_profile.is_none()
+        || profile_of(&patch) != std::collections::BTreeSet::from([base_profile])
+        || discriminators(&patch) != discriminators(&base)
+    {
+        warn!(
+            ca = label,
+            "the current generation was signed with another algorithm or in other response \
+             forms; no delta is built on it"
+        );
+        return Ok(None);
+    }
 
     let seal = |manifest: &[u8]| {
         crate::create_cms_seal(manifest, &seal_key, &seal_cert)
@@ -1125,6 +1233,7 @@ fn sign_ca_scope_delta_under(
             bytes: target_bytes,
             completeness_downgrade,
             carried_forward: None,
+            revoked: None,
         },
         delta,
         signed_serials,
@@ -1142,9 +1251,11 @@ pub fn sign_and_write_scope_delta(
     let mut fresh_holder: Option<Box<dyn RevocationSource>> = None;
     let source = resolve_source(ca_config, persistent_sources, &mut fresh_holder)?;
     let lease = persistent_sources.lease().map(Arc::as_ref);
+    persistent_sources.may_publish(&ca_config.label, None)?;
     let Some(signed) = sign_ca_scope_delta_under(config, ca_config, source, changed, lease)? else {
         return Ok(None);
     };
+    persistent_sources.may_publish(&signed.scope.label, Some(signed.scope.epoch))?;
     confirm_with_lease(lease, ca_config, &signed.scope)?;
     let path = write_bundle(config, &signed.scope.label, &signed.scope.bytes)?;
     let delta_path = config
@@ -1193,6 +1304,83 @@ pub fn revoked_serials_for_scope(
         .collect())
 }
 
+/// The serials the source reports revoked that need no off-cycle pass on a
+/// node holding `bundle`: the bundle states them revoked
+/// ([`revoked_in_generation`]), or a pass would leave them out
+/// (`archive_cutoff_secs`). Where the urgent-revocation detector starts
+/// after a restart.
+pub fn revoked_serials_held(
+    ca_config: &CaConfig,
+    persistent_sources: &PersistentSources,
+    bundle: &ahu::Bundle,
+) -> std::result::Result<std::collections::BTreeSet<crate::source::SerialBytes>, String> {
+    let ca = CaIdentity {
+        label: ca_config.label.clone(),
+        issuer_name_der: decode_issuer_name(ca_config)?,
+        issuer_key_bytes: decode_issuer_key(ca_config)?,
+    };
+    let mut fresh_holder: Option<Box<dyn RevocationSource>> = None;
+    let source = resolve_source(ca_config, persistent_sources, &mut fresh_holder)?;
+    let snapshot = source
+        .snapshot(&ca)
+        .map_err(|e| format!("snapshot failed for {}: {e}", ca_config.label))?;
+    let reported: std::collections::BTreeSet<crate::source::SerialBytes> = snapshot
+        .entries
+        .iter()
+        .filter(|(_, status)| matches!(status, crate::CertificateStatus::Revoked { .. }))
+        .map(|(serial, _)| serial.clone())
+        .collect();
+    let mut held = revoked_in_generation(bundle, reported.clone());
+    held.extend(reported.into_iter().filter(|serial| {
+        crate::generate::archived(&snapshot, ca_config.archive_cutoff_secs, serial)
+    }));
+    Ok(held)
+}
+
+/// Those of `candidates` that `bundle` holds a response for stating
+/// `revoked`. What the urgent-revocation detector starts from on a node that
+/// already holds a generation: a certificate the source reports revoked and
+/// the generation does not is one it still has to sign for, whenever the
+/// revocation happened.
+///
+/// A serial is compared as a certificate serial number, not as bytes: a
+/// response writes one with its high bit set under a leading zero.
+pub fn revoked_in_generation(
+    bundle: &ahu::Bundle,
+    candidates: std::collections::BTreeSet<crate::source::SerialBytes>,
+) -> std::collections::BTreeSet<crate::source::SerialBytes> {
+    use der::Decode;
+    let mut read = std::collections::HashSet::new();
+    let mut stated = std::collections::HashSet::new();
+    for record in &bundle.index {
+        // Records that share a payload share a response.
+        if !read.insert((record.data_offset, record.data_length)) {
+            continue;
+        }
+        let singles = bundle
+            .entry_bytes(record)
+            .and_then(|data| x509_ocsp::OcspResponse::from_der(data).ok())
+            .and_then(|response| response.response_bytes)
+            .and_then(|bytes| {
+                x509_ocsp::BasicOcspResponse::from_der(bytes.response.as_bytes()).ok()
+            })
+            .map(|basic| basic.tbs_response_data.responses)
+            .unwrap_or_default();
+        for single in singles {
+            if matches!(single.cert_status, x509_ocsp::CertStatus::Revoked(_)) {
+                stated.insert(single.cert_id.serial_number.as_bytes().to_vec());
+            }
+        }
+    }
+    candidates
+        .into_iter()
+        .filter(|serial| {
+            <x509_cert::serial_number::SerialNumber>::new(serial)
+                .is_ok_and(|number| stated.contains(number.as_bytes()))
+        })
+        .collect()
+}
+
 /// One CA scope, signed and sealed from the shared sources, and not written
 /// anywhere: [`sign_and_write_scope`] up to the bundle file. For a caller
 /// that installs the generation itself, so that nothing it has not admitted
@@ -1206,7 +1394,11 @@ pub fn sign_scope(
     let mut fresh_holder: Option<Box<dyn RevocationSource>> = None;
     let source = resolve_source(ca_config, persistent_sources, &mut fresh_holder)?;
     let lease = persistent_sources.lease().map(Arc::as_ref);
+    persistent_sources.may_publish(&ca_config.label, None)?;
     let signed = sign_ca_scope_under(config, ca_config, source, lease)?;
+    // Before the lease is asked: a generation this node will not publish is
+    // not recorded as the one the next follows.
+    persistent_sources.may_publish(&signed.label, Some(signed.epoch))?;
     confirm_with_lease(lease, ca_config, &signed)?;
     Ok(signed)
 }
@@ -1232,8 +1424,58 @@ pub fn sign_and_write_scope(
     Ok(signed)
 }
 
+/// What a pass over every CA came to: the generations it wrote, and the CAs
+/// it could not sign, each with why.
+#[derive(Debug, Default)]
+pub struct PassOutcome {
+    pub signed: Vec<SignedScope>,
+    /// `(label, error)`, in configuration order.
+    pub failed: Vec<(String, String)>,
+}
+
+impl PassOutcome {
+    /// The pass as one result: every CA signed, or the first failure.
+    pub fn all(self) -> std::result::Result<Vec<SignedScope>, String> {
+        match self.failed.into_iter().next() {
+            None => Ok(self.signed),
+            Some((_, error)) => Err(error),
+        }
+    }
+
+    /// The failures in one line, each under its CA's label.
+    pub fn failure(&self) -> Option<String> {
+        (!self.failed.is_empty()).then(|| {
+            self.failed
+                .iter()
+                .map(|(label, error)| format!("CA '{label}': {error}"))
+                .collect::<Vec<_>>()
+                .join("; ")
+        })
+    }
+}
+
+/// Sign every configured CA that has a revocation source, writing each
+/// `.ahu`, and go on past a CA that fails. A generation that was written is
+/// in the bundle directory whatever became of the CAs after it, so the
+/// caller has to be told of it: it is what the node must load and announce,
+/// and — without a lease — what the next pass numbers on from. One CA's
+/// source being down is no reason for the others to go unsigned either.
+pub fn sign_and_write_each(config: &Config, persistent_sources: &PersistentSources) -> PassOutcome {
+    let mut out = PassOutcome::default();
+    for ca_config in config.ca.iter().filter(|ca| ca.source.is_some()) {
+        match sign_and_write_scope(config, persistent_sources, ca_config) {
+            Ok(signed) => out.signed.push(signed),
+            Err(error) => out.failed.push((ca_config.label.clone(), error)),
+        }
+    }
+    out
+}
+
 /// Sign every configured CA that has a revocation source, writing each `.ahu`.
-/// CAs without a source are skipped. Returns the list of signed scopes.
+/// CAs without a source are skipped. Returns the list of signed scopes, or
+/// the first failure — after which nothing further is signed, and what was
+/// written before it is not reported: use [`sign_and_write_each`] where the
+/// result is then loaded or announced.
 pub fn sign_and_write_all(
     config: &Config,
     persistent_sources: &PersistentSources,

@@ -32,7 +32,7 @@ use std::path::PathBuf;
 use ahu::Bundle;
 use tracing::info;
 
-use crate::admission::{authenticate_bundle, validate_serving_profile};
+use crate::admission::{authenticate_bundle, authenticate_seal, validate_serving_profile};
 use crate::config::Config;
 use crate::error::{CoreError, Result};
 use crate::state::StateStore;
@@ -174,6 +174,29 @@ pub(crate) fn install_delta_into(
     }
     if held != link.base {
         return Ok(DeltaOutcome::NotApplicable(DeltaMismatch::OtherBase));
+    }
+    // The target's manifest and seal are in the delta whole, so what
+    // admission decides by them is decided now. Rebuilding the target reads
+    // and writes the whole bundle, and a delta is not authenticated: one
+    // that names a target this node would refuse costs nothing more than
+    // this. The rebuilt bundle goes through `install_into` all the same.
+    if let Some((manifest_bytes, seal_bytes)) = ahu::delta_target(&delta) {
+        let named = Bundle {
+            header: delta.header.clone(),
+            manifest: ahu::Manifest::from_cbor(manifest_bytes)?,
+            manifest_bytes: manifest_bytes.to_vec(),
+            seal_bytes: seal_bytes.to_vec(),
+            index: Vec::new(),
+            data: Vec::new(),
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|e| CoreError::Config(e.to_string()))?
+            .as_secs();
+        authenticate_seal(&named, &config.storage, now)?;
+        validate_serving_profile(&named)?;
+        store.check_rollback(&named)?;
+        store.check_continuity(&named)?;
     }
     let target = ahu::materialize(&base, &delta)?;
     tracing::info!(
@@ -559,6 +582,119 @@ mod fault_tests {
         );
     }
 
+    /// The bundle route asks a running node what it holds from request
+    /// handlers. An installation holds the state store for seconds; the
+    /// question must not wait for it.
+    #[test]
+    fn what_a_node_holds_is_answered_while_an_installation_holds_the_store() {
+        let f = Fixture::new();
+        let (one, two) = (f.bundle(1), f.bundle(2));
+        f.install(&one).unwrap();
+        let guard = StateDirectoryLock::acquire(&f.config.storage.state_db).unwrap();
+        let node = std::sync::Arc::new(
+            crate::ResponderState::load(f.config.clone(), std::sync::Arc::new(guard)).unwrap(),
+        );
+        let digest =
+            |bytes: &[u8]| ahu::manifest_digest(&Bundle::from_bytes(bytes).unwrap().manifest_bytes);
+        let ask = |node: &std::sync::Arc<crate::ResponderState>| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let node = node.clone();
+            std::thread::spawn(move || tx.send(node.committed_bundles()));
+            rx.recv_timeout(std::time::Duration::from_secs(5))
+        };
+
+        let held = node.hold_state_store();
+        let answer = ask(&node).expect("answered without the state store");
+        drop(held);
+        assert_eq!(answer.len(), 1);
+        assert_eq!(answer[0].manifest_digest, digest(&one));
+
+        // And the answer follows what is served.
+        node.install("a", &two).unwrap();
+        let answer = ask(&node).unwrap();
+        assert_eq!(answer[0].manifest_digest, digest(&two));
+        assert_eq!(answer[0].scopes[0].1, 2);
+        assert!(answer[0].path.exists());
+    }
+
+    /// The installation commit point is the descriptor, and publishing the
+    /// configured path comes after it and may fail. A running node must then
+    /// serve what it committed — not go on serving the generation before
+    /// because the configured path still holds it.
+    #[test]
+    fn a_running_node_serves_what_it_committed_when_publication_fails() {
+        let f = Fixture::new();
+        let (one, two, three) = (f.bundle(1), f.bundle(2), f.bundle(3));
+        f.install(&one).unwrap();
+        let guard = StateDirectoryLock::acquire(&f.config.storage.state_db).unwrap();
+        let node =
+            crate::ResponderState::load(f.config.clone(), std::sync::Arc::new(guard)).unwrap();
+        let digest =
+            |bytes: &[u8]| ahu::manifest_digest(&Bundle::from_bytes(bytes).unwrap().manifest_bytes);
+        let served = |node: &crate::ResponderState| {
+            let scopes = node.bundle_scopes();
+            assert_eq!(scopes.len(), 1);
+            (scopes[0].epoch, node.committed_bundles()[0].manifest_digest)
+        };
+
+        // A bundle: call 2 is the publication of the configured path.
+        fault_injection::set(2, FaultMode::BeforeRename);
+        let result = node.install("a", &two);
+        fault_injection::clear();
+        let result = result.expect("the installation is committed");
+        assert!(result.publication_warning.is_some());
+        assert_eq!(f.destination_bytes(), one, "the configured path is stale");
+        assert_eq!(served(&node), (2, digest(&two)));
+
+        // A poll finds the stale path and says so; it does not take the
+        // node back, and it does not go quiet about it either.
+        assert!(node.reload_if_changed().is_err());
+        assert_eq!(served(&node), (2, digest(&two)));
+
+        // The same for a delta.
+        fault_injection::set(2, FaultMode::BeforeRename);
+        let outcome = node.install_delta("a", &f.delta(&two, &three));
+        fault_injection::clear();
+        assert!(
+            matches!(outcome, Ok(DeltaOutcome::Installed(_))),
+            "{outcome:?}"
+        );
+        assert_eq!(served(&node), (3, digest(&three)));
+    }
+
+    /// A delta file whose installation failed for a reason that is not the
+    /// file's — here the snapshot could not be written — is tried again at
+    /// the next poll.
+    #[test]
+    fn a_delta_file_is_tried_again_after_a_failure_that_was_not_its_own() {
+        let f = Fixture::new();
+        let (one, two) = (f.bundle(1), f.bundle(2));
+        f.install(&one).unwrap();
+        let guard = StateDirectoryLock::acquire(&f.config.storage.state_db).unwrap();
+        let node =
+            crate::ResponderState::load(f.config.clone(), std::sync::Arc::new(guard)).unwrap();
+        std::fs::write(
+            f.config.delta_destination("a").unwrap(),
+            f.delta(&one, &two),
+        )
+        .unwrap();
+
+        fault_injection::set(0, FaultMode::BeforeRename);
+        let results = node.follow_delta_files();
+        fault_injection::clear();
+        assert!(results[0].outcome.is_err(), "{:?}", results[0].outcome);
+        assert_eq!(node.bundle_scopes()[0].epoch, 1);
+
+        let results = node.follow_delta_files();
+        assert_eq!(results.len(), 1, "the file is tried again");
+        assert!(
+            matches!(results[0].outcome, Ok(DeltaOutcome::Installed(_))),
+            "{:?}",
+            results[0].outcome
+        );
+        assert_eq!(node.bundle_scopes()[0].epoch, 2);
+    }
+
     #[test]
     fn a_delta_installs_the_bundle_it_stands_for() {
         let fixture = Fixture::new();
@@ -633,6 +769,17 @@ mod fault_tests {
         );
         assert_eq!(fixture.state_bytes(), state);
         assert_eq!(fixture.destination_bytes(), one);
+
+        // That seal is refused before the records are looked at: the same
+        // delta with its data damaged fails on the seal, not on the data.
+        let mut both = fixture.delta(&one, &forged);
+        let last = both.len() - 1;
+        both[last] ^= 0x01;
+        let err = fixture.install_delta(&both).unwrap_err();
+        assert!(
+            err.to_string().contains("seal verification failed"),
+            "{err}"
+        );
 
         // A delta with a record changed after it was built no longer
         // reproduces the bundle it names.

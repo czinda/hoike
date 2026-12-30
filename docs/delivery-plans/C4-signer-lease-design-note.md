@@ -129,6 +129,11 @@ never checked — which is what that map is for.
   clock, started *before* the request that granted it, and treats the lease as
   lost `margin` before that deadline. Expiry is decided by the database's clock
   alone, so signer wall clocks are never compared with each other.
+  Renewal must not depend on the pass: the pass at start renews from a thread
+  of its own (`hoike_server::lease::renew_while`), and a pass started from a
+  runtime task leaves its worker first (`off_the_worker`). As first built
+  neither did, and a pass longer than `ttl - margin` could not publish
+  (review of 0.4.0).
 - Proposed defaults: `ttl = 60 s`, `margin = 15 s`, renew every 20 s. Takeover
   is then within about a minute plus one pass. Pre-signed responses make this
   unhurried: edges answer from the last generation for `validity −
@@ -137,6 +142,15 @@ never checked — which is what that map is for.
   signer stalls, none signs.** That is the design's "prefer a stall over a
   fork", and it makes the database a dependency of signing (not of serving).
   `HoikeSignerLeaseUnavailable` should fire well inside the outage budget.
+  "Cannot be reached" has to include the database that accepts the
+  connection and never answers. Each call is bounded by the clients' and the
+  server's timeouts (connect, statement, lock, socket: `ttl / 6`, 1 to 5 s
+  each) and, since the review of 0.4.0, by a deadline the caller keeps
+  itself (three of those plus a second), after which the call is reported
+  failed and its connection left behind. Without it a renewal waiting on
+  such a server held the keeper, and with it the signing lock, for as long
+  as the server liked. Proven against a stand-in connection only: the SQL
+  lab has no test that freezes a real server mid-statement.
 
 ### Where the database comes from
 
@@ -168,9 +182,15 @@ build without them is a startup error, not a silent no-lease.
 - `POST /api/admin/signer/activate` on a lease node is refused with a pointer
   to the lease; a planned handover is `POST /api/admin/signer/release`
   (Administrator, audited) on the holder.
-- Foreign-signer detection stays on, unchanged, as the check that does not
-  depend on the database: it catches two signers pointed at different
-  databases, or one with no lease configured at all.
+- Foreign-signer detection stays on, as the check that does not depend on
+  the database: it catches two signers pointed at different databases, or one
+  with no lease configured at all. Not unchanged, as first written here: once
+  every node announces what it holds, a holder that is behind hears of epochs
+  the lease itself numbered, and with `stall` the new holder stopped in its
+  first pass (review of 0.4.0). The holder now leaves out what its lease
+  accounts for (`LeaseKeeper::accounts_for`): everything until one of its own
+  generations is cleared, then anything older than its own. A stalled holder
+  still renews and keeps the lease; whether it should hand it on is open.
 - A new holder's first pass is a full generation. Delta passes resume after it.
 
 ## What this does not cover

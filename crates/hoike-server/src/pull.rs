@@ -28,14 +28,84 @@ use tokio::sync::{Notify, mpsc};
 use crate::publish::WELL_KNOWN_PREFIX;
 use crate::state::AppState;
 
-/// First back-off after a failed fetch from a host; doubles per failure.
+/// First back-off after a failed fetch of what a peer announced at a host;
+/// doubles per failure.
 const BACKOFF_BASE: Duration = Duration::from_secs(30);
 const BACKOFF_MAX: Duration = Duration::from_secs(600);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long to wait before the one retry of a fetch a peer answered 503,
+/// when it names no `Retry-After`, and the longest it may ask for.
+const BUSY_RETRY_DEFAULT: Duration = Duration::from_secs(5);
+const BUSY_RETRY_MAX: Duration = Duration::from_secs(10);
+
+/// One entry of `gossip.pull.allowed_hosts`, as the URL parser would write
+/// it: the host in lower case (an internationalised name in its ASCII form,
+/// an IPv6 address in brackets and canonical), and the port if one was given.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AllowedHost {
+    host: String,
+    port: Option<u16>,
+}
+
+impl AllowedHost {
+    /// `None` for an entry that is not a host or host:port. Such an entry
+    /// matches nothing, as it always did.
+    ///
+    /// An announced URL is compared after parsing, and an entry used to be
+    /// compared as typed. So `ocsp.example:443` (the parser drops a default
+    /// port), `ocsp.example.`, `bücher.example` (the parser writes
+    /// `xn--bcher-kva.example`) and `::1` (the parser writes `[::1]`) all
+    /// passed `hoike check` and never matched: pull was configured and did
+    /// nothing.
+    fn parse(entry: &str) -> Option<Self> {
+        let entry = entry.trim();
+        // A bare IPv6 address has several colons and no port.
+        let (host, port) = if !entry.starts_with('[') && entry.matches(':').count() > 1 {
+            (format!("[{entry}]"), None)
+        } else {
+            match entry.rsplit_once(':') {
+                Some((host, port)) if !port.is_empty() && !host.ends_with(':') => {
+                    (host.to_owned(), Some(port.parse::<u16>().ok()?))
+                }
+                Some(_) => return None,
+                None => (entry.to_owned(), None),
+            }
+        };
+        let url = reqwest::Url::parse(&format!("https://{host}/")).ok()?;
+        if url.port().is_some() || !url.username().is_empty() || url.path() != "/" {
+            return None;
+        }
+        Some(AllowedHost {
+            host: Self::rooted(url.host_str()?).to_owned(),
+            port,
+        })
+    }
+
+    /// `example.` and `example` are one name.
+    fn rooted(host: &str) -> &str {
+        host.strip_suffix('.').unwrap_or(host)
+    }
+
+    /// Whether a parsed URL is at this entry. An entry without a port is the
+    /// scheme's own port and no other; an entry with one is that port,
+    /// written in the URL or implied by its scheme.
+    fn admits(&self, url: &reqwest::Url) -> bool {
+        let Some(host) = url.host_str() else {
+            return false;
+        };
+        Self::rooted(host).eq_ignore_ascii_case(&self.host)
+            && match self.port {
+                None => url.port().is_none(),
+                Some(port) => url.port_or_known_default() == Some(port),
+            }
+    }
+}
 
 /// `[gossip.pull]`, checked and with its HTTP client built.
 pub struct PullSettings {
-    allowed_hosts: Vec<String>,
+    allowed_hosts: Vec<AllowedHost>,
+    /// Entries of `allowed_hosts` that are not a host or host:port.
+    unusable_hosts: Vec<String>,
     max_bytes: u64,
     insecure: bool,
     anti_entropy: Duration,
@@ -86,14 +156,40 @@ impl PullSettings {
         let client = builder
             .build()
             .map_err(|e| format!("gossip.pull: building the HTTP client: {e}"))?;
+        let (allowed_hosts, unusable_hosts) = Self::read_hosts(&pull.allowed_hosts);
+        for entry in &unusable_hosts {
+            tracing::warn!(
+                entry = %entry,
+                "gossip.pull.allowed_hosts: not a host or host:port; it matches no URL"
+            );
+        }
         Ok(Some(PullSettings {
-            allowed_hosts: pull.allowed_hosts.clone(),
+            allowed_hosts,
+            unusable_hosts,
             max_bytes,
             insecure: pull.insecure,
             anti_entropy: Duration::from_secs(pull.anti_entropy_secs.max(1)),
             jitter: Duration::from_secs(pull.jitter_secs),
             client,
         }))
+    }
+
+    fn read_hosts(entries: &[String]) -> (Vec<AllowedHost>, Vec<String>) {
+        let mut usable = Vec::new();
+        let mut unusable = Vec::new();
+        for entry in entries {
+            match AllowedHost::parse(entry) {
+                Some(host) => usable.push(host),
+                None => unusable.push(entry.clone()),
+            }
+        }
+        (usable, unusable)
+    }
+
+    /// Entries of `gossip.pull.allowed_hosts` that are not a host or
+    /// host:port and so match no URL, for `hoike check` to name.
+    pub fn unusable_hosts(&self) -> &[String] {
+        &self.unusable_hosts
     }
 
     /// Whether an announced URL may be fetched at all. Returns the parsed
@@ -117,15 +213,25 @@ impl PullSettings {
         if !self
             .allowed_hosts
             .iter()
-            .any(|allowed| allowed.eq_ignore_ascii_case(&authority))
+            .any(|allowed| allowed.admits(&parsed))
         {
             return Err(format!(
                 "host '{authority}' is not in gossip.pull.allowed_hosts"
             ));
         }
+        // What follows the prefix is a label or a hex digest, and is made
+        // of these characters only. In particular no `%`: `%2e%2e%2f` is
+        // one harmless segment to this node's URL parser, and `../` to a
+        // reverse proxy that decodes it in front of an allowed host.
         let path = parsed.path();
-        if !path.starts_with(&format!("{WELL_KNOWN_PREFIX}/"))
-            || path.contains("..")
+        let rest = path.strip_prefix(WELL_KNOWN_PREFIX);
+        if !rest.is_some_and(|rest| {
+            rest.len() > 1
+                && rest.starts_with('/')
+                && rest
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'-' | b'_'))
+        }) || path.contains("..")
             || parsed.query().is_some()
         {
             return Err(format!(
@@ -143,6 +249,17 @@ impl PullSettings {
             .send()
             .await
             .map_err(|e| PullError::Transfer(e.to_string()))?;
+        if response.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE {
+            // What the bundle route answers when its transfer slots are
+            // taken. The peer is there and has the bundle.
+            let wait = response
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .map_or(BUSY_RETRY_DEFAULT, Duration::from_secs);
+            return Err(PullError::Busy(wait.min(BUSY_RETRY_MAX)));
+        }
         if response.status() != reqwest::StatusCode::OK {
             return Err(PullError::Transfer(format!(
                 "the peer answered {}",
@@ -182,6 +299,9 @@ pub enum PullError {
     /// The bytes are not the generation that was announced, or admission
     /// refused them.
     Rejected(String),
+    /// The peer answered 503: its transfer slots are taken. Worth one more
+    /// try after this long, and not a failure of the peer.
+    Busy(Duration),
     /// This node is an active signer, or stopped being a standby meanwhile.
     NotAPuller,
 }
@@ -195,6 +315,7 @@ impl PullError {
             PullError::TooLarge(_) => "too_large",
             PullError::Rejected(_) => "rejected",
             PullError::NotAPuller => "error",
+            PullError::Busy(_) => "error",
         }
     }
 }
@@ -212,6 +333,7 @@ impl std::fmt::Display for PullError {
             }
             PullError::Rejected(why) => write!(f, "rejected: {why}"),
             PullError::NotAPuller => f.write_str("this node signs its own generations"),
+            PullError::Busy(_) => f.write_str("transfer failed: the peer answered 503, twice"),
         }
     }
 }
@@ -250,6 +372,42 @@ impl Offer {
             manifest_digest: *manifest_digest,
             url: url.clone(),
         })
+    }
+
+    /// Whether a manifest is a generation of the producer and CA scope this
+    /// offer names (and, for a full bundle, at the epoch it names). The
+    /// manifest digest an announcement carries only says which bytes the
+    /// peer means; it is the peer's word, and any sealed bundle of the fleet
+    /// has one. Without this a peer could name one CA's scope and another
+    /// CA's bundle, and the bundle would be installed under the first CA's
+    /// label.
+    fn check_manifest(&self, manifest: &ahu::Manifest, epoch_too: bool) -> Result<(), String> {
+        if manifest.producer_id != self.producer_id {
+            return Err(format!(
+                "the bundle is not a generation of the announced scope: its producer is '{}', \
+                 not '{}'",
+                manifest.producer_id, self.producer_id
+            ));
+        }
+        let Some(scope) = manifest
+            .ca_scopes
+            .iter()
+            .find(|scope| hex::encode(&scope.issuer_key_hash) == self.issuer_key_hash)
+        else {
+            return Err(format!(
+                "the bundle is not a generation of the announced scope: it carries no scope for \
+                 issuer key {}",
+                self.issuer_key_hash
+            ));
+        };
+        if epoch_too && scope.epoch != self.epoch {
+            return Err(format!(
+                "the bundle is not a generation of the announced scope at epoch {}: it is at \
+                 epoch {}",
+                self.epoch, scope.epoch
+            ));
+        }
+        Ok(())
     }
 
     fn from_record(record: &hoike_gossip::node::GenRecord) -> Option<Self> {
@@ -368,6 +526,7 @@ pub async fn pull_offer(
 
     let label_owned = label.to_owned();
     let expected = offer.manifest_digest;
+    let expected_offer = offer.clone();
     let install_state = state.clone();
     // A standby signer installs under the signing lock, so an activation
     // never lands in the middle of an installation — and one that landed
@@ -390,6 +549,12 @@ pub async fn pull_offer(
                 hex::encode(expected)
             )));
         }
+        // The digest is whatever the announcement said. That the bytes are a
+        // generation of the scope it named — the scope `label` was chosen
+        // for — is a separate matter, and installation does not look at it.
+        expected_offer
+            .check_manifest(&bundle.manifest, true)
+            .map_err(PullError::Rejected)?;
         drop(bundle);
         let result = install_state
             .responder
@@ -434,12 +599,17 @@ async fn pull_delta(
     if !may_pull(state) {
         return None;
     }
-    let (state, label, expected) = (state.clone(), label.to_owned(), offer.manifest_digest);
+    let (state, label, offer) = (state.clone(), label.to_owned(), offer.clone());
     tokio::task::spawn_blocking(move || {
-        let link = ahu::delta_link(&ahu::Bundle::from_bytes(&bytes).ok()?).ok()??;
-        if link.target != expected {
+        let delta = ahu::Bundle::from_bytes(&bytes).ok()?;
+        let link = ahu::delta_link(&delta).ok()??;
+        if link.target != offer.manifest_digest {
             return None;
         }
+        // A delta for another producer or CA is not a way to the announced
+        // generation; the full bundle is checked the same way.
+        offer.check_manifest(&delta.manifest, false).ok()?;
+        drop(delta);
         let outcome = state.responder.install_delta(&label, &bytes);
         if !crate::record_delta_outcome(&label, "pull", &from, &outcome) {
             return None;
@@ -457,18 +627,52 @@ async fn pull_delta(
     Some(size)
 }
 
+/// Fetches that failed, and when each may be tried again.
+///
+/// A failure is recorded against the peer that made the announcement
+/// together with the host its URL named, never against the host alone. The
+/// URL in an announcement is the announcing peer's word: any peer can name
+/// any allowed host, with a digest nothing there holds, and a failure kept
+/// per host would let that one peer stop this node fetching what the host's
+/// own node announces. A peer that does this silences only itself.
 #[derive(Default)]
 struct Backoff {
-    hosts: HashMap<String, (u32, Instant)>,
+    failures: HashMap<(String, String), (u32, Instant)>,
 }
 
+/// Entries kept at most. Peers are few; this is a bound, not a size.
+const BACKOFF_ENTRIES: usize = 1024;
+
 impl Backoff {
-    fn blocked(&self, host: &str, now: Instant) -> bool {
-        self.hosts.get(host).is_some_and(|(_, until)| now < *until)
+    fn key(origin: &str, host: &str) -> (String, String) {
+        (origin.to_owned(), host.to_owned())
     }
 
-    fn failed(&mut self, host: &str, now: Instant) -> Duration {
-        let entry = self.hosts.entry(host.to_owned()).or_insert((0, now));
+    fn blocked(&self, origin: &str, host: &str, now: Instant) -> bool {
+        self.failures
+            .get(&Self::key(origin, host))
+            .is_some_and(|(_, until)| now < *until)
+    }
+
+    fn failed(&mut self, origin: &str, host: &str, now: Instant) -> Duration {
+        let key = Self::key(origin, host);
+        if !self.failures.contains_key(&key) && self.failures.len() >= BACKOFF_ENTRIES {
+            // Forget what has long since expired, then whatever expires
+            // first: the names are a peer's to choose.
+            self.failures
+                .retain(|_, (_, until)| now < *until + BACKOFF_MAX);
+            if self.failures.len() >= BACKOFF_ENTRIES {
+                if let Some(first) = self
+                    .failures
+                    .iter()
+                    .min_by_key(|(_, (_, until))| *until)
+                    .map(|(key, _)| key.clone())
+                {
+                    self.failures.remove(&first);
+                }
+            }
+        }
+        let entry = self.failures.entry(key).or_insert((0, now));
         entry.0 = entry.0.saturating_add(1);
         let wait = BACKOFF_BASE
             .saturating_mul(1u32 << (entry.0 - 1).min(8))
@@ -477,8 +681,8 @@ impl Backoff {
         wait
     }
 
-    fn succeeded(&mut self, host: &str) {
-        self.hosts.remove(host);
+    fn succeeded(&mut self, origin: &str, host: &str) {
+        self.failures.remove(&Self::key(origin, host));
     }
 }
 
@@ -555,13 +759,21 @@ impl Puller {
                 return false;
             }
         };
-        if self.backoff.blocked(&host, Instant::now()) {
+        if self
+            .backoff
+            .blocked(&offer.origin_node, &host, Instant::now())
+        {
             return false;
         }
         let started = Instant::now();
-        match pull_offer(&self.state, &self.settings, &label, offer).await {
+        let mut result = pull_offer(&self.state, &self.settings, &label, offer).await;
+        if let Err(PullError::Busy(wait)) = result {
+            tokio::time::sleep(wait).await;
+            result = pull_offer(&self.state, &self.settings, &label, offer).await;
+        }
+        match result {
             Ok(bytes) => {
-                self.backoff.succeeded(&host);
+                self.backoff.succeeded(&offer.origin_node, &host);
                 let seconds = started.elapsed().as_secs_f64();
                 crate::obs::record_bundle_pull(&label, "installed", bytes, seconds);
                 crate::obs::audit!(
@@ -581,7 +793,16 @@ impl Puller {
             }
             Err(PullError::NotAPuller) => false,
             Err(error) => {
-                let wait = self.backoff.failed(&host, Instant::now());
+                // A peer that is busy has not failed. Anybody can keep the
+                // slots of a publishing node taken, and a back-off here
+                // would turn that into this node not asking for minutes;
+                // the next announcement or catch-up pass asks again.
+                let wait = if matches!(error, PullError::Busy(_)) {
+                    Duration::ZERO
+                } else {
+                    self.backoff
+                        .failed(&offer.origin_node, &host, Instant::now())
+                };
                 crate::obs::record_bundle_pull(
                     &label,
                     error.result(),
@@ -658,27 +879,103 @@ impl Puller {
         }
     }
 
+    /// Whether an offer would be requested if tried now: this node is
+    /// behind it, the URL is one it fetches, and the peer is not in its
+    /// back-off. Only such an offer is worth the jitter wait — the wait
+    /// spreads a fleet's fetches, and an offer that will not be fetched has
+    /// nothing to spread. Without this, a peer that announces rubbish makes
+    /// the one worker sleep up to `jitter_secs` per announcement, with real
+    /// announcements queued behind it or dropped from a full queue.
+    fn would_fetch(&self, offer: &Offer) -> bool {
+        matches!(need(&self.state, offer), Need::Fetch { .. })
+            && self.settings.check_url(&offer.url).is_ok_and(|(_, host)| {
+                !self
+                    .backoff
+                    .blocked(&offer.origin_node, &host, Instant::now())
+            })
+    }
+
     async fn run(mut self, mut rx: mpsc::Receiver<Trigger>) {
         let mut tick = tokio::time::interval(self.settings.anti_entropy);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         tick.tick().await;
+        let mut urgent = UrgentGate::default();
         loop {
+            let deferred = urgent.deferred_until();
             tokio::select! {
                 trigger = rx.recv() => match trigger {
                     None => return,
                     Some(Trigger::Offer(offer)) => {
-                        if matches!(need(&self.state, &offer), Need::Fetch { .. }) {
+                        if self.would_fetch(&offer) {
                             self.wait_jitter().await;
                         }
                         self.attempt(&offer).await;
                     }
                     // An urgent revocation names a scope and an epoch, not a
-                    // URL: fetch whatever has been announced, now.
-                    Some(Trigger::Urgent) => self.catch_up().await,
+                    // URL: fetch whatever has been announced, now — unless a
+                    // pass for an urgent notice has only just run, in which
+                    // case one more runs when the interval is up.
+                    Some(Trigger::Urgent) => {
+                        if urgent.run_now(Instant::now()) {
+                            self.catch_up().await;
+                        }
+                    }
                 },
                 _ = tick.tick() => self.catch_up().await,
+                _ = async {
+                    match deferred {
+                        Some(at) => tokio::time::sleep_until(at.into()).await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    urgent.ran_deferred(Instant::now());
+                    self.catch_up().await;
+                }
             }
         }
+    }
+}
+
+/// At most one catch-up pass for urgent notices per [`URGENT_INTERVAL`].
+///
+/// An urgent notice carries no date, so every copy gossip delivers is
+/// admitted, and any peer can send them. Each used to run a whole pass over
+/// the announcement table at once. The first of a burst still does; the
+/// rest are answered by one more pass when the interval is up, so a notice
+/// for a generation announced a moment later is not lost.
+const URGENT_INTERVAL: Duration = Duration::from_secs(2);
+
+#[derive(Default)]
+struct UrgentGate {
+    last: Option<Instant>,
+    deferred: bool,
+}
+
+impl UrgentGate {
+    /// An urgent notice arrived at `now`: run a pass now?
+    fn run_now(&mut self, now: Instant) -> bool {
+        match self.last {
+            Some(last) if now.duration_since(last) < URGENT_INTERVAL => {
+                self.deferred = true;
+                false
+            }
+            _ => {
+                self.last = Some(now);
+                true
+            }
+        }
+    }
+
+    /// When the pass owed to notices that were held back is due.
+    fn deferred_until(&self) -> Option<Instant> {
+        self.last
+            .filter(|_| self.deferred)
+            .map(|last| last + URGENT_INTERVAL)
+    }
+
+    fn ran_deferred(&mut self, now: Instant) {
+        self.deferred = false;
+        self.last = Some(now);
     }
 }
 
@@ -751,8 +1048,11 @@ mod tests {
     use super::*;
 
     fn settings(allowed: &[&str], insecure: bool) -> PullSettings {
+        let entries: Vec<String> = allowed.iter().map(|s| s.to_string()).collect();
+        let (allowed_hosts, unusable_hosts) = PullSettings::read_hosts(&entries);
         PullSettings {
-            allowed_hosts: allowed.iter().map(|s| s.to_string()).collect(),
+            allowed_hosts,
+            unusable_hosts,
             max_bytes: 1024,
             insecure,
             anti_entropy: Duration::from_secs(300),
@@ -795,6 +1095,21 @@ mod tests {
                 "https://ocsp-1.example/.well-known/ahu/../../api/admin/config",
                 "only the bundle route",
             ),
+            // Encoded separators and dots are one path segment to this
+            // node's URL parser and a way out of the route to a proxy that
+            // decodes them.
+            (
+                "https://ocsp-1.example/.well-known/ahu/%2e%2e%2f%2e%2e%2fapi%2fadmin%2fconfig",
+                "only the bundle route",
+            ),
+            (
+                "https://ocsp-1.example/.well-known/ahu/by-digest/ab%2F..%2F..%2Fapi",
+                "only the bundle route",
+            ),
+            (
+                "https://ocsp-1.example/.well-known/ahu/x.ahu;jsessionid=1",
+                "only the bundle route",
+            ),
             (
                 "https://ocsp-1.example/.well-known/ahu/x.ahu?next=http://evil",
                 "only the bundle route",
@@ -825,21 +1140,105 @@ mod tests {
         );
     }
 
+    /// An entry is compared as the URL parser writes a host, not as typed.
+    #[test]
+    fn an_allowed_host_matches_however_it_is_written() {
+        let s = settings(
+            &[
+                "ocsp-1.example:443",
+                "OCSP-2.Example.",
+                "bücher.example",
+                "::1",
+                "[fd00::5]:2560",
+                "10.0.0.5:80",
+                "http://not-a-host",
+                "host:port",
+                "",
+            ],
+            true,
+        );
+        assert_eq!(s.unusable_hosts(), ["http://not-a-host", "host:port", ""]);
+        for url in [
+            "https://ocsp-1.example/.well-known/ahu/x.ahu",
+            "https://ocsp-1.example:443/.well-known/ahu/x.ahu",
+            "https://ocsp-2.example/.well-known/ahu/x.ahu",
+            "https://ocsp-2.example./.well-known/ahu/x.ahu",
+            "https://bücher.example/.well-known/ahu/x.ahu",
+            "https://xn--bcher-kva.example/.well-known/ahu/x.ahu",
+            "https://[::1]/.well-known/ahu/x.ahu",
+            "https://[0:0:0:0:0:0:0:1]/.well-known/ahu/x.ahu",
+            "https://[fd00::5]:2560/.well-known/ahu/x.ahu",
+            "http://10.0.0.5/.well-known/ahu/x.ahu",
+        ] {
+            assert!(s.check_url(url).is_ok(), "{url}: {:?}", s.check_url(url));
+        }
+        for url in [
+            // A port is still part of the entry.
+            "https://ocsp-1.example:8443/.well-known/ahu/x.ahu",
+            "http://ocsp-1.example/.well-known/ahu/x.ahu",
+            "https://ocsp-2.example:8443/.well-known/ahu/x.ahu",
+            "https://[::1]:2560/.well-known/ahu/x.ahu",
+            "https://[fd00::5]/.well-known/ahu/x.ahu",
+            "https://10.0.0.5/.well-known/ahu/x.ahu",
+            // And a name is the whole name.
+            "https://ocsp-1.example.evil.example/.well-known/ahu/x.ahu",
+            "https://evil-ocsp-1.example/.well-known/ahu/x.ahu",
+            "https://not-a-host/.well-known/ahu/x.ahu",
+        ] {
+            let err = s.check_url(url).unwrap_err();
+            assert!(
+                err.contains("not in gossip.pull.allowed_hosts"),
+                "{url}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_burst_of_urgent_notices_is_two_passes_not_one_each() {
+        let mut gate = UrgentGate::default();
+        let start = Instant::now();
+        assert!(gate.run_now(start), "the first runs at once");
+        assert_eq!(gate.deferred_until(), None);
+        for millis in [1, 50, 900] {
+            assert!(!gate.run_now(start + Duration::from_millis(millis)));
+        }
+        // What was held back is owed one pass, when the interval is up.
+        assert_eq!(gate.deferred_until(), Some(start + URGENT_INTERVAL));
+        gate.ran_deferred(start + URGENT_INTERVAL);
+        assert_eq!(gate.deferred_until(), None);
+        assert!(!gate.run_now(start + URGENT_INTERVAL + Duration::from_millis(1)));
+        // And a notice after a quiet interval runs at once again.
+        assert!(gate.run_now(start + URGENT_INTERVAL * 3));
+    }
+
     #[test]
     fn a_failing_host_is_left_alone_for_longer_each_time() {
         let mut backoff = Backoff::default();
         let now = Instant::now();
-        assert!(!backoff.blocked("a", now));
-        assert_eq!(backoff.failed("a", now), Duration::from_secs(30));
-        assert!(backoff.blocked("a", now + Duration::from_secs(29)));
-        assert!(!backoff.blocked("a", now + Duration::from_secs(31)));
-        assert!(!backoff.blocked("b", now), "another host is not affected");
-        assert_eq!(backoff.failed("a", now), Duration::from_secs(60));
+        assert!(!backoff.blocked("p", "a", now));
+        assert_eq!(backoff.failed("p", "a", now), Duration::from_secs(30));
+        assert!(backoff.blocked("p", "a", now + Duration::from_secs(29)));
+        assert!(!backoff.blocked("p", "a", now + Duration::from_secs(31)));
+        assert!(
+            !backoff.blocked("p", "b", now),
+            "another host is not affected"
+        );
+        assert!(
+            !backoff.blocked("q", "a", now),
+            "nor is what another peer announces at the same host"
+        );
+        assert_eq!(backoff.failed("p", "a", now), Duration::from_secs(60));
         for _ in 0..20 {
-            backoff.failed("a", now);
+            backoff.failed("p", "a", now);
         }
-        assert_eq!(backoff.failed("a", now), BACKOFF_MAX);
-        backoff.succeeded("a");
-        assert!(!backoff.blocked("a", now));
+        assert_eq!(backoff.failed("p", "a", now), BACKOFF_MAX);
+        backoff.succeeded("p", "a");
+        assert!(!backoff.blocked("p", "a", now));
+
+        // Names are a peer's to choose: the table stays bounded.
+        for n in 0..BACKOFF_ENTRIES * 2 {
+            backoff.failed(&format!("peer-{n}"), "a", now);
+        }
+        assert!(backoff.failures.len() <= BACKOFF_ENTRIES);
     }
 }

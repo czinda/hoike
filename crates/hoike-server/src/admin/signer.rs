@@ -90,6 +90,7 @@ pub async fn get_signer(State(state): State<AppState>, auth: Authenticated) -> i
         "detail": hold.as_ref().map(|h| h.to_string()),
         "stalled_by": stalled_by,
         "on_foreign_signer": ctx.control.policy().as_str(),
+        "other_signers": state.admin.config.signer.other_signers,
         "chain_generations": state.admin.config.signer.chain_generations,
         "foreign_generation_total": ctx.control.foreign_total(),
         "foreign_generations": ctx.control.foreign_seen(),
@@ -165,12 +166,27 @@ pub async fn release(State(state): State<AppState>, auth: Authenticated) -> impl
     let held = tokio::task::spawn_blocking(move || control.control.stand_down())
         .await
         .unwrap_or(false);
+    // The store may not have heard: the row is then live until it expires,
+    // and a handover that expects the other signer at once will wait.
+    let unheard = ctx
+        .control
+        .lease()
+        .filter(|_| held)
+        .and_then(|lease| lease.last_error());
     crate::obs::audit!(
         event = "signer_lease_released",
         operator = %auth.operator_name,
         held,
+        store_error = unheard.as_deref().unwrap_or(""),
         "signer lease released by an operator; this node is a standby"
     );
+    if let Some(error) = &unheard {
+        tracing::warn!(
+            error = %error,
+            "the lease store could not be told of the release: the lease stays this \
+             node's there until it expires"
+        );
+    }
     tracing::warn!(
         operator = %auth.operator_name,
         held,
@@ -180,6 +196,7 @@ pub async fn release(State(state): State<AppState>, auth: Authenticated) -> impl
         "status": "ok",
         "state": "standby",
         "held": held,
+        "store_error": unheard,
         "next": "POST /api/admin/signer/activate lets this node compete for the lease again",
     }))
     .into_response()
