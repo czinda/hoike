@@ -1023,8 +1023,9 @@ const MIN_BASE_VALIDITY_SECS: u64 = 300;
 /// next scheduled pass renews both.
 ///
 /// `Ok(None)` when there is nothing to build on — no committed generation,
-/// one this signer did not produce, or one about to expire — and the caller
-/// should sign a whole generation instead.
+/// one this signer did not produce, one signed under another algorithm, or
+/// one about to expire — and the caller should sign a whole generation
+/// instead.
 pub fn sign_ca_scope_delta(
     config: &Config,
     ca_config: &CaConfig,
@@ -1118,6 +1119,46 @@ fn sign_ca_scope_delta_under(
     let patch_bytes = produce_scope_bundle(ca_config, material, &snapshot, &gen_config)?;
     let patch = ahu::Bundle::from_bytes(&patch_bytes)
         .map_err(|e| format!("CA '{label}': produced records: {e}"))?;
+    // A generation has one signer and one way of signing, and the manifest
+    // does not say which (`signature_algorithm` is not filled in), so
+    // `overlay` cannot tell. `base_is_this_signers` has held one response of
+    // the base to the key and certificate; the same key under another
+    // `sig_alg` passes that. Every generation this signer makes is of one
+    // profile throughout, so one response of the base stands for all of it.
+    let profile_of = |bundle: &ahu::Bundle| {
+        let mut profiles = std::collections::BTreeSet::new();
+        for record in &bundle.index {
+            profiles.insert(
+                bundle
+                    .entry_bytes(record)
+                    .and_then(crate::generate::signer_profile),
+            );
+        }
+        profiles
+    };
+    let base_profile = base
+        .index
+        .iter()
+        .find_map(|record| base.entry_bytes(record))
+        .and_then(crate::generate::signer_profile);
+    let discriminators = |bundle: &ahu::Bundle| {
+        bundle
+            .index
+            .iter()
+            .map(|record| record.discriminator)
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    if base_profile.is_none()
+        || profile_of(&patch) != std::collections::BTreeSet::from([base_profile])
+        || discriminators(&patch) != discriminators(&base)
+    {
+        warn!(
+            ca = label,
+            "the current generation was signed with another algorithm or in other response \
+             forms; no delta is built on it"
+        );
+        return Ok(None);
+    }
 
     let seal = |manifest: &[u8]| {
         crate::create_cms_seal(manifest, &seal_key, &seal_cert)

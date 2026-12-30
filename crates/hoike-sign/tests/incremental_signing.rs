@@ -483,3 +483,59 @@ fn a_generation_says_which_revocations_it_holds() {
         source_now
     );
 }
+
+/// A generation has one signer and one way of signing. A scheduled pass
+/// with `incremental_signing` holds to that; so must the urgent pass that
+/// signs a few certificates onto the generation before. After a change of
+/// `sig_alg` on the same key there is nothing to build a delta on.
+#[test]
+fn an_urgent_pass_does_not_mix_signature_algorithms() {
+    use aws_lc_rs::encoding::AsDer;
+    let root = tempfile::tempdir().unwrap();
+    let directory = Directory::issued(1..6);
+    let key_path = root.path().join("ocsp-rsa.p8");
+    let pkcs8 = aws_lc_rs::rsa::KeyPair::generate(aws_lc_rs::rsa::KeySize::Rsa2048)
+        .unwrap()
+        .as_der()
+        .unwrap();
+    std::fs::write(&key_path, pkcs8.as_ref()).unwrap();
+    let mut signer = Node::with_key(
+        root.path(),
+        "signer",
+        &directory,
+        "sig_alg = \"rsa-pkcs1-sha256\"",
+        Some(&key_path),
+    );
+    signer.sign();
+
+    // The same algorithm: a delta.
+    directory.revoke(2);
+    let urgent = sign_and_write_scope_delta(
+        &signer.config,
+        &signer.sources,
+        &signer.config.ca[0],
+        &BTreeSet::from([vec![2]]),
+    )
+    .unwrap()
+    .expect("a delta");
+    signer.take(&urgent.scope.bytes).unwrap();
+
+    // The same key under another algorithm.
+    signer.config.ca[0].sig_alg = "rsa-pss-sha256".into();
+    directory.revoke(3);
+    let urgent = sign_and_write_scope_delta(
+        &signer.config,
+        &signer.sources,
+        &signer.config.ca[0],
+        &BTreeSet::from([vec![3]]),
+    )
+    .unwrap();
+    assert!(
+        urgent.is_none(),
+        "the generation before is signed another way: a whole generation is due"
+    );
+    // Which is what the caller signs next, and every response in it is PSS.
+    let whole = signer.sign();
+    assert_eq!(whole.carried_forward, None);
+    responses(&whole.bytes, &directory);
+}

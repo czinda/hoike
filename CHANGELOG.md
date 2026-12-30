@@ -243,6 +243,16 @@ incremental signing and chained admission.
   `a_generation_says_which_revocations_it_holds`
   (`crates/hoike-sign/tests/incremental_signing.rs`).
 
+- **An urgent delta pass does not mix signature algorithms in one
+  generation.** After `sig_alg` was changed on the same key and responder
+  certificate (RSA PKCS#1 to PSS, say), an `urgent_revocation = "delta"`
+  pass signed the newly revoked certificates the new way and kept every
+  other response of the generation before, signed the old way; that lasted
+  until the next scheduled pass. It now signs a whole generation, as a pass
+  with `incremental_signing` already did. Test:
+  `an_urgent_pass_does_not_mix_signature_algorithms`
+  (`crates/hoike-sign/tests/incremental_signing.rs`).
+
 ## [0.4.0] — 2026-12-28
 
 Running more than one signer, moving only what changed, and seeing what a
