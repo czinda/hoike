@@ -879,27 +879,103 @@ impl Puller {
         }
     }
 
+    /// Whether an offer would be requested if tried now: this node is
+    /// behind it, the URL is one it fetches, and the peer is not in its
+    /// back-off. Only such an offer is worth the jitter wait — the wait
+    /// spreads a fleet's fetches, and an offer that will not be fetched has
+    /// nothing to spread. Without this, a peer that announces rubbish makes
+    /// the one worker sleep up to `jitter_secs` per announcement, with real
+    /// announcements queued behind it or dropped from a full queue.
+    fn would_fetch(&self, offer: &Offer) -> bool {
+        matches!(need(&self.state, offer), Need::Fetch { .. })
+            && self.settings.check_url(&offer.url).is_ok_and(|(_, host)| {
+                !self
+                    .backoff
+                    .blocked(&offer.origin_node, &host, Instant::now())
+            })
+    }
+
     async fn run(mut self, mut rx: mpsc::Receiver<Trigger>) {
         let mut tick = tokio::time::interval(self.settings.anti_entropy);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         tick.tick().await;
+        let mut urgent = UrgentGate::default();
         loop {
+            let deferred = urgent.deferred_until();
             tokio::select! {
                 trigger = rx.recv() => match trigger {
                     None => return,
                     Some(Trigger::Offer(offer)) => {
-                        if matches!(need(&self.state, &offer), Need::Fetch { .. }) {
+                        if self.would_fetch(&offer) {
                             self.wait_jitter().await;
                         }
                         self.attempt(&offer).await;
                     }
                     // An urgent revocation names a scope and an epoch, not a
-                    // URL: fetch whatever has been announced, now.
-                    Some(Trigger::Urgent) => self.catch_up().await,
+                    // URL: fetch whatever has been announced, now — unless a
+                    // pass for an urgent notice has only just run, in which
+                    // case one more runs when the interval is up.
+                    Some(Trigger::Urgent) => {
+                        if urgent.run_now(Instant::now()) {
+                            self.catch_up().await;
+                        }
+                    }
                 },
                 _ = tick.tick() => self.catch_up().await,
+                _ = async {
+                    match deferred {
+                        Some(at) => tokio::time::sleep_until(at.into()).await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    urgent.ran_deferred(Instant::now());
+                    self.catch_up().await;
+                }
             }
         }
+    }
+}
+
+/// At most one catch-up pass for urgent notices per [`URGENT_INTERVAL`].
+///
+/// An urgent notice carries no date, so every copy gossip delivers is
+/// admitted, and any peer can send them. Each used to run a whole pass over
+/// the announcement table at once. The first of a burst still does; the
+/// rest are answered by one more pass when the interval is up, so a notice
+/// for a generation announced a moment later is not lost.
+const URGENT_INTERVAL: Duration = Duration::from_secs(2);
+
+#[derive(Default)]
+struct UrgentGate {
+    last: Option<Instant>,
+    deferred: bool,
+}
+
+impl UrgentGate {
+    /// An urgent notice arrived at `now`: run a pass now?
+    fn run_now(&mut self, now: Instant) -> bool {
+        match self.last {
+            Some(last) if now.duration_since(last) < URGENT_INTERVAL => {
+                self.deferred = true;
+                false
+            }
+            _ => {
+                self.last = Some(now);
+                true
+            }
+        }
+    }
+
+    /// When the pass owed to notices that were held back is due.
+    fn deferred_until(&self) -> Option<Instant> {
+        self.last
+            .filter(|_| self.deferred)
+            .map(|last| last + URGENT_INTERVAL)
+    }
+
+    fn ran_deferred(&mut self, now: Instant) {
+        self.deferred = false;
+        self.last = Some(now);
     }
 }
 
@@ -1115,6 +1191,24 @@ mod tests {
                 "{url}: {err}"
             );
         }
+    }
+
+    #[test]
+    fn a_burst_of_urgent_notices_is_two_passes_not_one_each() {
+        let mut gate = UrgentGate::default();
+        let start = Instant::now();
+        assert!(gate.run_now(start), "the first runs at once");
+        assert_eq!(gate.deferred_until(), None);
+        for millis in [1, 50, 900] {
+            assert!(!gate.run_now(start + Duration::from_millis(millis)));
+        }
+        // What was held back is owed one pass, when the interval is up.
+        assert_eq!(gate.deferred_until(), Some(start + URGENT_INTERVAL));
+        gate.ran_deferred(start + URGENT_INTERVAL);
+        assert_eq!(gate.deferred_until(), None);
+        assert!(!gate.run_now(start + URGENT_INTERVAL + Duration::from_millis(1)));
+        // And a notice after a quiet interval runs at once again.
+        assert!(gate.run_now(start + URGENT_INTERVAL * 3));
     }
 
     #[test]

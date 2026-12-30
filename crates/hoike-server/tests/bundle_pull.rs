@@ -976,6 +976,66 @@ async fn a_busy_peer_is_asked_again_and_not_backed_off() {
     wait_for_epoch(&edge, 3).await;
 }
 
+/// The jitter wait is for a fetch. Announcements that will not be fetched —
+/// here, more from a peer already in its back-off — must not each put the
+/// one worker to sleep with a real announcement waiting behind them.
+#[tokio::test]
+async fn announcements_that_will_not_be_fetched_do_not_wait_out_the_jitter() {
+    let maker = Maker::new();
+    let first = maker.bundle(1);
+    let second = maker.bundle(2);
+    let source = Node::new(
+        &maker,
+        &second,
+        Opts {
+            publish: true,
+            ..Opts::default()
+        },
+    );
+    let host = source.serve().await;
+    // A jitter of minutes: any wait at all outlasts the deadline below.
+    let mut edge = Node::new(
+        &maker,
+        &first,
+        Opts {
+            allowed: std::slice::from_ref(&host),
+            jitter_secs: 600,
+            ..Opts::default()
+        },
+    );
+    let gossip = gossip_node("edge").await;
+    edge.state = edge.state.clone().with_gossip(gossip.clone());
+    let handle = pull::spawn(edge.state.clone(), edge.settings());
+    let urgent = || GossipMessage::UrgentRevocation {
+        producer_id: PRODUCER.into(),
+        issuer_key_hash: vec![0; 32],
+        epoch: 0,
+        origin_node: "source".into(),
+    };
+
+    // A peer's lie is tried by an urgent pass (no jitter), fails, and puts
+    // that peer in its back-off.
+    let mut lie = offer_for(&second, by_digest(&host, &[0xEE; 32]));
+    lie.origin_node = "mallory".into();
+    lie.epoch = 9;
+    lie.manifest_digest = [0xEE; 32];
+    gossip.record_generation(&announcement(&lie)).await;
+    handle.notify(&urgent());
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(edge.epoch(), 1);
+
+    // More of the same from that peer, then the real generation is
+    // announced and an urgent notice for it arrives.
+    for _ in 0..3 {
+        handle.notify(&announcement(&lie));
+    }
+    let mut truth = offer_for(&second, by_digest(&host, &digest_of(&second)));
+    truth.origin_node = "source".into();
+    gossip.record_generation(&announcement(&truth)).await;
+    handle.notify(&urgent());
+    wait_for_epoch(&edge, 2).await;
+}
+
 #[tokio::test]
 async fn an_urgent_revocation_pulls_what_was_announced_without_waiting() {
     let maker = Maker::new();

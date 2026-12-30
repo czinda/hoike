@@ -141,6 +141,18 @@ client of the OCSP listener, to stop a node doing its work.
   `handler_bounds_new_scopes_and_payloads`,
   `generation_storage_is_bounded_and_expires` (`crates/hoike-gossip`).
 
+- **Announcements that will not be fetched no longer hold up the puller.**
+  The one pull worker waited up to `gossip.pull.jitter_secs` before every
+  announcement newer than what it held, including one whose URL it refuses
+  or whose peer is in its back-off; a peer repeating such announcements kept
+  the worker asleep with real ones queued behind it. Only an announcement
+  that will be fetched waits now. Urgent revocation notices, which gossip
+  delivers in several copies and any peer can send, each ran a pass over
+  everything announced at once; a burst now runs one pass at once and one
+  more two seconds later. Tests:
+  `announcements_that_will_not_be_fetched_do_not_wait_out_the_jitter`,
+  `a_burst_of_urgent_notices_is_two_passes_not_one_each`.
+
 ## [0.4.0] — 2026-12-28
 
 Running more than one signer, moving only what changed, and seeing what a
