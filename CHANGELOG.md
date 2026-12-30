@@ -596,6 +596,19 @@ These are findings of a review of 0.4.0's audit file.
   (`crates/hoike-server/tests/e2e.rs`). The scheduled loop shares the
   function but has no test of its own.
 
+- **Signer lease: a store that is behind the fleet is said, not found out.**
+  The lease's counter keeps a holder's epochs above the fleet's only once it
+  has caught up with them. On a store that is new, emptied or restored, the
+  holder's own mark is all there is, and a holder that is not level repeats
+  epochs every other node refuses. `hoike check --online` now warns for a CA
+  whose counter is behind the epoch this node holds, and for a CA with no
+  counter on a node that holds none of its generations; a holder's first
+  generation on a store that has cleared none is audited as
+  `signer_lease_first_generation`. The runbook's restore procedure now
+  covers first enabling the lease. Nothing is refused. Test:
+  `a_store_behind_the_node_is_said_before_the_lease_is_taken`
+  (`crates/hoike-core/src/lease.rs`).
+
 ## [0.4.0] — 2026-12-28
 
 Running more than one signer, moving only what changed, and seeing what a

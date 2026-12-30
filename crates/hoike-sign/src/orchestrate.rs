@@ -666,6 +666,21 @@ fn next_epoch(
             let issued = lease
                 .issue(&lease_scope(&issuer_key_hash), high_water)
                 .map_err(|refusal| format!("no epoch was issued: {refusal}"))?;
+            if issued.follows.is_none() {
+                // The store has cleared nothing for this CA: it is new, or
+                // was emptied. Only this node's own mark stood between the
+                // epoch just issued and one the fleet already holds, so say
+                // what that mark was.
+                tracing::warn!(
+                    target: "audit",
+                    event = "signer_lease_first_generation",
+                    scope = %lease_scope(&issuer_key_hash),
+                    epoch = issued.epoch,
+                    own_mark = high_water,
+                    "the lease store has cleared no generation of this CA yet: this epoch \
+                     follows this node's own mark, which must be level with the fleet"
+                );
+            }
             (issued.epoch, issued.follows.or(local))
         }
     };

@@ -770,6 +770,18 @@ the fleet holds — an outage of signing progress, not a fork. `hoike check
 --online` prints each CA's row (holder, term, epoch); compare `epoch` with
 `hoike_bundle_epoch` on the edges before starting signers after a restore.
 
+**The same holds the first time the lease is enabled, and after the lease
+table is emptied**: the counter starts at zero, and the only thing that keeps
+the first holder above the fleet is that node's own mark. Start the signer
+that is level with the fleet first, alone, and let it publish one generation
+before any other signer can ask. `hoike check --online` warns for each CA
+whose counter is behind the epoch the node itself holds, and for a CA with
+no counter on a node that holds no generation of it (that node would start
+at epoch 1). A holder's first generation on a store that has cleared none is
+audited as `signer_lease_first_generation`, with the epoch and the node's
+own mark. Nothing refuses it: the node cannot tell a CA that is new from a
+fleet it has not heard from.
+
 **Chained generations with a lease.** With `chain_generations = true` the
 new holder's first generation names the last one the database cleared, even
 if that generation never reached the new holder. Recommended: it makes the

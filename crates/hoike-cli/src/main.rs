@@ -2680,7 +2680,19 @@ fn check_signer_lease(config: &hoike_core::Config, online: bool) {
     let Some(keeper) = keeper else {
         return;
     };
+    let marks = hoike_core::StateStore::open(&config.storage.state_db.join("state.json")).ok();
     for (scope, row) in keeper.rows() {
+        // What stands between this node's first epoch as holder and one the
+        // fleet already holds.
+        if let Ok(row) = &row {
+            let own_mark = marks.as_ref().and_then(|marks| {
+                let (producer, issuer_key_hash) = scope.split_once(':')?;
+                marks.get_high_water(producer, issuer_key_hash)
+            });
+            if let Some(note) = hoike_core::lease::numbering_note(row.as_ref(), own_mark) {
+                println!("    WARNING: lease {scope}: {note}.");
+            }
+        }
         match row {
             Ok(Some(row)) => println!(
                 "    Lease row: {scope}: holder \"{}\" ({}), term {}, epoch {} (confirmed {})",

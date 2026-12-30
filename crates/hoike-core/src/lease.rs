@@ -115,6 +115,35 @@ pub trait LeaseStore: Send + Sync {
     fn peek(&self, scope: &str) -> Result<Option<LeaseRow>, LeaseUnavailable>;
 }
 
+/// What an operator should know about a scope's numbering before a node
+/// takes its lease, from the store's row and the node's own high-water mark;
+/// `None` when the store's counter is at or past the node's mark.
+///
+/// The store's counter is what keeps a holder above the fleet, and a holder
+/// is never issued an epoch at or below its own mark. Neither helps when the
+/// counter is behind the fleet — a store that is new, emptied or restored —
+/// *and* the node that takes the lease is behind it too: that node repeats
+/// epochs the fleet has, and every other node refuses them.
+pub fn numbering_note(row: Option<&LeaseRow>, own_mark: Option<u64>) -> Option<String> {
+    let counter = row.map_or(0, |row| row.epoch);
+    match own_mark {
+        Some(mark) if counter < mark => Some(format!(
+            "the lease store's counter ({counter}) is behind the epoch this node holds ({mark}): \
+             a new or restored store. This node numbers on from its own mark; a signer that is \
+             not level with the fleet would repeat epochs the fleet holds — bring every signer \
+             level before it can take the lease"
+        )),
+        None if counter == 0 => Some(
+            "nothing has been numbered for this CA and this node holds no generation of it: as \
+             holder it starts at epoch 1. If a fleet already serves this CA, every node refuses \
+             that — install the current bundle here first (hoike import), or let a signer that \
+             is level take the lease first"
+                .to_string(),
+        ),
+        _ => None,
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 struct MemoryRow {
     holder: String,
@@ -734,6 +763,32 @@ mod tests {
         b.tick();
         assert!(!b.accounts_for(SCOPE, issued.epoch + 1, &[9; 32]));
         assert!(b.accounts_for(SCOPE, issued.epoch, &[2; 32]));
+    }
+
+    #[test]
+    fn a_store_behind_the_node_is_said_before_the_lease_is_taken() {
+        let row = |epoch| LeaseRow {
+            holder: "a".into(),
+            term: 1,
+            live: true,
+            epoch,
+            confirmed_epoch: epoch,
+        };
+        // The usual case: the store has numbered at least what this node holds.
+        assert_eq!(numbering_note(Some(&row(500)), Some(500)), None);
+        assert_eq!(numbering_note(Some(&row(501)), Some(480)), None);
+        assert_eq!(numbering_note(Some(&row(3)), None), None);
+        // A new or restored store.
+        for row in [None, Some(row(120))] {
+            let note = numbering_note(row.as_ref(), Some(500)).unwrap();
+            assert!(
+                note.contains("behind the epoch this node holds (500)"),
+                "{note}"
+            );
+        }
+        // A new store and an empty node: epoch 1.
+        let note = numbering_note(None, None).unwrap();
+        assert!(note.contains("starts at epoch 1"), "{note}");
     }
 
     #[test]
