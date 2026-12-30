@@ -45,8 +45,9 @@
 //!
 //! These are the forms Dogtag's record mappers write (`DateMapper`,
 //! `RevocationInfoMapper`, `BigIntegerMapper`). The serial is read from
-//! `cn`; `serialno` is a fallback and is read as a plain decimal or `0x`
-//! hex value, not in Dogtag's length-prefixed form.
+//! `cn` (a decimal, or hex with `0x`); `serialno` is the fallback for a
+//! record whose `cn` is not a serial, and is read in Dogtag's
+//! length-prefixed form or as `0x` hex, never as a plain decimal.
 //!
 //! # Sync protocol controls (RFC 4533)
 //!
@@ -1541,10 +1542,10 @@ fn dn_under_base(target_dn: &str, base_dn: &str) -> bool {
 }
 
 /// Parse the serial from a changelog target DN's first RDN
-/// (`cn=<decimal-or-hex-serial>`), reusing the certificate-entry serial
-/// parsers. A delete whose target resolves to neither a uuid nor a serial
-/// cannot identify the row to remove and is a hard error (fail-closed),
-/// not a skip.
+/// (`cn=<decimal>` or `cn=0x<hex>`), with the parser a record's `cn` goes
+/// through ([`parse_cn_serial`]). A delete whose target resolves to neither
+/// a uuid nor a serial cannot identify the row to remove and is a hard
+/// error (fail-closed), not a skip.
 ///
 /// A delete entry carries nothing of the deleted entry but its DN, so any
 /// entry under the base named `cn=<number>` deletes the certificate row
@@ -1559,13 +1560,11 @@ fn serial_from_target_dn(target_dn: &str) -> Result<SerialBytes> {
         .ok_or_else(|| {
             SignError::Config(format!("changelog target {target_dn:?} has no cn RDN"))
         })?;
-    parse_decimal_serial(value)
-        .or_else(|| parse_hex_serial(value))
-        .ok_or_else(|| {
-            SignError::Config(format!(
-                "changelog target {target_dn:?} has no parsable serial"
-            ))
-        })
+    parse_cn_serial(value).ok_or_else(|| {
+        SignError::Config(format!(
+            "changelog target {target_dn:?} has no parsable serial"
+        ))
+    })
 }
 
 /// Resolve parsed changelog entries to mirror ops by fetching target DNs.
@@ -2169,13 +2168,7 @@ fn parse_cert_entry(entry: &SearchEntry) -> Result<Option<StoredRecord>> {
             })
     };
     let serial = attr("cn")
-        .and_then(|s| {
-            if s.starts_with("0x") || s.starts_with("0X") {
-                parse_hex_serial(s)
-            } else {
-                parse_decimal_serial(s)
-            }
-        })
+        .and_then(parse_cn_serial)
         .or_else(|| attr("serialno").and_then(parse_serialno))
         .ok_or_else(|| SignError::Config("missing or invalid certificate serial".into()))?;
     let status =
@@ -2325,21 +2318,38 @@ fn generalized_time_from_unix(secs: u64) -> String {
     format!("{year:04}{month:02}{day:02}{hour:02}{minute:02}{second:02}Z")
 }
 
-/// Parse a `serialno` value: `0x` hex, or a decimal. Dogtag writes the
-/// decimal with a two-digit length in front (`0242` is 42, `1012345678901`
-/// is 2345678901); a value whose first two digits give the length of the
-/// rest is read that way, so the prefix never becomes part of the serial.
+/// Parse a `cn` that names a certificate: a decimal, or hex with a `0x`
+/// prefix. The one reading for a record's `cn` and for the `cn` of a
+/// changelog target DN, so a deletion finds the row its record was stored
+/// under. Bare hex digits are not a serial: `10` would be two numbers.
+fn parse_cn_serial(s: &str) -> Option<SerialBytes> {
+    if s.starts_with("0x") || s.starts_with("0X") {
+        parse_hex_serial(s)
+    } else {
+        parse_decimal_serial(s)
+    }
+}
+
+/// Parse a `serialno` value: `0x` hex, or the form Dogtag's
+/// `BigIntegerMapper` writes, the decimal with its own length in two
+/// digits in front (`0242` is 42, `101234567890` is 1234567890).
+///
+/// Nothing else is read. A plain decimal cannot be accepted beside the
+/// prefixed form: `101234567890` is a valid value of both and names two
+/// different certificates, and the status would go to one of them.
 fn parse_serialno(s: &str) -> Option<SerialBytes> {
     if s.starts_with("0x") || s.starts_with("0X") {
         return parse_hex_serial(s);
     }
     if s.len() > 2 && s.is_char_boundary(2) {
         let (prefix, rest) = s.split_at(2);
-        if prefix.parse::<usize>().ok() == Some(rest.len()) {
+        if prefix.bytes().all(|b| b.is_ascii_digit())
+            && prefix.parse::<usize>().ok() == Some(rest.len())
+        {
             return parse_decimal_serial(rest);
         }
     }
-    parse_decimal_serial(s)
+    None
 }
 
 /// Parse a hex serial like `0x2a` or `2a` into bytes.
@@ -3774,6 +3784,53 @@ mod tests {
     }
 
     #[test]
+    fn a_serial_is_read_one_way_wherever_it_is_written() {
+        // `serialno` as Dogtag writes it: two digits of length, then the
+        // decimal. Twelve digits that start with "10" are that form and
+        // nothing else; read as a plain decimal they would be a different
+        // certificate.
+        assert_eq!(parse_serialno("0242"), Some(vec![42]));
+        assert_eq!(
+            parse_serialno("101234567890"),
+            parse_decimal_serial("1234567890")
+        );
+        assert_eq!(parse_serialno("0x2a"), Some(vec![0x2a]));
+        // A value that is not in that form is no serial: there is no second
+        // reading to fall back on that the first could not also have been.
+        for not_prefixed in ["42", "1234", "0342", "02", "", "02 5", "024x"] {
+            assert_eq!(parse_serialno(not_prefixed), None, "{not_prefixed:?}");
+        }
+
+        // `cn`, in a record and in a changelog target DN: decimal, or hex
+        // with `0x`. Bare hex digits are not a serial in either place.
+        let entry = |cn: &str| SearchEntry {
+            dn: format!("cn={cn},{TEST_BASE_DN}"),
+            attrs: [
+                ("cn".to_string(), vec![cn.to_string()]),
+                ("certStatus".to_string(), vec!["VALID".to_string()]),
+            ]
+            .into(),
+            bin_attrs: Default::default(),
+        };
+        for (cn, serial) in [
+            ("42", vec![42u8]),
+            ("0x2a", vec![0x2a]),
+            ("0X2A", vec![0x2a]),
+        ] {
+            assert_eq!(
+                parse_cert_entry(&entry(cn)).unwrap().unwrap().serial,
+                serial
+            );
+            assert_eq!(
+                serial_from_target_dn(&format!("cn={cn},{TEST_BASE_DN}")).unwrap(),
+                serial
+            );
+        }
+        assert!(parse_cert_entry(&entry("2a")).is_err());
+        assert!(serial_from_target_dn(&format!("cn=2a,{TEST_BASE_DN}")).is_err());
+    }
+
+    #[test]
     fn a_read_cut_short_by_the_server_is_not_caught_up() {
         let entry = |n| {
             parsed_changelog_entry(
@@ -4168,8 +4225,8 @@ mod tests {
         assert!(matches!(&ops[0], ChangelogOp::DeleteUuid(uuid) if uuid == "uuid-b"));
 
         // Without targetuniqueid, the serial comes from the target DN's
-        // RDN (`cn=<decimal-or-hex-serial>`) — parse_cert_entry's serial
-        // parsers.
+        // RDN (`cn=<decimal>` or `cn=0x<hex>`) — parse_cert_entry's serial
+        // parser.
         let delete = parsed_changelog_entry(
             21,
             "delete",

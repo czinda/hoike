@@ -369,6 +369,19 @@ incremental signing and chained admission.
   (`crates/hoike-sign/src/dogtag_sync.rs`). How 389 DS answers for a hidden
   entry has not been run in the lab.
 
+- **Dogtag serials are read one way.** `serialno`, the fallback for a record
+  whose `cn` is not a serial, was read in Dogtag's length-prefixed form when
+  the first two digits matched the length of the rest and as a plain decimal
+  otherwise. A plain decimal such as `101234567890` matches by accident and
+  lost its first two digits, so its status went to another serial. `serialno`
+  is now read only in the prefixed form or as `0x` hex; a record with neither
+  that nor a serial `cn` fails the sync (`missing or invalid certificate
+  serial`) instead of being guessed at. Dogtag writes the prefixed form. And a
+  changelog deletion read the `cn` of the deleted entry as decimal, then as
+  bare hex, where a record's `cn` is decimal or `0x` hex: both now use one
+  parser. Test: `a_serial_is_read_one_way_wherever_it_is_written`
+  (`crates/hoike-sign/src/dogtag_sync.rs`).
+
 ## [0.4.0] — 2026-12-28
 
 Running more than one signer, moving only what changed, and seeing what a
