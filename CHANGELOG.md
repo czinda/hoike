@@ -255,6 +255,27 @@ incremental signing and chained admission.
   `check_warns_about_a_cleartext_directory_with_or_without_a_bind`
   (`crates/hoike-cli/src/main.rs`).
 
+These are findings of a review of 0.4.0's audit file.
+
+- **A start no longer signs, unremarked, for records it did not write.** The
+  audit writer took the chain up from the last line of the file, and a node
+  with a `checkpoint_key` signed a checkpoint at each start "for whatever the
+  last run left unsigned". Someone able to write the file and not the key
+  could change or replace the records after the last checkpoint — or write
+  the whole file again without checkpoints — while the node was stopped; the
+  next start signed for it and `hoike audit verify --checkpoint-key` printed
+  "the chain holds". The node now keeps the number and digest of its last
+  record in `<state_db>/audit-head` and holds the file to it at each start.
+  `audit_log_opened` gains `resume` (`new`, `continues`, `no_head`,
+  `mismatch`) and, for a mismatch, `expected_head` and `found_head`; a
+  mismatch is said on stderr and `verify` reports it as a fault. Files
+  written by 0.4.0 verify as before, and their first start under this version
+  records `no_head`. Tests:
+  `a_file_changed_while_the_node_was_stopped_is_reported_by_the_next_start`
+  (`crates/hoike-core/src/audit_log.rs`),
+  `a_pass_reports_an_audit_file_changed_since_the_one_before`
+  (`crates/hoike-cli/tests/sign_pass.rs`).
+
 ### Fixed
 
 - **A delta file is looked at again when it may have become useful.** The

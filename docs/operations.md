@@ -1070,6 +1070,21 @@ Operating it:
   happens and is not forced to disk, so a power loss can lose the last few.
   A record cut short by a crash stays in the file; the next start writes
   past it and `verify` reports that one line.
+- **Between runs.** A start takes the chain up from the last line of the
+  file, and that line is whatever was left there. So the node keeps the
+  number and digest of the last record it wrote in
+  `<state_db>/audit-head` (mode 0600; the state directory is the node's
+  alone, the audit file is read and rotated by others), and each start holds
+  the file to it. The `audit_log_opened` record carries the outcome as
+  `resume`: `new` (an empty file, nothing kept), `continues`, `no_head`
+  (records and nothing kept: the first start of a version that keeps a head,
+  or a new state directory), or `mismatch`, with `expected_head` and
+  `found_head`. A `mismatch` is also said on stderr, and `verify` reports it
+  as a fault at that record: the end of the file was cut, changed or added
+  to while the node was stopped. A power loss does that too — neither file
+  is forced to disk — so after one, expect one such record. Whoever can
+  write the state directory can write the head: this holds against the
+  file's other writers, not against the `hoike` user.
 - **One writer.** The file belongs to one node. `hoike serve` and `hoike
   sign --config` open it only once they hold the state directory's lock, so
   one that is refused the lock — a second server started by mistake, a pass
@@ -1115,7 +1130,11 @@ result:   the chain holds
 
 With `--checkpoint-key`, every checkpoint must be signed by that key and
 there must be at least one; a file written again by someone without the key
-fails. Give the option more than once after replacing a key. Without the
+fails for as long as the node that holds the key has not started on it. A
+start signs for the file as it finds it, so what stands between a rewritten
+file and a signature is the head the node keeps ("Between runs" above): a
+start that finds another end than the one it left says `resume = "mismatch"`
+in the record it then signs, and `verify` reports that. Give the option more than once after replacing a key. Without the
 option, checkpoints are counted and not judged.
 
 What this does and does not give you:
@@ -1132,7 +1151,8 @@ What this does and does not give you:
 - The key must be a key of its own. hoike refuses the gossip identity key
   here; the OCSP and seal keys are other algorithms and do not load.
 - A node stopped by a signal writes no last checkpoint. The next start
-  signs for those records.
+  signs for those records — as it finds them. They are the node's own if
+  that start's `audit_log_opened` says `resume = "continues"`.
 
 `hoike_audit_log_checkpoints_total` counts them. `hoike check` prints the
 public key the node will sign with.

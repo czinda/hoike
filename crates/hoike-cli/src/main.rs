@@ -412,6 +412,11 @@ fn head_is_present(files: &[PathBuf], seq: u64, digest: &str) -> bool {
     })
 }
 
+/// In the state directory: the number and digest of the last record this
+/// node wrote to its audit file. The state directory is the node's alone;
+/// the audit file is read, rotated and copied by others.
+const AUDIT_HEAD_FILE: &str = "audit-head";
+
 /// What `[audit]` asks for besides the file: the checkpoint key, loaded,
 /// and journald's socket. `hoike check` and `hoike serve` both call this.
 fn audit_options(
@@ -442,6 +447,7 @@ fn audit_options(
     };
     Ok(hoike_server::audit_log::Options {
         checkpoint_key,
+        head_file: Some(config.storage.state_db.join(AUDIT_HEAD_FILE)),
         journal_socket: audit
             .journal
             .then(|| PathBuf::from(hoike_server::audit_log::JOURNAL_SOCKET)),
@@ -461,15 +467,40 @@ fn open_audit_file(config: &hoike_core::Config, command: &'static str) -> Result
     };
     let options = audit_options(config, audit).map_err(|e| format!("Configuration error: {e}"))?;
     let signs = options.checkpoint_key.is_some();
-    hoike_server::audit_log::open(&audit.path, options)
+    let resume = hoike_server::audit_log::open(&audit.path, options)
         .map_err(|e| format!("Failed to open audit file {}: {e}", audit.path.display()))?;
-    hoike_server::obs::audit!(
-        event = "audit_log_opened",
-        path = %audit.path.display(),
-        version = env!("CARGO_PKG_VERSION"),
-        command,
-        "audit file opened"
-    );
+    // The record of this start says how the file stood against the head
+    // this node kept of its own last record: the checkpoint below signs for
+    // everything in the file, and the file is whatever was left there.
+    let resume_as = resume.as_str().unwrap_or("unchecked");
+    match resume.mismatch() {
+        Some((expected_head, found_head)) => {
+            eprintln!(
+                "hoike: the audit file {} does not end where this node left it \
+                 (kept {expected_head}, found {found_head}); recorded, and \
+                 `hoike audit verify` will report it",
+                audit.path.display()
+            );
+            hoike_server::obs::audit!(
+                event = "audit_log_opened",
+                path = %audit.path.display(),
+                version = env!("CARGO_PKG_VERSION"),
+                command,
+                resume = resume_as,
+                expected_head = %expected_head,
+                found_head = %found_head,
+                "audit file opened: it does not end where this node left it"
+            );
+        }
+        None => hoike_server::obs::audit!(
+            event = "audit_log_opened",
+            path = %audit.path.display(),
+            version = env!("CARGO_PKG_VERSION"),
+            command,
+            resume = resume_as,
+            "audit file opened"
+        ),
+    }
     // Now, which signs for whatever an earlier run left unsigned.
     hoike_server::audit_log::checkpoint();
     Ok(signs)

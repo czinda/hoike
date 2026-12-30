@@ -1105,3 +1105,77 @@ fn a_pass_signs_for_what_it_wrote_in_the_audit_file() {
         "{verified}"
     );
 }
+
+/// Between two passes the audit file is whatever was left in it, and the
+/// second pass writes on from its last line. A last record changed in
+/// between passes the chain — nothing follows it to name it — so the pass
+/// holds the file to the head it kept in the state directory, and says so
+/// in the record of its start.
+#[test]
+fn a_pass_reports_an_audit_file_changed_since_the_one_before() {
+    let site = Site::new();
+    let root = site.root();
+    let audit = root.join("audit.jsonl");
+    let config = fs::read_to_string(root.join("signer.toml")).unwrap();
+    fs::write(
+        root.join("audited.toml"),
+        format!("{config}\n[audit]\npath = \"{}\"\n", audit.display()),
+    )
+    .unwrap();
+    let pass = || hoike(root, &["sign", "--config", "audited.toml"]);
+    let opened = || -> Vec<String> {
+        audit_records(&audit)
+            .into_iter()
+            .filter(|(event, _)| event == "audit_log_opened")
+            .map(|(_, line)| line)
+            .collect()
+    };
+
+    site.revoke(30);
+    ok(pass());
+    site.revoke(31);
+    ok(pass());
+    let starts = opened();
+    assert!(starts[0].contains("\"resume\":\"new\""), "{}", starts[0]);
+    assert!(
+        starts[1].contains("\"resume\":\"continues\""),
+        "{}",
+        starts[1]
+    );
+    ok(hoike(root, &["audit", "verify", "audit.jsonl"]));
+
+    // The last record now says another entry count. It is the last line, so
+    // the chain alone has nothing to hold it to.
+    let text = fs::read_to_string(&audit).unwrap();
+    let changed = text.replace("\"entry_count\":31", "\"entry_count\":13");
+    assert_ne!(changed, text);
+    fs::write(&audit, changed).unwrap();
+    ok(hoike(root, &["audit", "verify", "audit.jsonl"]));
+
+    site.revoke(32);
+    let said = ok(pass());
+    assert!(
+        said.contains("does not end where this node left it"),
+        "{said}"
+    );
+    let starts = opened();
+    assert!(
+        starts[2].contains("\"resume\":\"mismatch\""),
+        "{}",
+        starts[2]
+    );
+    let verified = refused(hoike(root, &["audit", "verify", "audit.jsonl"]));
+    assert!(
+        verified.contains("while the node was stopped"),
+        "{verified}"
+    );
+
+    // The pass after that found the file as the one before left it.
+    site.revoke(33);
+    ok(pass());
+    assert!(
+        opened()[3].contains("\"resume\":\"continues\""),
+        "{:?}",
+        opened()
+    );
+}

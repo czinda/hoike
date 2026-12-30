@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use hoike_core::audit_log::{ChainWriter, CheckpointKey};
+use hoike_core::audit_log::{ChainWriter, CheckpointKey, Resume};
 use tracing::field::{Field, Visit};
 use tracing_subscriber::Layer;
 
@@ -48,13 +48,19 @@ pub struct Options {
     pub checkpoint_key: Option<CheckpointKey>,
     /// Also hand every record to journald at this socket.
     pub journal_socket: Option<PathBuf>,
+    /// Keep the head of the chain in this file, and hold the audit file to
+    /// it at the next start (`ChainWriter::open_with_head`).
+    pub head_file: Option<PathBuf>,
 }
 
 /// Start writing audit records to `path`, continuing the chain in it.
 /// Called once, at startup; a second call is an error. A journal socket
 /// that is not there is an error too: a node told to send its records to
 /// journald and unable to does not start.
-pub fn open(path: &Path, options: Options) -> std::io::Result<()> {
+///
+/// Returns how the file stood against the head kept of it, for the caller
+/// to put in the record of this start.
+pub fn open(path: &Path, options: Options) -> std::io::Result<Resume> {
     let journal = match options.journal_socket {
         Some(socket) => {
             if !socket.exists() {
@@ -67,14 +73,20 @@ pub fn open(path: &Path, options: Options) -> std::io::Result<()> {
         }
         None => None,
     };
+    let writer = match options.head_file.as_deref() {
+        Some(head) => ChainWriter::open_with_head(path, head)?,
+        None => ChainWriter::open(path)?,
+    };
+    let resume = writer.resume().clone();
     let sink = Sink {
-        writer: ChainWriter::open(path)?,
+        writer,
         key: options.checkpoint_key,
         unsigned: 0,
         journal,
     };
     SINK.set(Mutex::new(sink))
-        .map_err(|_| std::io::Error::other("the audit file is already open"))
+        .map_err(|_| std::io::Error::other("the audit file is already open"))?;
+    Ok(resume)
 }
 
 /// Whether [`open`] has named a file.
@@ -252,6 +264,7 @@ mod tests {
             let options = Options {
                 checkpoint_key: Some(key),
                 journal_socket: Some(socket_path.clone()),
+                head_file: None,
             };
             open(&path, options).unwrap();
             assert!(open(&path, Options::default()).is_err());
