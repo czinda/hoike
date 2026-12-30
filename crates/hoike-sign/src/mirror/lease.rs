@@ -301,9 +301,12 @@ mod pg {
         WHERE scope = $1 AND holder = $2 AND term = $3 AND expires_at > clock_timestamp()
         RETURNING epoch, confirmed_digest";
 
+    // The last line: an epoch already cleared is cleared again only for
+    // the same bundle.
     const CONFIRM: &str = "UPDATE signer_lease SET confirmed_epoch = $4, confirmed_digest = $5
         WHERE scope = $1 AND holder = $2 AND term = $3 AND epoch = $4
-          AND expires_at > clock_timestamp()";
+          AND expires_at > clock_timestamp()
+          AND (confirmed_epoch < $4 OR confirmed_digest = $5)";
 
     const RELEASE: &str = "UPDATE signer_lease SET expires_at = clock_timestamp()
         WHERE scope = $1 AND holder = $2 AND term = $3 AND expires_at > clock_timestamp()";
@@ -652,17 +655,25 @@ mod my {
                 let mut tx = conn.start_transaction(TxOpts::default()).map_err(gone)?;
                 // Locked and read first: the server counts changed rows, not
                 // matched ones, so the UPDATE alone cannot say it held.
-                let row: Option<(i64,)> = tx
+                let row: Option<(i64, Option<Vec<u8>>)> = tx
                     .exec_first(
                         format!(
-                            "SELECT epoch FROM signer_lease
+                            "SELECT confirmed_epoch, confirmed_digest FROM signer_lease
                              WHERE scope = ? AND holder = ? AND term = ? AND epoch = ?
                                AND expires_us > {NOW_US} FOR UPDATE"
                         ),
                         (scope, holder, term, epoch),
                     )
                     .map_err(gone)?;
-                if row.is_none() {
+                // An epoch already cleared is cleared again only for the
+                // same bundle.
+                let clear = match &row {
+                    None => false,
+                    Some((confirmed, cleared)) => {
+                        *confirmed < epoch || cleared.as_deref() == Some(digest.as_slice())
+                    }
+                };
+                if !clear {
                     tx.rollback().map_err(gone)?;
                     return Ok(false);
                 }
@@ -941,6 +952,8 @@ mod tests {
         assert!(store.confirm(&scope, "a", 1, 43, &digest).unwrap());
         // Asking twice is the same answer.
         assert!(store.confirm(&scope, "a", 1, 43, &digest).unwrap());
+        // For the same bundle: an epoch is cleared for one.
+        assert!(!store.confirm(&scope, "a", 1, 43, &[8u8; 32]).unwrap());
         let next = store.issue(&scope, "a", 1, 0).unwrap().unwrap();
         assert_eq!((next.epoch, next.follows), (44, Some(digest)));
 

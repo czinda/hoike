@@ -656,6 +656,18 @@ These are findings of a review of 0.4.0's audit file.
   (`crates/hoike-sign/src/mirror/lease.rs`), on the rule alone: what each
   server answers to an account without the right is for the SQL lab to show.
 
+- **Signer lease: the database clears one bundle per epoch.** The
+  confirmation that lets a signed bundle out checked the holder, the term
+  and that the epoch was the last one handed out, not whether that epoch had
+  already been cleared for a different bundle. The statement now refuses
+  that, in PostgreSQL, MariaDB and the in-memory store; asking again for
+  the same bundle is still answered yes. It is the store's last word when
+  two hosts run under one `holder` name, which the runbook now warns
+  against. The table is unchanged, and a signer on 0.4.0 and one on this
+  release share it. Test: `an_epoch_is_cleared_for_one_bundle`
+  (`crates/hoike-core/src/lease.rs`) for the in-memory store; the SQL
+  statements have the same assertion in the SQL lab tests, not run here.
+
 ## [0.4.0] — 2026-12-28
 
 Running more than one signer, moving only what changed, and seeing what a

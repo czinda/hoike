@@ -756,6 +756,17 @@ If the database could not be told, the answer and the audit record carry
 the database until it expires, so the other signer takes over after up to a
 TTL, not a renewal interval.
 
+**Every signer needs a `holder` name of its own.** The name is all the
+database knows a signer by. Two hosts with the same one — a cloned
+configuration, a restored image, two hosts whose `gossip.node_name` is the
+same — are one holder to it: both hold the lease, and both sign. The
+database still numbers their generations apart, and refuses to clear one
+that is not the last number it gave out or a second bundle under a number
+it has cleared, so one of each colliding pair is discarded
+(`signer_lease_discarded`, and that host then reports the lease lost). They
+do not fork the fleet, but they take turns failing; nothing detects the
+shared name itself. Check it when adding a signer.
+
 **Every signer of a lease must be configured with the same CAs.** A node
 holds the lease for all of its CAs or for none, and hands back what it took
 when it cannot have the rest. Two signers whose `[[ca]]` sets overlap but

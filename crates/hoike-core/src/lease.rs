@@ -99,7 +99,8 @@ pub trait LeaseStore: Send + Sync {
     ) -> Result<Option<Issued>, LeaseUnavailable>;
 
     /// Clear `digest` for publication at `epoch`. `false` when `holder` does
-    /// not hold `term`, it has expired, or `epoch` is not the last issued.
+    /// not hold `term`, it has expired, `epoch` is not the last issued, or
+    /// `epoch` has already been cleared for another digest.
     fn confirm(
         &self,
         scope: &str,
@@ -258,6 +259,10 @@ impl LeaseStore for MemoryLease {
             return Ok(false);
         };
         if row.holder != holder || row.term != term || row.expires_at <= now || row.epoch != epoch {
+            return Ok(false);
+        }
+        // One epoch, one cleared bundle.
+        if row.confirmed_epoch == epoch && row.confirmed_digest != Some(*digest) {
             return Ok(false);
         }
         row.confirmed_epoch = epoch;
@@ -878,6 +883,26 @@ mod tests {
         a.confirm(SCOPE, last.epoch, &[2; 32]).unwrap();
         a.issue(SCOPE, 0).unwrap();
         assert_eq!(a.unpublished_epochs(), 3);
+    }
+
+    /// One epoch, one cleared bundle: the store does not clear a second
+    /// manifest under an epoch it has cleared, whoever asks. Two processes
+    /// under one holder name are one holder to the store, and this is what
+    /// is left to keep them from both publishing an epoch.
+    #[test]
+    fn an_epoch_is_cleared_for_one_bundle() {
+        let clock = Hand::default();
+        let store = MemoryLease::new(clock.clock());
+        assert_eq!(store.acquire(SCOPE, "a", TTL).unwrap(), Some(1));
+        let epoch = store.issue(SCOPE, "a", 1, 0).unwrap().unwrap().epoch;
+        assert!(store.confirm(SCOPE, "a", 1, epoch, &[1; 32]).unwrap());
+        // Asked again for the same bundle: the same answer.
+        assert!(store.confirm(SCOPE, "a", 1, epoch, &[1; 32]).unwrap());
+        // Another bundle under that epoch: no.
+        assert!(!store.confirm(SCOPE, "a", 1, epoch, &[2; 32]).unwrap());
+        let next = store.issue(SCOPE, "a", 1, 0).unwrap().unwrap();
+        assert_eq!(next.follows, Some([1; 32]));
+        assert!(store.confirm(SCOPE, "a", 1, next.epoch, &[2; 32]).unwrap());
     }
 
     #[test]
