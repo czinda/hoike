@@ -97,8 +97,9 @@ pub enum FeedKind {
     /// Gap detection (trimmed history) falls back to a full-poll
     /// reconciliation for that sync, never a silent skip.
     Changelog,
-    /// `(modifyTimestamp>=cursor)` search — incremental, cannot see
-    /// deletes; the delete view is bounded by `reconcile_secs` full-poll
+    /// `(modifyTimestamp>=cursor - overlap)` search — incremental, cannot
+    /// see deletes, nor a change that arrives more than the overlap after
+    /// its stamp; both are bounded by `reconcile_secs` full-poll
     /// reconciliations.
     Timestamp,
     /// RFC 4533 Content Synchronization — the retained primary path for
@@ -876,9 +877,10 @@ impl DogtagSyncSource {
 
     /// Run one timestamp-feed sync for `binding`.
     ///
-    /// The incremental path searches `(modifyTimestamp>=<cursor>)` under
-    /// the configured base and filter — cheap and universally available,
-    /// but blind to deletions, so it only ever upserts. Deletions are
+    /// The incremental path searches `modifyTimestamp` from
+    /// [`TIMESTAMP_OVERLAP_SECS`] before the cursor ([`timestamp_filter`])
+    /// under the configured base and filter — cheap and universally
+    /// available, but blind to deletions, so it only ever upserts. Deletions are
     /// instead bounded by reconciliation: when the binding has no usable
     /// timestamp cursor (never bootstrapped, a cursor-less fullpoll or
     /// legacy-import meta, or a foreign syncrepl cursor after a feed
@@ -912,11 +914,7 @@ impl DogtagSyncSource {
             return Self::reconcile_timestamp(config, binding, store, now);
         }
         let cursor_secs = cursor_secs.expect("checked above");
-        let filter = format!(
-            "(&{}(modifyTimestamp>={}))",
-            config.filter,
-            generalized_time_from_unix(cursor_secs)
-        );
+        let filter = timestamp_filter(&config.filter, cursor_secs);
         let mut attrs = DogtagSyncConfig::attrs();
         attrs.push("modifyTimestamp");
         let mut conn = connect(&config.ldap_url, &config.tls, config.ca_cert.as_deref())?;
@@ -957,9 +955,9 @@ impl DogtagSyncSource {
                 // The cursor starts at the poll-start clock: entries
                 // modified during the enumeration may or may not be in its
                 // results, so the next incremental search re-delivers them
-                // (at-least-once). This assumes the directory's clock is
-                // not behind the signer's by more than the enumeration
-                // duration.
+                // (at-least-once). The directory's clock may be behind the
+                // signer's by up to `TIMESTAMP_OVERLAP_SECS`: the search
+                // starts that far before the cursor.
                 cursor: Some(generalized_time_from_unix(poll_started)),
                 complete: meta.complete,
                 last_sync: meta.last_sync,
@@ -1125,6 +1123,15 @@ fn apply_full_poll(store: &Store, binding: &str, records: Vec<StoredRecord>) -> 
     )
 }
 
+/// The timestamp feed's incremental search: everything under `filter`
+/// modified from [`TIMESTAMP_OVERLAP_SECS`] before the cursor onwards.
+fn timestamp_filter(filter: &str, cursor_secs: u64) -> String {
+    format!(
+        "(&{filter}(modifyTimestamp>={}))",
+        generalized_time_from_unix(cursor_secs.saturating_sub(TIMESTAMP_OVERLAP_SECS))
+    )
+}
+
 /// Apply one timestamp-feed exchange to the mirror and stamp timestamp
 /// meta.
 ///
@@ -1202,6 +1209,19 @@ fn entry_modify_timestamp(entry: &SearchEntry) -> Result<u64> {
 }
 
 // ── Retro changelog feed (389 DS) ────────────────────────────────────────
+
+/// How far behind its cursor the timestamp feed searches.
+///
+/// The cursor is the newest `modifyTimestamp` seen, and a change can arrive
+/// with an older one: a replica applies a change with the stamp the
+/// originating supplier gave it, some time after that supplier made it; and
+/// after a reconciliation the cursor is the signer's clock, which the
+/// directory's may be behind. A search from the cursor itself never returns
+/// such a change. Searching this far back does, as long as the lag or the
+/// skew is shorter; what the overlap delivers again is written only if it
+/// differs. Beyond it, only a full reconciliation (`reconcile_secs`) finds
+/// the change.
+const TIMESTAMP_OVERLAP_SECS: u64 = 300;
 
 /// Base of the 389 DS retro changelog (the plugin's default suffix).
 const CHANGELOG_BASE_DN: &str = "cn=changelog";
@@ -3298,6 +3318,31 @@ mod tests {
         assert_eq!(meta.feed_kind, "timestamp");
         assert_eq!(meta.cursor, Some(generalized_time_from_unix(mtime + 10)));
         assert_eq!(meta.record_count, 2);
+    }
+
+    #[test]
+    fn timestamp_search_reaches_back_past_the_cursor() {
+        // The cursor is the newest modifyTimestamp seen. A revocation made
+        // on another supplier ten seconds before it, and replicated after
+        // the sync that set it, carries the older stamp: the search must
+        // still return it.
+        let cursor = unix_from_generalized_time("20261222203000Z").unwrap();
+        let late_arrival = "20261222202950Z";
+        let filter = timestamp_filter("(objectClass=certificateRecord)", cursor);
+        let from = filter
+            .split("modifyTimestamp>=")
+            .nth(1)
+            .and_then(|rest| rest.strip_suffix("))"))
+            .unwrap();
+        // GeneralizedTime of one length in UTC orders as text.
+        assert!(from <= late_arrival, "search starts at {from}");
+        assert_eq!(
+            unix_from_generalized_time(from).unwrap(),
+            cursor - TIMESTAMP_OVERLAP_SECS
+        );
+        assert!(filter.starts_with("(&(objectClass=certificateRecord)(modifyTimestamp>="));
+        // Never before the epoch.
+        assert!(timestamp_filter("(a=b)", 5).contains("19700101000000Z"));
     }
 
     #[test]

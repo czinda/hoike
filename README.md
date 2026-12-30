@@ -1043,8 +1043,13 @@ Feed semantics and delete visibility:
   without it (`cn=changelog` absent) escalates every sync to a warned full
   poll — run `feed = "timestamp"` (with `reconcile_secs`) or `"fullpoll"`
   there instead.
-- **`timestamp`** — searches `modifyTimestamp >= cursor`; cheap and universally
-  available, but **cannot see deletions** between reconciliations. A timestamp
+- **`timestamp`** — searches `modifyTimestamp` from five minutes before its
+  cursor; cheap and universally available, but **cannot see deletions**
+  between reconciliations, **nor a change that reaches the directory more
+  than five minutes after the stamp it carries** (a replica that lags its
+  supplier, a directory clock far behind the signer's). Such a revocation is
+  read only by the next reconciliation, so set `reconcile_secs` whatever the
+  completeness claim; `hoike check` warns when it is absent. A timestamp
   CA may claim `authoritative-complete` only with `reconcile_secs` set; a
   generation whose delete view is older than that bound is downgraded to
   `partial` loudly — an audit event, the

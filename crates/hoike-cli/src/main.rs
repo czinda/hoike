@@ -2724,6 +2724,22 @@ fn check_crl_urls(config: &hoike_core::Config, online: bool) {
     }
 }
 
+/// What `hoike check` says about a timestamp feed with no reconciliation.
+///
+/// The feed finds a change by its `modifyTimestamp`. One that reaches the
+/// directory more than five minutes after the stamp it carries (a lagging
+/// replica, a clock far behind) is below the search and is never read; only
+/// a full reconciliation finds it, and without `reconcile_secs` none runs.
+fn timestamp_feed_warning(feed: Option<&str>, reconcile_secs: Option<u64>) -> Option<String> {
+    (feed == Some("timestamp") && reconcile_secs.is_none()).then(|| {
+        "dogtag-sync feed = \"timestamp\" has no reconcile_secs: a revocation that reaches \
+         this directory more than five minutes after its modifyTimestamp (replication lag, \
+         clock skew) is never read, and stays `good`. Set reconcile_secs, or use the \
+         changelog feed."
+            .to_string()
+    })
+}
+
 /// "45 s", "12 min", "5 h", "3 d" — enough to read a CRL's age at a glance.
 fn format_duration_coarse(seconds: u64) -> String {
     match seconds {
@@ -3093,9 +3109,14 @@ fn check_trusted_channels(config: &hoike_core::Config) {
             bind_password,
             bind_password_env,
             tls,
+            feed,
+            reconcile_secs,
             ..
         }) = &ca.source
         {
+            if let Some(warning) = timestamp_feed_warning(feed.as_deref(), *reconcile_secs) {
+                eprintln!("    WARNING: CA '{}' {warning}", ca.label);
+            }
             let has_bind_pw = bind_password.is_some() || bind_password_env.is_some();
             match tls.as_str() {
                 "ldaps" | "starttls" => {
@@ -4451,6 +4472,15 @@ mod signer_schedule_tests {
                 (10000, true, vec![]),
             ]
         );
+    }
+
+    #[test]
+    fn check_warns_about_a_timestamp_feed_that_never_reconciles() {
+        let warning = timestamp_feed_warning(Some("timestamp"), None).unwrap();
+        assert!(warning.contains("reconcile_secs"), "{warning}");
+        assert_eq!(timestamp_feed_warning(Some("timestamp"), Some(3600)), None);
+        assert_eq!(timestamp_feed_warning(Some("changelog"), None), None);
+        assert_eq!(timestamp_feed_warning(None, None), None);
     }
 
     #[test]

@@ -294,6 +294,21 @@ incremental signing and chained admission.
   (`crates/hoike-sign/src/dogtag_sync.rs`); the 389 DS exchange itself is
   shown by `dogtag_live.rs` in the lab only.
 
+- **Timestamp feed: a change that arrives late is still read.** The feed
+  searched `modifyTimestamp >= cursor`, the cursor being the newest stamp
+  seen. A revocation replicated from another supplier keeps that supplier's
+  stamp and can arrive after a newer one has been seen; after a
+  reconciliation the cursor is the signer's clock, which the directory's may
+  be behind. Either way the change was below the search, the certificate
+  stayed `good`, and only the next reconciliation corrected it — never, with
+  no `reconcile_secs`. The search now starts five minutes before the cursor
+  (rows that have not changed are not rewritten). A later arrival still needs
+  a reconciliation, and `hoike check` warns about a timestamp feed without
+  `reconcile_secs`. Tests: `timestamp_search_reaches_back_past_the_cursor`
+  (`crates/hoike-sign/src/dogtag_sync.rs`),
+  `check_warns_about_a_timestamp_feed_that_never_reconciles`
+  (`crates/hoike-cli/src/main.rs`). No replicated directory has been run.
+
 ## [0.4.0] — 2026-12-28
 
 Running more than one signer, moving only what changed, and seeing what a
