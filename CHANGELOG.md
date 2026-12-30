@@ -153,6 +153,16 @@ client of the OCSP listener, to stop a node doing its work.
   `announcements_that_will_not_be_fetched_do_not_wait_out_the_jitter`,
   `a_burst_of_urgent_notices_is_two_passes_not_one_each`.
 
+- **Requests to the bundle route do not wait for an installation.** With
+  `server.publish_bundles`, every `GET /.well-known/ahu/…` took the lock an
+  installation or a reload holds while it verifies and stores a bundle, and
+  took it on a thread that also answers OCSP. A few such requests during a
+  generation change could hold every such thread until the change was done.
+  What a node holds is now answered from a copy made when the working set
+  is put into service. Test:
+  `what_a_node_holds_is_answered_while_an_installation_holds_the_store`
+  (`crates/hoike-core/src/install.rs`).
+
 ## [0.4.0] — 2026-12-28
 
 Running more than one signer, moving only what changed, and seeing what a

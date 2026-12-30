@@ -559,6 +559,41 @@ mod fault_tests {
         );
     }
 
+    /// The bundle route asks a running node what it holds from request
+    /// handlers. An installation holds the state store for seconds; the
+    /// question must not wait for it.
+    #[test]
+    fn what_a_node_holds_is_answered_while_an_installation_holds_the_store() {
+        let f = Fixture::new();
+        let (one, two) = (f.bundle(1), f.bundle(2));
+        f.install(&one).unwrap();
+        let guard = StateDirectoryLock::acquire(&f.config.storage.state_db).unwrap();
+        let node = std::sync::Arc::new(
+            crate::ResponderState::load(f.config.clone(), std::sync::Arc::new(guard)).unwrap(),
+        );
+        let digest =
+            |bytes: &[u8]| ahu::manifest_digest(&Bundle::from_bytes(bytes).unwrap().manifest_bytes);
+        let ask = |node: &std::sync::Arc<crate::ResponderState>| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let node = node.clone();
+            std::thread::spawn(move || tx.send(node.committed_bundles()));
+            rx.recv_timeout(std::time::Duration::from_secs(5))
+        };
+
+        let held = node.hold_state_store();
+        let answer = ask(&node).expect("answered without the state store");
+        drop(held);
+        assert_eq!(answer.len(), 1);
+        assert_eq!(answer[0].manifest_digest, digest(&one));
+
+        // And the answer follows what is served.
+        node.install("a", &two).unwrap();
+        let answer = ask(&node).unwrap();
+        assert_eq!(answer[0].manifest_digest, digest(&two));
+        assert_eq!(answer[0].scopes[0].1, 2);
+        assert!(answer[0].path.exists());
+    }
+
     #[test]
     fn a_delta_installs_the_bundle_it_stands_for() {
         let fixture = Fixture::new();

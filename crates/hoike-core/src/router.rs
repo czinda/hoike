@@ -298,6 +298,9 @@ pub struct CommittedBundle {
 /// with persistent anti-rollback state.
 pub struct ResponderState {
     scope_map: ArcSwap<ScopeMap>,
+    /// What [`Self::committed_bundles`] answers: the working set's bundles
+    /// with their snapshot files, swapped whenever the working set is.
+    committed: ArcSwap<Vec<CommittedBundle>>,
     pub config: Config,
     state_store: Mutex<StateStore>,
     /// Retained writer lock (F04). Every clone of this responder — the
@@ -490,8 +493,10 @@ impl ResponderState {
                         &mut entries,
                     );
                     state_store.commit(candidate)?;
+                    let scope_map = ScopeMap::new(entries, vec![bundle]);
                     return Ok(Self {
-                        scope_map: ArcSwap::from_pointee(ScopeMap::new(entries, vec![bundle])),
+                        committed: ArcSwap::from_pointee(committed_in(&scope_map, &state_store)),
+                        scope_map: ArcSwap::from_pointee(scope_map),
                         config,
                         state_store: Mutex::new(state_store),
                         writer_guard: guard,
@@ -518,6 +523,7 @@ impl ResponderState {
         let mut propagation = HashMap::new();
         note_propagation(&mut propagation, &scope_map, unix_now());
         Ok(ResponderState {
+            committed: ArcSwap::from_pointee(committed_in(&scope_map, &state_store)),
             scope_map: ArcSwap::from_pointee(scope_map),
             config,
             state_store: Mutex::new(state_store),
@@ -690,11 +696,18 @@ impl ResponderState {
 
     /// Put a working set into service, noting what it says about how long
     /// revocations take to arrive. Every swap goes through here.
-    fn serve(&self, map: ScopeMap) {
+    fn serve(&self, map: ScopeMap, store: &StateStore) {
         if let Ok(mut seen) = self.propagation.lock() {
             note_propagation(&mut seen, &map, unix_now());
         }
+        self.committed.store(Arc::new(committed_in(&map, store)));
         self.scope_map.store(Arc::new(map));
+    }
+
+    /// Hold the state store as an installation or a reload does.
+    #[cfg(test)]
+    pub(crate) fn hold_state_store(&self) -> std::sync::MutexGuard<'_, StateStore> {
+        self.state_store.lock().unwrap()
     }
 
     /// Per-bundle scope details (label, epoch, completeness, entry count, and
@@ -795,7 +808,7 @@ impl ResponderState {
             .map_err(|e| CoreError::StateStore(format!("state store lock poisoned: {e}")))?;
         let result = crate::install::install_into(&self.config, label, bytes, &mut store)?;
         let scope_map = load_scope_map(&self.config, &mut store)?;
-        self.serve(scope_map);
+        self.serve(scope_map, &store);
         info!(ca = label, "bundle installed on the running node");
         Ok(result)
     }
@@ -817,7 +830,7 @@ impl ResponderState {
             crate::install::install_delta_into(&self.config, label, delta_bytes, &mut store)?;
         if matches!(outcome, crate::install::DeltaOutcome::Installed(_)) {
             let scope_map = load_scope_map(&self.config, &mut store)?;
-            self.serve(scope_map);
+            self.serve(scope_map, &store);
             info!(
                 ca = label,
                 "delta applied and installed on the running node"
@@ -865,35 +878,13 @@ impl ResponderState {
     /// The committed snapshot of every bundle being served, by CA label:
     /// the immutable file under `state_db/generations/`, never a configured
     /// path that a writer may be replacing.
+    ///
+    /// Answered from a copy made when the working set was last put into
+    /// service, without the state store: an installation or a reload holds
+    /// that for as long as it verifies, snapshots and syncs a bundle, and
+    /// this is called from request handlers on the OCSP listener.
     pub fn committed_bundles(&self) -> Vec<CommittedBundle> {
-        let Ok(store) = self.state_store.lock() else {
-            return Vec::new();
-        };
-        let map = self.scope_map.load();
-        let mut out: Vec<CommittedBundle> = Vec::new();
-        for entry in map.entries.scopes() {
-            if out.iter().any(|b| b.label == entry.ca_label) {
-                continue;
-            }
-            let Some(path) = store.active_bundles().get(&entry.ca_label) else {
-                continue;
-            };
-            let bundle = &map.bundles[entry.bundle_idx];
-            out.push(CommittedBundle {
-                label: entry.ca_label.clone(),
-                path: path.clone(),
-                producer_id: bundle.manifest.producer_id.clone(),
-                manifest_digest: ahu::manifest_digest(&bundle.manifest_bytes),
-                scopes: bundle
-                    .manifest
-                    .ca_scopes
-                    .iter()
-                    .map(|s| (s.issuer_key_hash.clone(), s.epoch))
-                    .collect(),
-            });
-        }
-        out.sort_by(|a, b| a.label.cmp(&b.label));
-        out
+        Vec::clone(&self.committed.load())
     }
 
     /// [`reload`](Self::reload), unless the bundle files are the ones the last
@@ -939,10 +930,39 @@ impl ResponderState {
             .iter()
             .map(|b| b.manifest.entry_count)
             .sum();
-        self.serve(scope_map);
+        self.serve(scope_map, &store);
         info!(total_entries = total, "all bundles reloaded");
         Ok(())
     }
+}
+
+/// The bundles of a working set with the snapshot files `store` records for
+/// their labels, ordered by label.
+fn committed_in(map: &ScopeMap, store: &StateStore) -> Vec<CommittedBundle> {
+    let mut out: Vec<CommittedBundle> = Vec::new();
+    for entry in map.entries.scopes() {
+        if out.iter().any(|b| b.label == entry.ca_label) {
+            continue;
+        }
+        let Some(path) = store.active_bundles().get(&entry.ca_label) else {
+            continue;
+        };
+        let bundle = &map.bundles[entry.bundle_idx];
+        out.push(CommittedBundle {
+            label: entry.ca_label.clone(),
+            path: path.clone(),
+            producer_id: bundle.manifest.producer_id.clone(),
+            manifest_digest: ahu::manifest_digest(&bundle.manifest_bytes),
+            scopes: bundle
+                .manifest
+                .ca_scopes
+                .iter()
+                .map(|s| (s.issuer_key_hash.clone(), s.epoch))
+                .collect(),
+        });
+    }
+    out.sort_by(|a, b| a.label.cmp(&b.label));
+    out
 }
 
 /// The entry a request is answered from.
