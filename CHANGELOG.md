@@ -609,6 +609,19 @@ These are findings of a review of 0.4.0's audit file.
   `a_store_behind_the_node_is_said_before_the_lease_is_taken`
   (`crates/hoike-core/src/lease.rs`).
 
+- **Signer lease: a database that never answers cannot hold a signer.** A
+  call to the lease store was bounded by the database client's and the
+  server's own timeouts, and for PostgreSQL the server's statement timeout
+  was the only bound on a statement once sent. A server that accepted the
+  call and then went silent — frozen, or behind a device that acknowledges
+  and drops — could hold a renewal, and the signing pass waiting on it,
+  indefinitely, with nothing logged. A signer now gives a call up itself,
+  after three call timeouts and a second (16 s with the default `ttl_secs`),
+  reports the store unreachable, and uses a new connection for the next
+  call. Test: `a_call_the_store_never_answers_is_given_up`
+  (`crates/hoike-sign/src/mirror/lease.rs`), against a stand-in connection;
+  not exercised against a real hung PostgreSQL or MariaDB server.
+
 ## [0.4.0] — 2026-12-28
 
 Running more than one signer, moving only what changed, and seeing what a

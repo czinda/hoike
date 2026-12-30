@@ -759,6 +759,11 @@ properties are required of it:
    second time.
 2. *Its clock must not jump.* Lease expiry is the database server's clock.
 
+A database that takes a call and does not answer is treated as unreachable:
+a signer gives a call up after at most 16 s (less with a `ttl_secs` under
+30) and reports `signer_lease_store_error`, then tries a fresh connection
+at the next renewal.
+
 **After restoring the lease database from a backup**, its epoch counter may
 be behind the fleet. The holder's own state keeps it above anything it
 published or was given, so **bring every signer level with the fleet before

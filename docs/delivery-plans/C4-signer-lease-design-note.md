@@ -142,6 +142,15 @@ never checked — which is what that map is for.
   signer stalls, none signs.** That is the design's "prefer a stall over a
   fork", and it makes the database a dependency of signing (not of serving).
   `HoikeSignerLeaseUnavailable` should fire well inside the outage budget.
+  "Cannot be reached" has to include the database that accepts the
+  connection and never answers. Each call is bounded by the clients' and the
+  server's timeouts (connect, statement, lock, socket: `ttl / 6`, 1 to 5 s
+  each) and, since the review of 0.4.0, by a deadline the caller keeps
+  itself (three of those plus a second), after which the call is reported
+  failed and its connection left behind. Without it a renewal waiting on
+  such a server held the keeper, and with it the signing lock, for as long
+  as the server liked. Proven against a stand-in connection only: the SQL
+  lab has no test that freezes a real server mid-statement.
 
 ### Where the database comes from
 
