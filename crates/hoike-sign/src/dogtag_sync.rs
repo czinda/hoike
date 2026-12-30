@@ -311,6 +311,11 @@ fn decode_cursor(cursor: &str) -> Option<Vec<u8>> {
     hex::decode(cursor.strip_prefix("syncrepl:")?).ok()
 }
 
+/// The error that makes [`DogtagSyncSource::run_syncrepl`] start again from
+/// an initial refresh: the server refused the cookie (result code 4096), or
+/// the exchange could not be applied as an increment.
+const SYNC_REFRESH_REQUIRED: &str = "syncRefreshRequired";
+
 /// One syncrepl exchange's staged effect on the mirror.
 ///
 /// Entries accumulate in stream order and touch the store only in
@@ -414,6 +419,33 @@ impl SyncBatch {
             self.cookie = cookie;
         }
         self.refresh_deletes = refresh_deletes;
+    }
+
+    /// Decide what the entries this exchange did not mention mean, once the
+    /// SyncDone control is in.
+    ///
+    /// RFC 4533 reads "refreshDeletes FALSE" as: a present phase ran, so
+    /// delete whatever was not named present. 389 DS does not work that
+    /// way. On an incremental refresh it sends the changed entries and a
+    /// syncIdSet of deleted ones, names nothing as present, and still ends
+    /// with refreshDeletes FALSE. Taking that literally deletes every
+    /// unchanged certificate, the revoked ones with them.
+    ///
+    /// So absence prunes only when the server named something present. An
+    /// incremental exchange that named nothing is applied as changes only
+    /// when the server is a 389 DS. From any other server it is not applied
+    /// at all: the RFC reading would be "everything else is gone", and that
+    /// is established by reading the population again
+    /// ([`SYNC_REFRESH_REQUIRED`]), never by deleting on a server's silence.
+    fn settle_absent(&mut self, is_389ds: bool) -> Result<()> {
+        if self.rebuild || self.refresh_deletes || self.present_phase {
+            return Ok(());
+        }
+        if is_389ds {
+            self.changes_only = true;
+            return Ok(());
+        }
+        Err(SignError::Config(SYNC_REFRESH_REQUIRED.into()))
     }
 
     /// Apply the staged exchange to the mirror and stamp syncrepl meta.
@@ -665,7 +697,7 @@ impl DogtagSyncSource {
         resume: Option<&MirrorMeta>,
     ) -> Result<()> {
         match Self::do_sync(config, binding, store, resume) {
-            Err(SignError::Config(message)) if message == "syncRefreshRequired" => {
+            Err(SignError::Config(message)) if message == SYNC_REFRESH_REQUIRED => {
                 Self::do_sync(config, binding, store, None)
             }
             result => result,
@@ -690,6 +722,10 @@ impl DogtagSyncSource {
             .map_err(|e| SignError::Config(format!("LDAP bind: {e}")))?
             .success()
             .map_err(|e| SignError::Config(format!("LDAP bind: {e}")))?;
+        // Asked before the exchange, not after it: what the answer decides is
+        // whether unmentioned entries survive, and a connection that fails
+        // once the refresh is read must not decide that by default.
+        let is_389ds = server_is_389ds(&mut conn)?;
         let mut batch = SyncBatch::new(crate::source::unix_now()?);
         let start_cookie = resume
             .and_then(|meta| meta.cursor.as_deref())
@@ -775,7 +811,7 @@ impl DogtagSyncSource {
         }
         let result = search.result();
         if result.rc == 4096 {
-            return Err(SignError::Config("syncRefreshRequired".into()));
+            return Err(SignError::Config(SYNC_REFRESH_REQUIRED.into()));
         }
         if result.rc == 12 {
             // unavailableCriticalExtension: this directory does not implement
@@ -810,21 +846,7 @@ impl DogtagSyncSource {
         }
         let done = done[0].1.parse::<SyncDone>();
         batch.finish(done.cookie, done.refresh_deletes);
-        // RFC 4533 reads "refreshDeletes FALSE" as: a present phase ran, so
-        // delete whatever was not named present. 389 DS does not work that
-        // way. On an incremental refresh it sends the changed entries and a
-        // syncIdSet of deleted ones, names nothing as present, and still
-        // ends with refreshDeletes FALSE. Taking that literally deletes
-        // every unchanged certificate. So when an incremental exchange
-        // named nothing present and the server says it is a 389 DS, entries
-        // it did not mention stay. Any other server keeps the RFC reading.
-        if !batch.rebuild
-            && !batch.refresh_deletes
-            && !batch.present_phase
-            && server_is_389ds(&mut conn)
-        {
-            batch.changes_only = true;
-        }
+        batch.settle_absent(is_389ds)?;
         let _ = conn.unbind();
         batch.apply(store, binding, resume)
     }
@@ -2007,23 +2029,23 @@ impl RevocationSource for DogtagSyncSource {
     }
 }
 
-/// True when the root DSE names the server as a 389 Directory Server. A
-/// server that will not say is not treated as one.
-fn server_is_389ds(conn: &mut LdapConn) -> bool {
-    let Ok(result) = conn.search("", Scope::Base, "(objectClass=*)", vec!["vendorName"]) else {
-        return false;
-    };
-    let Ok((entries, _)) = result.success() else {
-        return false;
-    };
-    entries.into_iter().any(|entry| {
+/// Whether the root DSE names the server as a 389 Directory Server.
+///
+/// A server that answers without saying so — no `vendorName`, a root DSE
+/// the bind may not read, a result code other than success — is not one. A
+/// connection that fails is an error: nothing is known about the server.
+fn server_is_389ds(conn: &mut LdapConn) -> Result<bool> {
+    let ldap3::SearchResult(entries, _) = conn
+        .search("", Scope::Base, "(objectClass=*)", vec!["vendorName"])
+        .map_err(|e| SignError::Config(format!("LDAP root DSE read: {e}")))?;
+    Ok(entries.into_iter().any(|entry| {
         SearchEntry::construct(entry)
             .attrs
             .iter()
             .any(|(name, values)| {
                 name.eq_ignore_ascii_case("vendorName") && values.iter().any(|v| v.contains("389"))
             })
-    })
+    }))
 }
 
 // ── Entry parsing ────────────────────────────────────────────────────────
@@ -2790,6 +2812,75 @@ mod tests {
         );
         let meta = store.get_meta("ca").unwrap().unwrap();
         assert_eq!(meta.cursor, Some("syncrepl:01".to_string()));
+    }
+
+    #[test]
+    fn an_incremental_exchange_without_a_present_phase_never_prunes_by_absence() {
+        use ldap3::controls::EntryState;
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_store(dir.path());
+        let record = |n: u8| stored_record(&[n], None, false, None);
+        let revoked = stored_record(&[2], Some((1_700_000_000, Some(1))), false, None);
+
+        // The population: 1 good, 2 revoked, 3 good.
+        let mut batch = SyncBatch::new(1_000);
+        batch.rebuild = true;
+        for (uuid, rec) in [(1, record(1)), (2, revoked), (3, record(3))] {
+            batch
+                .apply_entry(sync_state(EntryState::Add, [uuid; 16]), Some(rec))
+                .unwrap();
+        }
+        batch.finish(Some(vec![1]), false);
+        batch.settle_absent(false).unwrap();
+        batch.apply(&store, "ca", None).unwrap();
+        assert_eq!(store.snapshot_rows("ca").unwrap().len(), 3);
+
+        // An incremental exchange: one entry changed, nothing named present,
+        // refreshDeletes FALSE.
+        let incremental = || {
+            let mut batch = SyncBatch::new(2_000);
+            batch.cookie = Some(vec![1]);
+            batch
+                .apply_entry(sync_state(EntryState::Modify, [3; 16]), Some(record(3)))
+                .unwrap();
+            batch.finish(Some(vec![2]), false);
+            batch
+        };
+
+        // From a server that is not known to be a 389 DS it is not applied:
+        // the exchange asks for an initial refresh instead, which rebuilds
+        // the population whatever the server meant.
+        let mut batch = incremental();
+        let refused = batch.settle_absent(false).unwrap_err();
+        assert!(
+            matches!(&refused, SignError::Config(m) if m == SYNC_REFRESH_REQUIRED),
+            "{refused}"
+        );
+        assert_eq!(store.snapshot_rows("ca").unwrap().len(), 3);
+        assert_eq!(
+            store.get_meta("ca").unwrap().unwrap().cursor,
+            Some("syncrepl:01".to_string())
+        );
+
+        // From a 389 DS it is changes only: the revoked certificate the
+        // server did not mention is still there.
+        let mut batch = incremental();
+        batch.settle_absent(true).unwrap();
+        batch.apply(&store, "ca", None).unwrap();
+        let rows = store.snapshot_rows("ca").unwrap();
+        assert_eq!(rows.len(), 3);
+        assert!(matches!(rows[1].status, MirrorStatus::Revoked { .. }));
+
+        // A present phase is the one thing that prunes by absence.
+        let mut batch = SyncBatch::new(3_000);
+        batch.cookie = Some(vec![2]);
+        batch
+            .apply_entry(sync_state(EntryState::Present, [1; 16]), None)
+            .unwrap();
+        batch.finish(Some(vec![3]), false);
+        batch.settle_absent(false).unwrap();
+        batch.apply(&store, "ca", None).unwrap();
+        assert_eq!(store.snapshot_rows("ca").unwrap().len(), 1);
     }
 
     #[test]

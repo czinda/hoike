@@ -278,6 +278,22 @@ incremental signing and chained admission.
   `a_panic_in_a_signing_thread_is_an_error_not_a_panic`
   (`crates/hoike-sign/src/generate.rs`).
 
+- **Syncrepl: a server's silence no longer empties the mirror.** An
+  incremental refresh from 389 DS names nothing as present and ends with
+  `refreshDeletes` false; 0.4.0 applied it as changes only when the root DSE
+  said the server was a 389 DS, and asked after the refresh had been read. A
+  connection that failed at that point, or a root DSE the bind could not read,
+  counted as "not 389 DS": every certificate the refresh had not mentioned was
+  deleted, the revoked ones with them, the mirror was marked complete and the
+  cookie advanced, so nothing brought them back. The server is now asked
+  before the refresh, and a failed read fails the sync. An incremental
+  refresh that names nothing present is applied as changes only from a 389 DS
+  and, from any other server, is not applied: the signer reads the population
+  again instead. Absence deletes only after a present phase. Test:
+  `an_incremental_exchange_without_a_present_phase_never_prunes_by_absence`
+  (`crates/hoike-sign/src/dogtag_sync.rs`); the 389 DS exchange itself is
+  shown by `dogtag_live.rs` in the lab only.
+
 ## [0.4.0] — 2026-12-28
 
 Running more than one signer, moving only what changed, and seeing what a
