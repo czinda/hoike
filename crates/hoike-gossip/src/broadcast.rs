@@ -40,6 +40,22 @@ pub enum GossipMessage {
     },
 }
 
+/// Scopes one node may hold a place for in a table of what nodes have said.
+///
+/// The tables are bounded as a whole (4096), and a scope is whatever the
+/// sender writes. With only the whole bounded, one node — one compromised
+/// identity is enough in `required` mode — could fill a table with invented
+/// scopes and keep them fresh, and a receiver that had not yet heard a real
+/// node or scope (after a restart, or a node new to the fleet) never would.
+/// A node that announces more scopes than this is not a hoike node. Senders
+/// that name no node (older than `origin_node`) share the whole.
+pub(crate) const SCOPES_PER_NODE: usize = 256;
+
+/// Whether `origin` already has [`SCOPES_PER_NODE`] places among `origins`.
+pub(crate) fn over_node_quota<'a>(origins: impl Iterator<Item = &'a str>, origin: &str) -> bool {
+    !origin.is_empty() && origins.filter(|o| *o == origin).count() >= SCOPES_PER_NODE
+}
+
 fn is_zero(n: &u64) -> bool {
     *n == 0
 }
@@ -185,7 +201,10 @@ pub struct HoikeBroadcastHandler {
     /// verifier-less bypass. A permissive verifier is the documented rollout
     /// stance — it still rejects signed frames from unprovisioned keys.
     verifier: crate::crypto::GossipVerifier,
-    admitted: std::collections::HashMap<(String, Vec<u8>), std::time::Instant>,
+    /// When a message was last admitted from each node for each scope:
+    /// (origin, producer, issuer key hash). Bounded as a whole and for each
+    /// node ([`SCOPES_PER_NODE`]).
+    admitted: std::collections::HashMap<(String, String, Vec<u8>), std::time::Instant>,
     /// The latest dated statement admitted from each node for each scope:
     /// (origin, producer, issuer key hash) → `announced_at`.
     said: std::collections::HashMap<(String, String, Vec<u8>), u64>,
@@ -274,11 +293,18 @@ impl<T> foca::BroadcastHandler<T> for HoikeBroadcastHandler {
         }
         self.admitted
             .retain(|_, seen| seen.elapsed() < std::time::Duration::from_secs(3600));
-        let scope = (msg.scope_key().0.to_string(), msg.scope_key().1.to_vec());
-        if !self.admitted.contains_key(&scope) && self.admitted.len() >= 4096 {
+        let who = (
+            msg.origin_node().to_string(),
+            msg.scope_key().0.to_string(),
+            msg.scope_key().1.to_vec(),
+        );
+        if !self.admitted.contains_key(&who)
+            && (self.admitted.len() >= 4096
+                || over_node_quota(self.admitted.keys().map(|k| k.0.as_str()), &who.0))
+        {
             return Ok(None);
         }
-        self.admitted.insert(scope, std::time::Instant::now());
+        self.admitted.insert(who.clone(), std::time::Instant::now());
 
         // A dated statement is admitted once. Without this every copy heard
         // would be queued for relay again, and the copies crowd out what a
@@ -294,11 +320,6 @@ impl<T> foca::BroadcastHandler<T> for HoikeBroadcastHandler {
             // Anything this old is refused above, so it need not be kept.
             self.said
                 .retain(|_, at| at.saturating_add(STATEMENT_MAX_AGE_SECS) >= now);
-            let who = (
-                msg.origin_node().to_string(),
-                msg.scope_key().0.to_string(),
-                msg.scope_key().1.to_vec(),
-            );
             match self.said.get(&who) {
                 Some(latest) if announced_at <= *latest => return Ok(None),
                 None if self.said.len() >= 4096 => return Ok(None),
@@ -338,19 +359,34 @@ mod tests {
             tx,
             GossipVerifier::for_identities(vec![], AuthMode::Permissive),
         );
-        for n in 0..4100 {
+        let mut hear = |node: &str, producer: String| {
             let msg = GossipMessage::UrgentRevocation {
-                producer_id: format!("p{n}"),
+                producer_id: producer,
                 issuer_key_hash: vec![1; 32],
                 epoch: 1,
-                origin_node: "peer".into(),
+                origin_node: node.into(),
             };
-            let accepted = handler
+            handler
                 .receive_item(&serde_json::to_vec(&msg).unwrap(), None::<&()>)
                 .unwrap()
-                .is_some();
-            assert_eq!(accepted, n < 4096);
+                .is_some()
+        };
+        // One node, however many scopes it invents, gets its share and no
+        // more — and what it already has a place for is still heard.
+        for n in 0..SCOPES_PER_NODE + 100 {
+            assert_eq!(hear("peer", format!("p{n}")), n < SCOPES_PER_NODE, "{n}");
         }
+        assert!(hear("peer", "p0".into()));
+        // So another node's scope is heard after it.
+        assert!(hear("signer", "real".into()));
+        // The whole is bounded too (many names: permissive mode, or senders
+        // that name no node).
+        let mut accepted = SCOPES_PER_NODE + 1;
+        for n in 0..4100 {
+            accepted += usize::from(hear(&format!("node-{n}"), "p".into()));
+        }
+        assert_eq!(accepted, 4096);
+        assert!(!hear("", "legacy".into()));
         assert!(
             handler
                 .receive_item(&vec![0; 2049], None::<&()>)

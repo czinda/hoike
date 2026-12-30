@@ -130,6 +130,17 @@ client of the OCSP listener, to stop a node doing its work.
   announcement or catch-up pass asks again. Test:
   `a_busy_peer_is_asked_again_and_not_backed_off`.
 
+- **One gossip node cannot fill the tables of what nodes have said.** The
+  tables a node keeps of announcements (4096 entries each) were bounded as a
+  whole and keyed by whatever producer and issuer key a sender wrote. One
+  node could fill them with invented scopes and keep them fresh; a node that
+  restarted, or a node new to the fleet, was then never heard by it — no
+  pull, no relay, no line in the fleet view. A node now gets at most 256
+  scopes in each table. In `"permissive"` mode a sender can still use many
+  node names; that is bounded only as a whole, as before. Tests:
+  `handler_bounds_new_scopes_and_payloads`,
+  `generation_storage_is_bounded_and_expires` (`crates/hoike-gossip`).
+
 ## [0.4.0] — 2026-12-28
 
 Running more than one signer, moving only what changed, and seeing what a
