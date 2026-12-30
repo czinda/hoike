@@ -1254,6 +1254,7 @@ What happens when something on the way is down:
 |---|---|
 | The collector | hoike does not know and does not wait. journald keeps the entries on the node; `systemd-journal-upload` keeps its position and sends from there when the collector answers again. Nothing is lost unless journald discards the entries first: size `SystemMaxUse=` and retention for your longest outage. |
 | journald on the node | The record is in the file and not in the journal. hoike keeps serving, says so on stderr, and counts it in `hoike_audit_log_journal_failures_total`. The collector's copy then has a gap, which `verify` reports there as a break. |
+| journald is there and not reading (stopped, hung, restarting behind a socket systemd holds) | Once its socket's queue is full, the record is in the file and not in the journal, and is counted in `hoike_audit_log_journal_failures_total`, as above. hoike does not wait for journald. |
 | journald at start | A node with `journal = true` and no journald socket does not start. `hoike check` reports it. |
 | journald's rate limit is reached | journald drops entries without telling hoike (default 10 000 per 30 s per unit). Events a client causes are paced (above), so this takes an unusual burst of the others. The collector's copy has a gap; the node's file does not. Raise `LogRateLimitBurst=` in the unit if the collector's copy must be whole under load. |
 

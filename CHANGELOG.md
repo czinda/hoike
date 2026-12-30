@@ -328,6 +328,18 @@ These are findings of a review of 0.4.0's audit file.
 
 ### Fixed
 
+- **A journald that stops reading no longer stops the node.** With `[audit]
+  journal = true` each record was handed to journald with a send that waits
+  when journald's socket queue is full, made while holding the audit file's
+  lock on the thread that raised the event. A journald that was stopped or
+  hung, with its socket still there, would in time block every thread that
+  had something to record, request threads included; the documentation
+  promised the node keeps serving when journald is away. The hand-over no
+  longer waits: a record journald has no room for stays in the file and is
+  counted in `hoike_audit_log_journal_failures_total`. Test:
+  `a_journal_that_is_not_reading_does_not_hold_the_writer`
+  (`crates/hoike-server/src/audit_log.rs`).
+
 - **`hoike audit verify` no longer passes an emptied audit file.** Files with
   no record in them printed `records: 0`, `result: the chain holds` and
   exited 0 unless a checkpoint key was given. That is now a fault (exit 1).
