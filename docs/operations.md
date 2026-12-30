@@ -513,8 +513,13 @@ Things to know before turning it on:
 - **Give the pulling node a writable `bundle_dir`.** The installation is
   committed to the state directory first and then written to
   `<bundle_dir>/<label>.ahu`; on a read-only bundle volume the node still
-  serves the new generation, logs `bundle_install_publication_warning`, and
-  after a restart recovers it from the state directory.
+  serves the new generation — from the snapshot in the state directory,
+  logging `bundle_install_publication_warning` and
+  `bundle_served_from_snapshot` — and after a restart recovers it from
+  there. Until the file is written, each directory poll reports the stale
+  file as a rollback (`hoike_bundle_load_failures_total`) and changes
+  nothing. (0.4.0 committed the generation and went on serving the one
+  before until a restart.)
 - **Stop the file delivery, or leave it — not half of it.** The directory
   poll keeps running. A file job that delivers an *older* bundle after a
   newer one was pulled is refused as a rollback and pages
@@ -956,7 +961,8 @@ forward attempts, whatever came back.
 The `audit` tracing target is always compiled in, feature flags or not, and
 carries the operationally significant events: `bundle_admission`,
 `bundle_load_failed`, `bundle_install`, `bundle_install_committed`,
-`bundle_install_publication_warning`, `signer_generation`,
+`bundle_install_publication_warning`, `bundle_served_from_snapshot`,
+`signer_generation`,
 `signer_generation_failed`, `signer_standby`, `signer_activated`,
 `foreign_signer_seen`, `signer_stalled`, `bundle_pull_started`,
 `bundle_pull_installed`, `bundle_pull_rejected`, `bundle_pull_fork`,

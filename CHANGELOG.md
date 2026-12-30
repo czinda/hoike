@@ -184,6 +184,22 @@ incremental signing and chained admission.
   `a_delta_cannot_carry_a_bundle_admission_would_refuse`
   (`crates/hoike-core/src/install.rs`).
 
+- **A node serves the generation it committed, also when it cannot write
+  its bundle file.** A pulled bundle, a pulled delta or a delta file is
+  committed to the state directory and then written to
+  `<bundle_dir>/<label>.ahu`. When that write failed — a read-only or full
+  bundle volume — the node rebuilt its working set from the file all the
+  same, found the generation before in it, refused that as a rollback, and
+  went on serving it: the installation was committed and reported failed, a
+  certificate the new generation revokes was still answered `good`, and
+  nothing tried again until a restart. The same happened when another CA's
+  bundle file did not load. The working set is now built from the committed
+  snapshots in that case, as it is at a start; the audit event is
+  `bundle_served_from_snapshot`, and the directory poll goes on reporting
+  the stale file until it is replaced. Test:
+  `a_running_node_serves_what_it_committed_when_publication_fails`
+  (`crates/hoike-core/src/install.rs`).
+
 ## [0.4.0] — 2026-12-28
 
 Running more than one signer, moving only what changed, and seeing what a

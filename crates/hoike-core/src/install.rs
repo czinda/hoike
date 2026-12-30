@@ -617,6 +617,51 @@ mod fault_tests {
         assert!(answer[0].path.exists());
     }
 
+    /// The installation commit point is the descriptor, and publishing the
+    /// configured path comes after it and may fail. A running node must then
+    /// serve what it committed — not go on serving the generation before
+    /// because the configured path still holds it.
+    #[test]
+    fn a_running_node_serves_what_it_committed_when_publication_fails() {
+        let f = Fixture::new();
+        let (one, two, three) = (f.bundle(1), f.bundle(2), f.bundle(3));
+        f.install(&one).unwrap();
+        let guard = StateDirectoryLock::acquire(&f.config.storage.state_db).unwrap();
+        let node =
+            crate::ResponderState::load(f.config.clone(), std::sync::Arc::new(guard)).unwrap();
+        let digest =
+            |bytes: &[u8]| ahu::manifest_digest(&Bundle::from_bytes(bytes).unwrap().manifest_bytes);
+        let served = |node: &crate::ResponderState| {
+            let scopes = node.bundle_scopes();
+            assert_eq!(scopes.len(), 1);
+            (scopes[0].epoch, node.committed_bundles()[0].manifest_digest)
+        };
+
+        // A bundle: call 2 is the publication of the configured path.
+        fault_injection::set(2, FaultMode::BeforeRename);
+        let result = node.install("a", &two);
+        fault_injection::clear();
+        let result = result.expect("the installation is committed");
+        assert!(result.publication_warning.is_some());
+        assert_eq!(f.destination_bytes(), one, "the configured path is stale");
+        assert_eq!(served(&node), (2, digest(&two)));
+
+        // A poll finds the stale path and says so; it does not take the
+        // node back, and it does not go quiet about it either.
+        assert!(node.reload_if_changed().is_err());
+        assert_eq!(served(&node), (2, digest(&two)));
+
+        // The same for a delta.
+        fault_injection::set(2, FaultMode::BeforeRename);
+        let outcome = node.install_delta("a", &f.delta(&two, &three));
+        fault_injection::clear();
+        assert!(
+            matches!(outcome, Ok(DeltaOutcome::Installed(_))),
+            "{outcome:?}"
+        );
+        assert_eq!(served(&node), (3, digest(&three)));
+    }
+
     #[test]
     fn a_delta_installs_the_bundle_it_stands_for() {
         let fixture = Fixture::new();

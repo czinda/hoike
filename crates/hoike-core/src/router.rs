@@ -807,10 +807,59 @@ impl ResponderState {
             .lock()
             .map_err(|e| CoreError::StateStore(format!("state store lock poisoned: {e}")))?;
         let result = crate::install::install_into(&self.config, label, bytes, &mut store)?;
-        let scope_map = load_scope_map(&self.config, &mut store)?;
-        self.serve(scope_map, &store);
+        let from_snapshots = self.serve_installed(label, &mut store)?;
+        drop(store);
+        if from_snapshots {
+            self.forget_polled_files();
+        }
         info!(ca = label, "bundle installed on the running node");
         Ok(result)
+    }
+
+    /// Put into service what an installation for `label` has just committed.
+    ///
+    /// The working set is rebuilt from the configured bundle files, as a
+    /// reload does. That can fail after the commit: the configured path was
+    /// not published (`InstallResult::publication_warning`) and still holds
+    /// the generation before, which the marks just written refuse; or
+    /// another CA's file does not load. The installation stands either way —
+    /// the descriptor is the commit point — so the working set is then built
+    /// from the committed snapshots, as a start that finds its bundle files
+    /// refused does. Returns whether it was.
+    fn serve_installed(&self, label: &str, store: &mut StateStore) -> Result<bool> {
+        let configured = match load_scope_map(&self.config, store) {
+            Ok(scope_map) => {
+                self.serve(scope_map, store);
+                return Ok(false);
+            }
+            Err(error) => error,
+        };
+        let mut committed = self.config.clone();
+        for ca in &mut committed.ca {
+            match store.active_bundles().get(&ca.label) {
+                Some(snapshot) => ca.bundle_file = Some(snapshot.clone()),
+                None => return Err(configured),
+            }
+        }
+        let scope_map = load_scope_map(&committed, store)?;
+        self.serve(scope_map, store);
+        warn!(
+            target: "audit",
+            event = "bundle_served_from_snapshot",
+            ca = label,
+            error = %configured,
+            "the installation is committed, but the configured bundle files do not load; \
+             serving the committed snapshots"
+        );
+        Ok(true)
+    }
+
+    /// Make the next poll reload: the configured files are not what is
+    /// served, and a poll that found them unchanged would say nothing.
+    fn forget_polled_files(&self) {
+        if let Ok(mut polled) = self.polled_files.lock() {
+            *polled = None;
+        }
     }
 
     /// Install the full bundle a delta stands for on this running node.
@@ -829,8 +878,11 @@ impl ResponderState {
         let outcome =
             crate::install::install_delta_into(&self.config, label, delta_bytes, &mut store)?;
         if matches!(outcome, crate::install::DeltaOutcome::Installed(_)) {
-            let scope_map = load_scope_map(&self.config, &mut store)?;
-            self.serve(scope_map, &store);
+            let from_snapshots = self.serve_installed(label, &mut store)?;
+            drop(store);
+            if from_snapshots {
+                self.forget_polled_files();
+            }
             info!(
                 ca = label,
                 "delta applied and installed on the running node"
