@@ -134,7 +134,7 @@ and what exists differ as follows.
 - Task 2 (URL): `gossip.advertise_bundle_url`; every node that publishes
   announces, so a fetch can come from any of them.
 - Tasks 3–5 (puller, triggers, anti-entropy): `hoike-server/src/pull.rs`.
-  One worker, `jitter_secs`, per-host back-off 30 s → 10 min, redirects and
+  One worker, `jitter_secs`, back-off 30 s → 10 min per announcing peer and host, redirects and
   proxies off, mandatory `allowed_hosts`. Anti-entropy is the announcing
   side repeating itself (`gossip.reannounce_secs`) plus the puller re-reading
   the generation table (`anti_entropy_secs`), in place of a catalog

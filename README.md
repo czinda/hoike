@@ -610,8 +610,9 @@ bytes are the announced manifest, and installs them with the same admission
 `hoike import` performs: seal trust, scope authorization, rollback and
 continuity. It fetches only `http(s)` URLs under `/.well-known/ahu/` on a host
 in `allowed_hosts`, follows no redirect, uses no proxy, and stops reading at
-`max_bundle_bytes`. A failed fetch leaves the node serving what it had and the
-host is left alone for 30 seconds, doubling to 10 minutes. An announcement of
+`max_bundle_bytes`. A failed fetch leaves the node serving what it had, and
+what that peer announces at that host is left alone for 30 seconds, doubling
+to 10 minutes; what another peer announces at the same host is still fetched. An announcement of
 the node's own epoch under a different manifest is reported as a fork
 (`bundle_pull_fork`) and not fetched. An active signer pulls nothing; a
 standby signer pulls like an edge. Gossip still carries no status: with

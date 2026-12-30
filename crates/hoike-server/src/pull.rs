@@ -28,7 +28,8 @@ use tokio::sync::{Notify, mpsc};
 use crate::publish::WELL_KNOWN_PREFIX;
 use crate::state::AppState;
 
-/// First back-off after a failed fetch from a host; doubles per failure.
+/// First back-off after a failed fetch of what a peer announced at a host;
+/// doubles per failure.
 const BACKOFF_BASE: Duration = Duration::from_secs(30);
 const BACKOFF_MAX: Duration = Duration::from_secs(600);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -505,18 +506,52 @@ async fn pull_delta(
     Some(size)
 }
 
+/// Fetches that failed, and when each may be tried again.
+///
+/// A failure is recorded against the peer that made the announcement
+/// together with the host its URL named, never against the host alone. The
+/// URL in an announcement is the announcing peer's word: any peer can name
+/// any allowed host, with a digest nothing there holds, and a failure kept
+/// per host would let that one peer stop this node fetching what the host's
+/// own node announces. A peer that does this silences only itself.
 #[derive(Default)]
 struct Backoff {
-    hosts: HashMap<String, (u32, Instant)>,
+    failures: HashMap<(String, String), (u32, Instant)>,
 }
 
+/// Entries kept at most. Peers are few; this is a bound, not a size.
+const BACKOFF_ENTRIES: usize = 1024;
+
 impl Backoff {
-    fn blocked(&self, host: &str, now: Instant) -> bool {
-        self.hosts.get(host).is_some_and(|(_, until)| now < *until)
+    fn key(origin: &str, host: &str) -> (String, String) {
+        (origin.to_owned(), host.to_owned())
     }
 
-    fn failed(&mut self, host: &str, now: Instant) -> Duration {
-        let entry = self.hosts.entry(host.to_owned()).or_insert((0, now));
+    fn blocked(&self, origin: &str, host: &str, now: Instant) -> bool {
+        self.failures
+            .get(&Self::key(origin, host))
+            .is_some_and(|(_, until)| now < *until)
+    }
+
+    fn failed(&mut self, origin: &str, host: &str, now: Instant) -> Duration {
+        let key = Self::key(origin, host);
+        if !self.failures.contains_key(&key) && self.failures.len() >= BACKOFF_ENTRIES {
+            // Forget what has long since expired, then whatever expires
+            // first: the names are a peer's to choose.
+            self.failures
+                .retain(|_, (_, until)| now < *until + BACKOFF_MAX);
+            if self.failures.len() >= BACKOFF_ENTRIES {
+                if let Some(first) = self
+                    .failures
+                    .iter()
+                    .min_by_key(|(_, (_, until))| *until)
+                    .map(|(key, _)| key.clone())
+                {
+                    self.failures.remove(&first);
+                }
+            }
+        }
+        let entry = self.failures.entry(key).or_insert((0, now));
         entry.0 = entry.0.saturating_add(1);
         let wait = BACKOFF_BASE
             .saturating_mul(1u32 << (entry.0 - 1).min(8))
@@ -525,8 +560,8 @@ impl Backoff {
         wait
     }
 
-    fn succeeded(&mut self, host: &str) {
-        self.hosts.remove(host);
+    fn succeeded(&mut self, origin: &str, host: &str) {
+        self.failures.remove(&Self::key(origin, host));
     }
 }
 
@@ -603,13 +638,16 @@ impl Puller {
                 return false;
             }
         };
-        if self.backoff.blocked(&host, Instant::now()) {
+        if self
+            .backoff
+            .blocked(&offer.origin_node, &host, Instant::now())
+        {
             return false;
         }
         let started = Instant::now();
         match pull_offer(&self.state, &self.settings, &label, offer).await {
             Ok(bytes) => {
-                self.backoff.succeeded(&host);
+                self.backoff.succeeded(&offer.origin_node, &host);
                 let seconds = started.elapsed().as_secs_f64();
                 crate::obs::record_bundle_pull(&label, "installed", bytes, seconds);
                 crate::obs::audit!(
@@ -629,7 +667,9 @@ impl Puller {
             }
             Err(PullError::NotAPuller) => false,
             Err(error) => {
-                let wait = self.backoff.failed(&host, Instant::now());
+                let wait = self
+                    .backoff
+                    .failed(&offer.origin_node, &host, Instant::now());
                 crate::obs::record_bundle_pull(
                     &label,
                     error.result(),
@@ -877,17 +917,30 @@ mod tests {
     fn a_failing_host_is_left_alone_for_longer_each_time() {
         let mut backoff = Backoff::default();
         let now = Instant::now();
-        assert!(!backoff.blocked("a", now));
-        assert_eq!(backoff.failed("a", now), Duration::from_secs(30));
-        assert!(backoff.blocked("a", now + Duration::from_secs(29)));
-        assert!(!backoff.blocked("a", now + Duration::from_secs(31)));
-        assert!(!backoff.blocked("b", now), "another host is not affected");
-        assert_eq!(backoff.failed("a", now), Duration::from_secs(60));
+        assert!(!backoff.blocked("p", "a", now));
+        assert_eq!(backoff.failed("p", "a", now), Duration::from_secs(30));
+        assert!(backoff.blocked("p", "a", now + Duration::from_secs(29)));
+        assert!(!backoff.blocked("p", "a", now + Duration::from_secs(31)));
+        assert!(
+            !backoff.blocked("p", "b", now),
+            "another host is not affected"
+        );
+        assert!(
+            !backoff.blocked("q", "a", now),
+            "nor is what another peer announces at the same host"
+        );
+        assert_eq!(backoff.failed("p", "a", now), Duration::from_secs(60));
         for _ in 0..20 {
-            backoff.failed("a", now);
+            backoff.failed("p", "a", now);
         }
-        assert_eq!(backoff.failed("a", now), BACKOFF_MAX);
-        backoff.succeeded("a");
-        assert!(!backoff.blocked("a", now));
+        assert_eq!(backoff.failed("p", "a", now), BACKOFF_MAX);
+        backoff.succeeded("p", "a");
+        assert!(!backoff.blocked("p", "a", now));
+
+        // Names are a peer's to choose: the table stays bounded.
+        for n in 0..BACKOFF_ENTRIES * 2 {
+            backoff.failed(&format!("peer-{n}"), "a", now);
+        }
+        assert!(backoff.failures.len() <= BACKOFF_ENTRIES);
     }
 }

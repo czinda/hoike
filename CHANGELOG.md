@@ -43,6 +43,16 @@ client of the OCSP listener, to stop a node doing its work.
   `a_bundle_of_another_ca_is_not_installed_for_the_announced_scope`
   (`crates/hoike-server/tests/bundle_pull.rs`).
 
+- **One peer can no longer stop a node pulling from a host.** The back-off
+  after a failed fetch was kept per host. Any peer could announce a
+  generation "at" the signer's URL under a digest the signer does not hold;
+  the fetch failed with 404, and the node then skipped the signer's own
+  announcements for 30 seconds to 10 minutes — indefinitely, if the peer
+  repeated itself. The back-off is now kept per announcing peer and host: a
+  peer whose announcements fail is left alone, and nobody else's are.
+  `bundle_pull_rejected` and its `backoff_secs` are unchanged. Test:
+  `a_peer_that_lies_about_a_host_does_not_stop_pulls_from_it`.
+
 ## [0.4.0] — 2026-12-28
 
 Running more than one signer, moving only what changed, and seeing what a

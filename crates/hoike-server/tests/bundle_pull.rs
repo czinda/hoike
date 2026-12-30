@@ -851,6 +851,66 @@ async fn the_puller_acts_on_an_announcement_and_backs_off_a_failing_host() {
     );
 }
 
+/// One peer announces a generation that is not at the URL it gives — a URL
+/// on the real source's host. That fetch fails, and the failure is the
+/// announcing peer's: the source's own announcement of a generation it does
+/// hold is still fetched, at once.
+#[tokio::test]
+async fn a_peer_that_lies_about_a_host_does_not_stop_pulls_from_it() {
+    let maker = Maker::new();
+    let first = maker.bundle(1);
+    let second = maker.bundle(2);
+    let source = Node::new(
+        &maker,
+        &second,
+        Opts {
+            publish: true,
+            ..Opts::default()
+        },
+    );
+    let host = source.serve().await;
+    let mut edge = Node::new(
+        &maker,
+        &first,
+        Opts {
+            allowed: std::slice::from_ref(&host),
+            ..Opts::default()
+        },
+    );
+    let gossip = gossip_node("edge").await;
+    edge.state = edge.state.clone().with_gossip(gossip.clone());
+
+    // Far ahead of anything real, so a catch-up pass tries it first; no node
+    // holds a bundle with this digest, so the source answers 404.
+    let mut lie = offer_for(&second, by_digest(&host, &[0xEE; 32]));
+    lie.origin_node = "mallory".into();
+    lie.epoch = 1 << 40;
+    lie.manifest_digest = [0xEE; 32];
+    let mut truth = offer_for(&second, by_digest(&host, &digest_of(&second)));
+    truth.origin_node = "source".into();
+    gossip.record_generation(&announcement(&lie)).await;
+    gossip.record_generation(&announcement(&truth)).await;
+
+    let handle = pull::spawn(edge.state.clone(), edge.settings());
+    handle.notify(&announcement(&lie));
+    handle.notify(&announcement(&truth));
+    wait_for_epoch(&edge, 2).await;
+
+    // The same in one catch-up pass, where the lie sorts first.
+    let third = maker.bundle(3);
+    source.state.responder.install("test", &third).unwrap();
+    let mut truth = offer_for(&third, by_digest(&host, &digest_of(&third)));
+    truth.origin_node = "source".into();
+    gossip.record_generation(&announcement(&truth)).await;
+    handle.notify(&GossipMessage::UrgentRevocation {
+        producer_id: truth.producer_id.clone(),
+        issuer_key_hash: hex::decode(&truth.issuer_key_hash).unwrap(),
+        epoch: 3,
+        origin_node: "source".into(),
+    });
+    wait_for_epoch(&edge, 3).await;
+}
+
 #[tokio::test]
 async fn an_urgent_revocation_pulls_what_was_announced_without_waiting() {
     let maker = Maker::new();
