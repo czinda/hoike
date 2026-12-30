@@ -14,7 +14,7 @@ mod state;
 pub mod tls;
 
 pub use forwarding::build_forward_clients;
-pub use state::{AppState, LiveSignerState, SignerContext};
+pub use state::{AppState, LiveSignerState, NONCE_WORK_PER_CA, SignerContext};
 
 use axum::Router;
 

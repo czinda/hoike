@@ -92,6 +92,19 @@ pub fn cert_id(issuer: &str, serial: u8) -> CertId {
 }
 
 pub fn request(cert_id: &CertId) -> Vec<u8> {
+    request_with(cert_id, None)
+}
+
+/// A request for one certificate, with a nonce when one is given.
+pub fn request_with(cert_id: &CertId, nonce: Option<&[u8]>) -> Vec<u8> {
+    let request_extensions = nonce.map(|nonce| {
+        let value = der::asn1::OctetString::new(nonce.to_vec()).unwrap();
+        vec![x509_cert::ext::Extension {
+            extn_id: const_oid::ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.48.1.2"),
+            critical: false,
+            extn_value: der::asn1::OctetString::new(value.to_der().unwrap()).unwrap(),
+        }]
+    });
     OcspRequest {
         tbs_request: TbsRequest {
             version: Default::default(),
@@ -100,7 +113,7 @@ pub fn request(cert_id: &CertId) -> Vec<u8> {
                 req_cert: cert_id.clone(),
                 single_request_extensions: None,
             }],
-            request_extensions: None,
+            request_extensions,
         },
         optional_signature: None,
     }
@@ -111,6 +124,11 @@ pub fn request(cert_id: &CertId) -> Vec<u8> {
 /// An edge whose two `[[ca]]` blocks hold the same issuer: every hit is a
 /// routing collision.
 pub fn serve() -> (axum::Router, tempfile::TempDir) {
+    serve_with("")
+}
+
+/// [`serve`], with `ca_settings` (lines of TOML) in each `[[ca]]` block.
+pub fn serve_with(ca_settings: &str) -> (axum::Router, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let mut config = format!(
         "[server]\nmode = \"edge\"\nlisten = \"127.0.0.1:0\"\n\n[storage]\nbundle_dir = \"{0}\"\nstate_db = \"{0}/state\"\nallow_unauthenticated_bundles = true\n",
@@ -119,7 +137,7 @@ pub fn serve() -> (axum::Router, tempfile::TempDir) {
     for label in ["first", "second"] {
         std::fs::write(dir.path().join(format!("{label}.ahu")), bundle("shared")).unwrap();
         config.push_str(&format!(
-            "\n[[ca]]\nlabel = \"{label}\"\ncompleteness = \"partial\"\n"
+            "\n[[ca]]\nlabel = \"{label}\"\ncompleteness = \"partial\"\n{ca_settings}\n"
         ));
     }
     std::fs::write(dir.path().join("hoike.toml"), config).unwrap();

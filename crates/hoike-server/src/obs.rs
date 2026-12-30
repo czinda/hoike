@@ -105,7 +105,8 @@ mod imp {
         );
         describe_counter!(
             "hoike_nonce_requests_total",
-            "Nonce handling outcomes, by CA, policy, and outcome"
+            "Nonce handling outcomes, by CA, policy, and outcome \
+             (ignored|live|forwarded|rejected|shed)"
         );
         describe_counter!(
             "hoike_serials_query_total",

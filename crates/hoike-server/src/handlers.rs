@@ -229,6 +229,9 @@ async fn process_request_inner<'a>(
             if has_nonce {
                 match result.nonce_policy {
                     "live" => {
+                        let Some(_work) = state.begin_nonce_work(ca) else {
+                            return shed_nonce_work(ca, "live");
+                        };
                         crate::obs::record_nonce(ca, "live", "live");
                         if let Some(live) = state.live_signer_for(ca) {
                             let nonce_bytes = parsed.nonce.as_ref().unwrap();
@@ -293,6 +296,9 @@ async fn process_request_inner<'a>(
                         return (ocsp_error_response(INTERNAL_ERROR), ca, "internalError");
                     }
                     "forward" => {
+                        let Some(_work) = state.begin_nonce_work(ca) else {
+                            return shed_nonce_work(ca, "forward");
+                        };
                         crate::obs::record_nonce(ca, "forward", "forwarded");
                         if let Some(url) = result.forward_to {
                             // F10/S8: select the startup-validated client built
@@ -359,6 +365,11 @@ async fn process_request_inner<'a>(
                 if !scope.window_is_active(now) {
                     return (ocsp_error_response(TRY_LATER), ca, "tryLater");
                 }
+                // A serial nobody was issued costs a client nothing to
+                // make up: this is the work most easily asked for.
+                let Some(_work) = state.begin_nonce_work(ca) else {
+                    return shed_nonce_work(ca, scope.nonce_policy);
+                };
                 if let Some(live) = state.live_signer_for(ca) {
                     let nonce_bytes = parsed.nonce.as_ref().unwrap();
                     crate::obs::record_nonce(ca, "live", "live");
@@ -405,6 +416,14 @@ async fn process_request_inner<'a>(
         }
         Resolution::OutOfScope => unauthorized_miss(cert_id),
     }
+}
+
+/// `tryLater` for a request with a nonce that arrived while its CA had as
+/// much nonce work under way as it may (`state::NONCE_WORK_PER_CA`).
+/// `policy` is the CA's configured nonce policy.
+fn shed_nonce_work<'a>(ca: &'a str, policy: &str) -> (Response, &'a str, &'static str) {
+    crate::obs::record_nonce(ca, policy, "shed");
+    (ocsp_error_response(TRY_LATER), ca, "tryLater")
 }
 
 /// `unauthorized` for a serial this node cannot answer for: an issuer it does

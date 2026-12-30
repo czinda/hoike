@@ -983,6 +983,18 @@ release all three were counted as `forwarded`, so a dashboard that divides
 an upstream outage. `hoike_nonce_requests_total{outcome="forwarded"}` counts
 forward attempts, whatever came back.
 
+**Nonce work is bounded per CA.** A request with a nonce asks for a signature
+on this node (`nonce_policy = "live"`, and any miss in an
+authoritative-complete scope) or for a request to the signer
+(`forward_to`), and the OCSP listener takes such requests from anyone. One
+CA has at most 64 of them under way at a time — waiting for the responder
+key, signing, or forwarded and unanswered. A request beyond that is answered
+`tryLater` at once and counted as
+`hoike_nonce_requests_total{outcome="shed"}` and
+`hoike_requests_total{status="tryLater"}`; requests without a nonce are not
+affected. A steady `shed` rate means clients send nonces faster than the key
+or the signer answers: look at the signer first, and at who is asking.
+
 The `audit` tracing target is always compiled in, feature flags or not, and
 carries the operationally significant events: `bundle_admission`,
 `bundle_load_failed`, `bundle_install`, `bundle_install_committed`,

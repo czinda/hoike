@@ -315,6 +315,17 @@ These are findings of a review of 0.4.0's audit file.
   on; both are answered `malformedRequest` as an over-long request was
   before. Tests: `crates/hoike-server/tests/request_limits.rs`.
 
+- **Nonce work is bounded per CA.** Any request with a nonce for a stored
+  serial of a `live` or `forward` CA — or for any serial at all in an
+  authoritative-complete scope — cost a signature behind the responder key's
+  lock or an upstream request of up to ten seconds, with nothing limiting how
+  many were under way. A client of the OCSP listener could queue requests on
+  the key without bound, or have an edge hold ten times its request rate in
+  open requests to the signer. A CA now has at most 64 such requests under
+  way; one beyond that is answered `tryLater` at once
+  (`hoike_nonce_requests_total{outcome="shed"}`). Requests without a nonce
+  are untouched. Test: `crates/hoike-server/tests/nonce_work_bound.rs`.
+
 ### Fixed
 
 - **A failed audit write no longer takes the next record with it.** A write
