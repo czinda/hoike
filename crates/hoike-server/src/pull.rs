@@ -124,9 +124,19 @@ impl PullSettings {
                 "host '{authority}' is not in gossip.pull.allowed_hosts"
             ));
         }
+        // What follows the prefix is a label or a hex digest, and is made
+        // of these characters only. In particular no `%`: `%2e%2e%2f` is
+        // one harmless segment to this node's URL parser, and `../` to a
+        // reverse proxy that decodes it in front of an allowed host.
         let path = parsed.path();
-        if !path.starts_with(&format!("{WELL_KNOWN_PREFIX}/"))
-            || path.contains("..")
+        let rest = path.strip_prefix(WELL_KNOWN_PREFIX);
+        if !rest.is_some_and(|rest| {
+            rest.len() > 1
+                && rest.starts_with('/')
+                && rest
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'-' | b'_'))
+        }) || path.contains("..")
             || parsed.query().is_some()
         {
             return Err(format!(
@@ -881,6 +891,21 @@ mod tests {
             ),
             (
                 "https://ocsp-1.example/.well-known/ahu/../../api/admin/config",
+                "only the bundle route",
+            ),
+            // Encoded separators and dots are one path segment to this
+            // node's URL parser and a way out of the route to a proxy that
+            // decodes them.
+            (
+                "https://ocsp-1.example/.well-known/ahu/%2e%2e%2f%2e%2e%2fapi%2fadmin%2fconfig",
+                "only the bundle route",
+            ),
+            (
+                "https://ocsp-1.example/.well-known/ahu/by-digest/ab%2F..%2F..%2Fapi",
+                "only the bundle route",
+            ),
+            (
+                "https://ocsp-1.example/.well-known/ahu/x.ahu;jsessionid=1",
                 "only the bundle route",
             ),
             (

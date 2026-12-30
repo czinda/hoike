@@ -99,6 +99,14 @@ client of the OCSP listener, to stop a node doing its work.
   `permissive_handler_decodes_signed_and_unsigned_from_provisioned_peer`
   (`crates/hoike-gossip/src/broadcast.rs`).
 
+- **An announced bundle URL may not carry encoded characters.** The puller
+  refused `..` in the path of an announced URL but not `%2e%2e%2f`, which a
+  reverse proxy in front of an allowed host may decode into a path outside
+  `/.well-known/ahu/`. The path after that prefix must now consist of ASCII
+  letters, digits, `.`, `-`, `_` and `/` — every URL hoike announces does —
+  or the URL is not requested (`result="refused_url"`). Test:
+  `only_the_bundle_route_on_an_allowed_host_is_fetched` (`pull.rs`).
+
 ## [0.4.0] — 2026-12-28
 
 Running more than one signer, moving only what changed, and seeing what a
