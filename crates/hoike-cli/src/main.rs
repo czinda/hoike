@@ -3241,8 +3241,14 @@ fn check_trusted_channels(config: &hoike_core::Config) {
         );
     }
     match hoike_server::pull::PullSettings::from_config(config) {
-        Ok(Some(_)) => {
+        Ok(Some(settings)) => {
             let pull = config.gossip.as_ref().and_then(|g| g.pull.as_ref());
+            for entry in settings.unusable_hosts() {
+                println!(
+                    "    WARNING:   gossip.pull.allowed_hosts entry '{entry}' is not a host or \
+                     host:port; no URL matches it"
+                );
+            }
             if let Some(pull) = pull {
                 println!(
                     "    Pull:      announced generations are fetched from {} and admitted like \

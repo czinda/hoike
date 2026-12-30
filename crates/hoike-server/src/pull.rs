@@ -34,9 +34,74 @@ const BACKOFF_BASE: Duration = Duration::from_secs(30);
 const BACKOFF_MAX: Duration = Duration::from_secs(600);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// One entry of `gossip.pull.allowed_hosts`, as the URL parser would write
+/// it: the host in lower case (an internationalised name in its ASCII form,
+/// an IPv6 address in brackets and canonical), and the port if one was given.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AllowedHost {
+    host: String,
+    port: Option<u16>,
+}
+
+impl AllowedHost {
+    /// `None` for an entry that is not a host or host:port. Such an entry
+    /// matches nothing, as it always did.
+    ///
+    /// An announced URL is compared after parsing, and an entry used to be
+    /// compared as typed. So `ocsp.example:443` (the parser drops a default
+    /// port), `ocsp.example.`, `bücher.example` (the parser writes
+    /// `xn--bcher-kva.example`) and `::1` (the parser writes `[::1]`) all
+    /// passed `hoike check` and never matched: pull was configured and did
+    /// nothing.
+    fn parse(entry: &str) -> Option<Self> {
+        let entry = entry.trim();
+        // A bare IPv6 address has several colons and no port.
+        let (host, port) = if !entry.starts_with('[') && entry.matches(':').count() > 1 {
+            (format!("[{entry}]"), None)
+        } else {
+            match entry.rsplit_once(':') {
+                Some((host, port)) if !port.is_empty() && !host.ends_with(':') => {
+                    (host.to_owned(), Some(port.parse::<u16>().ok()?))
+                }
+                Some(_) => return None,
+                None => (entry.to_owned(), None),
+            }
+        };
+        let url = reqwest::Url::parse(&format!("https://{host}/")).ok()?;
+        if url.port().is_some() || !url.username().is_empty() || url.path() != "/" {
+            return None;
+        }
+        Some(AllowedHost {
+            host: Self::rooted(url.host_str()?).to_owned(),
+            port,
+        })
+    }
+
+    /// `example.` and `example` are one name.
+    fn rooted(host: &str) -> &str {
+        host.strip_suffix('.').unwrap_or(host)
+    }
+
+    /// Whether a parsed URL is at this entry. An entry without a port is the
+    /// scheme's own port and no other; an entry with one is that port,
+    /// written in the URL or implied by its scheme.
+    fn admits(&self, url: &reqwest::Url) -> bool {
+        let Some(host) = url.host_str() else {
+            return false;
+        };
+        Self::rooted(host).eq_ignore_ascii_case(&self.host)
+            && match self.port {
+                None => url.port().is_none(),
+                Some(port) => url.port_or_known_default() == Some(port),
+            }
+    }
+}
+
 /// `[gossip.pull]`, checked and with its HTTP client built.
 pub struct PullSettings {
-    allowed_hosts: Vec<String>,
+    allowed_hosts: Vec<AllowedHost>,
+    /// Entries of `allowed_hosts` that are not a host or host:port.
+    unusable_hosts: Vec<String>,
     max_bytes: u64,
     insecure: bool,
     anti_entropy: Duration,
@@ -87,14 +152,40 @@ impl PullSettings {
         let client = builder
             .build()
             .map_err(|e| format!("gossip.pull: building the HTTP client: {e}"))?;
+        let (allowed_hosts, unusable_hosts) = Self::read_hosts(&pull.allowed_hosts);
+        for entry in &unusable_hosts {
+            tracing::warn!(
+                entry = %entry,
+                "gossip.pull.allowed_hosts: not a host or host:port; it matches no URL"
+            );
+        }
         Ok(Some(PullSettings {
-            allowed_hosts: pull.allowed_hosts.clone(),
+            allowed_hosts,
+            unusable_hosts,
             max_bytes,
             insecure: pull.insecure,
             anti_entropy: Duration::from_secs(pull.anti_entropy_secs.max(1)),
             jitter: Duration::from_secs(pull.jitter_secs),
             client,
         }))
+    }
+
+    fn read_hosts(entries: &[String]) -> (Vec<AllowedHost>, Vec<String>) {
+        let mut usable = Vec::new();
+        let mut unusable = Vec::new();
+        for entry in entries {
+            match AllowedHost::parse(entry) {
+                Some(host) => usable.push(host),
+                None => unusable.push(entry.clone()),
+            }
+        }
+        (usable, unusable)
+    }
+
+    /// Entries of `gossip.pull.allowed_hosts` that are not a host or
+    /// host:port and so match no URL, for `hoike check` to name.
+    pub fn unusable_hosts(&self) -> &[String] {
+        &self.unusable_hosts
     }
 
     /// Whether an announced URL may be fetched at all. Returns the parsed
@@ -118,7 +209,7 @@ impl PullSettings {
         if !self
             .allowed_hosts
             .iter()
-            .any(|allowed| allowed.eq_ignore_ascii_case(&authority))
+            .any(|allowed| allowed.admits(&parsed))
         {
             return Err(format!(
                 "host '{authority}' is not in gossip.pull.allowed_hosts"
@@ -849,8 +940,11 @@ mod tests {
     use super::*;
 
     fn settings(allowed: &[&str], insecure: bool) -> PullSettings {
+        let entries: Vec<String> = allowed.iter().map(|s| s.to_string()).collect();
+        let (allowed_hosts, unusable_hosts) = PullSettings::read_hosts(&entries);
         PullSettings {
-            allowed_hosts: allowed.iter().map(|s| s.to_string()).collect(),
+            allowed_hosts,
+            unusable_hosts,
             max_bytes: 1024,
             insecure,
             anti_entropy: Duration::from_secs(300),
@@ -936,6 +1030,59 @@ mod tests {
             s.check_url("http://10.0.0.6:2560/.well-known/ahu/x.ahu")
                 .is_err()
         );
+    }
+
+    /// An entry is compared as the URL parser writes a host, not as typed.
+    #[test]
+    fn an_allowed_host_matches_however_it_is_written() {
+        let s = settings(
+            &[
+                "ocsp-1.example:443",
+                "OCSP-2.Example.",
+                "bücher.example",
+                "::1",
+                "[fd00::5]:2560",
+                "10.0.0.5:80",
+                "http://not-a-host",
+                "host:port",
+                "",
+            ],
+            true,
+        );
+        assert_eq!(s.unusable_hosts(), ["http://not-a-host", "host:port", ""]);
+        for url in [
+            "https://ocsp-1.example/.well-known/ahu/x.ahu",
+            "https://ocsp-1.example:443/.well-known/ahu/x.ahu",
+            "https://ocsp-2.example/.well-known/ahu/x.ahu",
+            "https://ocsp-2.example./.well-known/ahu/x.ahu",
+            "https://bücher.example/.well-known/ahu/x.ahu",
+            "https://xn--bcher-kva.example/.well-known/ahu/x.ahu",
+            "https://[::1]/.well-known/ahu/x.ahu",
+            "https://[0:0:0:0:0:0:0:1]/.well-known/ahu/x.ahu",
+            "https://[fd00::5]:2560/.well-known/ahu/x.ahu",
+            "http://10.0.0.5/.well-known/ahu/x.ahu",
+        ] {
+            assert!(s.check_url(url).is_ok(), "{url}: {:?}", s.check_url(url));
+        }
+        for url in [
+            // A port is still part of the entry.
+            "https://ocsp-1.example:8443/.well-known/ahu/x.ahu",
+            "http://ocsp-1.example/.well-known/ahu/x.ahu",
+            "https://ocsp-2.example:8443/.well-known/ahu/x.ahu",
+            "https://[::1]:2560/.well-known/ahu/x.ahu",
+            "https://[fd00::5]/.well-known/ahu/x.ahu",
+            "https://10.0.0.5/.well-known/ahu/x.ahu",
+            // And a name is the whole name.
+            "https://ocsp-1.example.evil.example/.well-known/ahu/x.ahu",
+            "https://evil-ocsp-1.example/.well-known/ahu/x.ahu",
+            "https://not-a-host/.well-known/ahu/x.ahu",
+        ] {
+            let err = s.check_url(url).unwrap_err();
+            assert!(
+                err.contains("not in gossip.pull.allowed_hosts"),
+                "{url}: {err}"
+            );
+        }
     }
 
     #[test]

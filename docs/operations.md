@@ -498,7 +498,11 @@ Things to know before turning it on:
 - **The first bundle is still yours to deliver.** A node with no bundle does
   not start. `hoike import` it once; pull keeps it current afterwards.
 - **`allowed_hosts` is the security boundary of the fetch.** List exactly the
-  `host` or `host:port` of each peer's `advertise_bundle_url`. An announcement
+  `host` or `host:port` of each peer's `advertise_bundle_url`. An entry
+  without a port is the scheme's own port (443, or 80 with `insecure`) and no
+  other; case, a trailing dot, an internationalised name and the brackets of
+  an IPv6 address may be written either way. `hoike check` warns about an
+  entry that is not a host or host:port. An announcement
   naming any other host, another path, or `http://` (without `insecure`) is
   not requested at all (`result="refused_url"`). Do not widen it to a
   wildcard proxy or a load balancer that reaches other services.

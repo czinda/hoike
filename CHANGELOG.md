@@ -107,6 +107,16 @@ client of the OCSP listener, to stop a node doing its work.
   or the URL is not requested (`result="refused_url"`). Test:
   `only_the_bundle_route_on_an_allowed_host_is_fetched` (`pull.rs`).
 
+- **`gossip.pull.allowed_hosts` entries match however they are written.** An
+  entry was compared as typed with the host of the parsed URL, so
+  `ocsp.example:443`, `ocsp.example.`, an internationalised name and an
+  IPv6 address without brackets passed `hoike check` and matched nothing:
+  every offer was `refused_url` and the node never pulled. Entries are now
+  read the way a URL's host is. An entry with a port still admits only that
+  port, and one without only the scheme's own. `hoike check` warns about an
+  entry that is not a host or host:port; the node still starts. Test:
+  `an_allowed_host_matches_however_it_is_written` (`pull.rs`).
+
 ## [0.4.0] — 2026-12-28
 
 Running more than one signer, moving only what changed, and seeing what a
