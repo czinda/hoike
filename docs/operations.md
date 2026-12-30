@@ -1024,7 +1024,7 @@ its `bundle_install` records are in the command's own log output only.
 ```
 
 `prev` is the SHA-256 of the line before, and `seq` counts up by one, across
-restarts. So:
+restarts and rotations. So:
 
 ```bash
 hoike audit verify /var/log/hoike/audit.jsonl
@@ -1061,6 +1061,13 @@ Operating it:
   set oldest first: `hoike audit verify audit.jsonl.1 audit.jsonl`. A newer
   file alone verifies with a note that it starts mid-chain.
   `copytruncate` breaks the chain.
+  A node that is not running when the file is renamed — a restart in
+  `postrotate`, a `hoike sign --config` host — finds no file at its next
+  start. It starts one there and numbers on from the head it kept
+  (`resume = "new_file"`), so the set still verifies oldest first and `seq`
+  still counts up across the restart. The same is what a start finds after
+  the audit file was removed: the new file names a record that is not in
+  it, and never reads as a chain from sequence 1.
 - **A write that fails** (disk full, directory gone) loses that record from
   the file. The node keeps serving, says so on stderr, and counts it in
   `hoike_audit_log_write_failures_total`; the event is still on the
@@ -1076,9 +1083,10 @@ Operating it:
   `<state_db>/audit-head` (mode 0600; the state directory is the node's
   alone, the audit file is read and rotated by others), and each start holds
   the file to it. The `audit_log_opened` record carries the outcome as
-  `resume`: `new` (an empty file, nothing kept), `continues`, `no_head`
-  (records and nothing kept: the first start of a version that keeps a head,
-  or a new state directory), or `mismatch`, with `expected_head` and
+  `resume`: `new` (an empty file, nothing kept), `continues`, `new_file`
+  (an empty file and a head kept: see Rotation), `no_head` (records and
+  nothing kept: the first start of a version that keeps a head, or a new
+  state directory), or `mismatch`, with `expected_head` and
   `found_head`. A `mismatch` is also said on stderr, and `verify` reports it
   as a fault at that record: the end of the file was cut, changed or added
   to while the node was stopped. A power loss does that too — neither file

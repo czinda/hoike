@@ -276,6 +276,19 @@ These are findings of a review of 0.4.0's audit file.
   `a_pass_reports_an_audit_file_changed_since_the_one_before`
   (`crates/hoike-cli/tests/sign_pass.rs`).
 
+- **A rotation followed by a restart no longer starts the audit chain
+  again.** The chain crossed a rename only in the running writer's memory. A
+  node that restarted before writing to the new path (a restart in
+  logrotate's `postrotate`, a `hoike sign --config` host) found an empty
+  file and began at sequence 1 from the genesis value: the rotated set then
+  failed `verify` at the join, and the new file alone read as a complete
+  chain — which is also exactly what removing the audit file and restarting
+  the node left behind. A start on an empty file now numbers on from the
+  head kept in the state directory (`resume = "new_file"`), so its first
+  record names the last record of the file that is gone. Test:
+  `the_chain_goes_on_through_a_rotation_and_a_restart`
+  (`crates/hoike-core/src/audit_log.rs`).
+
 ### Fixed
 
 - **A delta file is looked at again when it may have become useful.** The

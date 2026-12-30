@@ -134,9 +134,12 @@ pub enum Resume {
     /// The file holds records and there is no head to hold them to: the
     /// first start that keeps one.
     NoHead,
+    /// An empty file and a head: the file the head was kept of is no longer
+    /// at this path — renamed by log rotation while no writer was running,
+    /// or removed — and the chain goes on from the head in a new one.
+    NewFile,
     /// The file does not end with the record the head names. Each is a
-    /// sequence number and the digest of that record's line; `found` is
-    /// number 0 and [`GENESIS`] for an empty file.
+    /// sequence number and the digest of that record's line.
     Mismatch {
         expected: (u64, String),
         found: (u64, String),
@@ -152,6 +155,7 @@ impl Resume {
             Resume::New => Some("new"),
             Resume::Continues => Some("continues"),
             Resume::NoHead => Some("no_head"),
+            Resume::NewFile => Some("new_file"),
             Resume::Mismatch { .. } => Some(RESUME_MISMATCH),
         }
     }
@@ -219,7 +223,7 @@ impl ChainWriter {
 
     fn open_inner(path: &Path, head: Option<&Path>) -> io::Result<Self> {
         let mut file = open_append(path)?;
-        let (next_seq, prev, torn) = chain_position(&mut file)?;
+        let (mut next_seq, mut prev, torn) = chain_position(&mut file)?;
         let empty = file.metadata()?.len() == 0;
         if torn {
             file.write_all(b"\n")?;
@@ -240,8 +244,18 @@ impl ChainWriter {
             None => Resume::Unchecked,
             Some(head) => match read_head(head) {
                 None if empty => Resume::New,
+                // A new file where there was a chain: it goes on from the
+                // record the head names, as it would have had the writer
+                // been running when the old file was renamed away. Its
+                // first record then names a record that is not in it, so
+                // it does not read as a chain from the beginning.
+                Some(kept) if empty => {
+                    next_seq = kept.0 + 1;
+                    prev = kept.1;
+                    Resume::NewFile
+                }
                 None => Resume::NoHead,
-                Some(kept) if !empty && kept == (next_seq - 1, prev.clone()) => Resume::Continues,
+                Some(kept) if kept == (next_seq - 1, prev.clone()) => Resume::Continues,
                 Some(expected) => Resume::Mismatch {
                     expected,
                     found: (next_seq - 1, prev.clone()),
@@ -861,6 +875,46 @@ mod tests {
             0o600,
             "the head is the node's alone"
         );
+    }
+
+    /// Rotation is a rename, and the chain crosses it in the running
+    /// writer's memory. A node that restarts before it has written to the
+    /// new path — a restart in logrotate's `postrotate`, a signing pass on
+    /// a host that is never left running — must not begin again at 1.
+    #[test]
+    fn the_chain_goes_on_through_a_rotation_and_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.jsonl");
+        let rotated = dir.path().join("audit.jsonl.1");
+        let head = dir.path().join("audit-head");
+        let key = CheckpointKey::from_seed([7; 32]);
+
+        let mut writer = start(&path, &head, &key);
+        writer.append("bundle_install", fields(1)).unwrap();
+        drop(writer);
+        std::fs::rename(&path, &rotated).unwrap();
+
+        let mut writer = start(&path, &head, &key);
+        assert_eq!(writer.resume(), &Resume::NewFile);
+        writer.append("bundle_install", fields(2)).unwrap();
+        drop(writer);
+
+        let both = verify_with_keys(&[rotated.clone(), path.clone()], &[key.public()]).unwrap();
+        assert!(both.is_intact(), "{both:?}");
+        assert_eq!(both.records, 6);
+        assert_eq!(
+            both.head.as_ref().unwrap().0,
+            6,
+            "numbered on from the old file"
+        );
+
+        // The new file alone is not a chain from the beginning: an audit
+        // file removed between two runs cannot pass for a first one.
+        let newer = verify(std::slice::from_ref(&path)).unwrap();
+        assert!(newer.is_intact(), "{newer:?}");
+        assert!(newer.starts_mid_chain);
+        assert_eq!(newer.first_seq, Some(4));
+        assert_eq!(start(&path, &head, &key).resume(), &Resume::Continues);
     }
 
     #[test]
