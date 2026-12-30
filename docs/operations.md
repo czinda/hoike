@@ -1060,6 +1060,20 @@ head:     1841:5b0e…c41a
 result:   the chain holds
 ```
 
+Files with no record in them at all are a fault (`empty:`, exit 1): that is
+what an emptied audit file looks like, and there is nothing in it to hold.
+
+**Nor does it protect the start of the set you give it.** A file whose first
+records were removed reads like a rotated file given alone, and verifies
+with the note that records before its first were not checked. When the
+files you give are the whole record, say so:
+
+```bash
+hoike audit verify --from-start audit.jsonl.1 audit.jsonl
+```
+
+That fails unless the first record is the first of its chain.
+
 **The chain does not protect the end of the file.** Someone who can write
 the file can cut records off the end, or write the whole file again with a
 new chain, and `verify` alone will pass it. What shows that is a head kept

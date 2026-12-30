@@ -328,6 +328,18 @@ These are findings of a review of 0.4.0's audit file.
 
 ### Fixed
 
+- **`hoike audit verify` no longer passes an emptied audit file.** Files with
+  no record in them printed `records: 0`, `result: the chain holds` and
+  exited 0 unless a checkpoint key was given. That is now a fault (exit 1).
+  **A script that verifies a file which may legitimately be empty must check
+  for that first.** New: `--from-start` makes it a fault for the first
+  record given not to be the first of its chain — the way to notice the
+  oldest records having been removed, which otherwise reads as a rotated
+  file given alone (a note, exit 0, as before). Tests:
+  `verify_does_not_pass_a_file_with_no_records`,
+  `verify_from_start_wants_the_first_record`
+  (`crates/hoike-cli/tests/audit_verify.rs`).
+
 - **A failed audit write no longer takes the next record with it.** A write
   that put part of a line down before failing (a full disk) left the writer
   where it was, and the next record was written on the end of that part: one

@@ -204,6 +204,12 @@ enum AuditCommand {
         /// for a key that was replaced.
         #[arg(long, value_name = "FILE")]
         checkpoint_key: Vec<PathBuf>,
+        /// The files given are the whole record: the first record must be
+        /// the first of its chain. Without this, files whose first records
+        /// are missing verify with a note, as a rotated file given alone
+        /// does.
+        #[arg(long)]
+        from_start: bool,
     },
 }
 
@@ -231,8 +237,9 @@ fn main() {
                     files,
                     expect_head,
                     checkpoint_key,
+                    from_start,
                 },
-        } => run_audit_verify(files, expect_head, checkpoint_key),
+        } => run_audit_verify(files, expect_head, checkpoint_key, from_start),
         Commands::Serve { config } => {
             let rt = tokio::runtime::Runtime::new().expect("failed to create tokio runtime");
             rt.block_on(run_server(config));
@@ -318,8 +325,13 @@ fn main() {
 }
 
 /// `hoike audit verify`: report every place the chain does not hold, and the
-/// head to keep. Exit 1 on any fault.
-fn run_audit_verify(files: Vec<PathBuf>, expect_head: Option<String>, key_files: Vec<PathBuf>) {
+/// head to keep. Exit 1 on any fault; files without a single record are one.
+fn run_audit_verify(
+    files: Vec<PathBuf>,
+    expect_head: Option<String>,
+    key_files: Vec<PathBuf>,
+    from_start: bool,
+) {
     let keys: Vec<_> = key_files
         .iter()
         .map(|path| {
@@ -347,8 +359,20 @@ fn run_audit_verify(files: Vec<PathBuf>, expect_head: Option<String>, key_files:
                 );
             }
             println!("head:     {seq}:{digest}");
+            if from_start && report.starts_mid_chain {
+                faults += 1;
+                println!(
+                    "start:    the first record is sequence {first} and names a record before \
+                     it: the start of the chain is not in these files"
+                );
+            }
         }
-        _ => println!("records:  0"),
+        _ => {
+            // Nothing to hold: an emptied file is not a chain that holds.
+            faults += 1;
+            println!("records:  0");
+            println!("empty:    no records in the files given");
+        }
     }
     let last = report.head.as_ref().map_or(0, |(seq, _)| *seq);
     match (keys.is_empty(), report.signed_through) {
