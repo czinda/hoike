@@ -1,7 +1,7 @@
 use axum::body::{Body, Bytes};
 use axum::extract::{Path, State};
+use axum::http::HeaderValue;
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, ETAG, EXPIRES, LAST_MODIFIED};
-use axum::http::{HeaderMap, HeaderValue};
 use axum::response::Response;
 use tracing::{debug, warn};
 
@@ -37,12 +37,17 @@ pub async fn handle_get(State(state): State<AppState>, Path(path): Path<String>)
     process_request(&state, &der_bytes, "get").await
 }
 
+/// How long a client has to send the body of a POST. A request is at most
+/// `server.max_request` octets, so this is generous for any link; without a
+/// limit a client that starts a body and stops holds its request, and what
+/// was read of it, for as long as it keeps the connection.
+const REQUEST_BODY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 pub async fn handle_post(
     State(state): State<AppState>,
-    headers: HeaderMap,
-    body: Bytes,
+    request: axum::http::Request<Body>,
 ) -> Response {
-    if let Some(ct) = headers.get(CONTENT_TYPE) {
+    if let Some(ct) = request.headers().get(CONTENT_TYPE) {
         if let Ok(ct_str) = ct.to_str() {
             if !ct_str
                 .split(';')
@@ -54,12 +59,28 @@ pub async fn handle_post(
         }
     }
 
+    // The body is read here, to the length a request may have and no
+    // further: taken whole by an extractor, it would be buffered up to the
+    // framework's own limit (2 MiB) before its length was looked at.
     let max = state.responder.config.server.max_request;
-    if body.len() > max {
-        debug!(size = body.len(), max, "POST body too large");
-        crate::obs::record_request("unknown", "post", "malformed");
-        return ocsp_error_response(MALFORMED_REQUEST);
-    }
+    let body = match tokio::time::timeout(
+        REQUEST_BODY_TIMEOUT,
+        axum::body::to_bytes(request.into_body(), max),
+    )
+    .await
+    {
+        Ok(Ok(body)) => body,
+        Ok(Err(e)) => {
+            debug!(error = %e, max, "POST body too large, or not read");
+            crate::obs::record_request("unknown", "post", "malformed");
+            return ocsp_error_response(MALFORMED_REQUEST);
+        }
+        Err(_) => {
+            debug!("POST body did not arrive in time");
+            crate::obs::record_request("unknown", "post", "malformed");
+            return ocsp_error_response(MALFORMED_REQUEST);
+        }
+    };
 
     process_request(&state, &body, "post").await
 }

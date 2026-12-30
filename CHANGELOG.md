@@ -305,6 +305,16 @@ These are findings of a review of 0.4.0's audit file.
   `a_paced_event_is_recorded_once_an_interval_with_the_count_between`
   (`crates/hoike-core/src/audit_log.rs`).
 
+- **A POST body is read only as far as a request may be long, and only for
+  10 seconds.** `server.max_request` (8192) was compared with a body after
+  all of it had been taken into memory, up to the HTTP framework's own limit
+  of 2 MiB, and nothing bounded how long a client could take to send it: a
+  client of the OCSP listener could park 2 MiB per connection for as long as
+  it kept the connection. The body is now read to `max_request` and refused
+  at that point, and a body that has not arrived in 10 seconds is given up
+  on; both are answered `malformedRequest` as an over-long request was
+  before. Tests: `crates/hoike-server/tests/request_limits.rs`.
+
 ### Fixed
 
 - **A failed audit write no longer takes the next record with it.** A write

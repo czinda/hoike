@@ -592,6 +592,10 @@ pub struct ServerConfig {
     pub mode: ServerMode,
     #[serde(default = "default_listen")]
     pub listen: String,
+    /// The most octets of a request that are read: of a POST body as it
+    /// arrives, and of a GET path once decoded. A longer request is answered
+    /// `malformedRequest`. (A request over 8192 octets is refused whatever
+    /// this says: `request::MAX_REQUEST_SIZE`.)
     #[serde(default = "default_max_request")]
     pub max_request: usize,
     /// Handling of a request with more than one `CertID`: `"first"` (default)
