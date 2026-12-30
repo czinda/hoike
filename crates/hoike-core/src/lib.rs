@@ -24,5 +24,5 @@ pub use router::{
     ResponderState, ScopeDetail,
 };
 pub use served::{HttpDate, ServedStatus};
-pub use state::StateStore;
+pub use state::{ChainSkip, StateStore, chain_skips};
 pub use storage::{StateDirectoryLock, WRITER_LOCK_FILE};

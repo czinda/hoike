@@ -147,6 +147,11 @@ mod imp {
             "Bundle load/reload failures, by CA and reason"
         );
         describe_counter!(
+            "hoike_bundle_chain_skipped_total",
+            "Chained generations admitted without a check of their predecessor, \
+             being more than one epoch ahead of the generation held, by producer"
+        );
+        describe_counter!(
             "hoike_bundle_pull_total",
             "Attempts to fetch and install a generation another node announced, by CA \
              and result (installed|rejected|error|refused_url|too_large|fork)"
@@ -592,6 +597,19 @@ mod imp {
     /// Called on each `/metrics` scrape (collect-on-scrape), so the age and
     /// next-update figures are computed against the scrape-time clock.
     pub fn update_bundle_gauges(scopes: &[ScopeDetail], now: u64) {
+        // Counted where the generation is admitted (hoike-core, on every
+        // path: import, pull, push, poll, startup) and carried over here; at
+        // zero for every producer served, so a first skip is an increase.
+        let skips = hoike_core::chain_skips();
+        for producer in scopes
+            .iter()
+            .map(|s| &s.producer_id)
+            .chain(skips.keys())
+            .collect::<std::collections::BTreeSet<_>>()
+        {
+            metrics::counter!("hoike_bundle_chain_skipped_total", "producer" => producer.clone())
+                .absolute(skips.get(producer).copied().unwrap_or(0));
+        }
         for s in scopes {
             let labels = [
                 ("ca", s.ca_label.clone()),

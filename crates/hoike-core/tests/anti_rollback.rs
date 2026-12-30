@@ -357,3 +357,44 @@ fn a_delta_is_never_admitted_past_a_gap() {
     let err = store.check_continuity(&far).unwrap_err();
     assert!(format!("{err}").contains("fork"), "{err}");
 }
+
+/// A chained full generation admitted across a gap was not checked against
+/// its predecessor: nothing this reader holds can say whether it descends
+/// from the generation held. That is admitted, and counted, so that it can
+/// be told from a reader that follows every generation.
+#[test]
+fn a_generation_admitted_across_a_gap_is_counted() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.json");
+    let producer = "skip-counting-signer";
+    let (g1, _) = make_bundle(producer, 1, None);
+    let (g2, _) = make_bundle(producer, 2, Some(ahu::manifest_digest(&g1.manifest_bytes)));
+    let (g3, _) = make_bundle(producer, 3, Some(ahu::manifest_digest(&g2.manifest_bytes)));
+    let (g4, _) = make_bundle(producer, 4, Some(ahu::manifest_digest(&g3.manifest_bytes)));
+    let (unchained_9, _) = make_bundle(producer, 9, None);
+    let counted = || {
+        hoike_core::chain_skips()
+            .get(producer)
+            .copied()
+            .unwrap_or(0)
+    };
+
+    let mut store = StateStore::initialize(&path).unwrap();
+    store.advance_from_bundle(&g1).unwrap();
+    assert!(store.skipped_generations(&g2).is_empty(), "the successor");
+    let skipped = store.skipped_generations(&g3);
+    assert_eq!(skipped.len(), 1);
+    assert_eq!((skipped[0].held_epoch, skipped[0].epoch), (1, 3));
+    assert_eq!(counted(), 0, "looking is not admitting");
+
+    store.advance_from_bundle(&g3).unwrap();
+    assert_eq!(counted(), 1);
+    // The same generation again, and its successor: no gap.
+    store.advance_from_bundle(&g3).unwrap();
+    store.advance_from_bundle(&g4).unwrap();
+    assert_eq!(counted(), 1);
+    // A bundle that names no predecessor claims no chain to skip in.
+    assert!(store.skipped_generations(&unchained_9).is_empty());
+    store.advance_from_bundle(&unchained_9).unwrap();
+    assert_eq!(counted(), 1);
+}

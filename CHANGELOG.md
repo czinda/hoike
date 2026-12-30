@@ -22,6 +22,20 @@ for what is built versus what is qualified.
   `crates/hoike-sign/tests/pkcs11_softhsm.rs`, `pkcs11_kryoptic.rs`
   (ML-DSA-65).
 
+- **A chained generation admitted across a gap is reported.** With
+  `chain_generations`, a full bundle more than one epoch ahead of the one a
+  node holds names a predecessor the node never saw and is admitted on its
+  epoch and seal; its descent from the generation held is not checked. That
+  was silent, so an edge that is always a generation or more behind — for
+  which the chain detects little — looked like one that follows every
+  generation. Each such admission now logs `bundle_chain_skipped` on the
+  `audit` target and counts in `hoike_bundle_chain_skipped_total{producer}`.
+  What is admitted has not changed. Tests:
+  `a_generation_admitted_across_a_gap_is_counted`
+  (`crates/hoike-core/tests/anti_rollback.rs`),
+  `an_installation_across_a_gap_is_counted_once`
+  (`crates/hoike-core/tests/installation.rs`).
+
 ### Security
 
 These are findings of a review of 0.4.0's bundle transport and fleet
@@ -211,21 +225,6 @@ incremental signing and chained admission.
   Test: `a_delta_in_the_directory_is_not_chosen_as_the_bundle`
   (`crates/hoike-core/tests/bundle_selection.rs`).
 
-### Fixed
-
-- **A delta file is looked at again when it may have become useful.** The
-  directory poll remembered a `<label>.delta.ahu` by size and time before it
-  knew what came of it. A delta copied to a node ahead of the generation it
-  applies to was `other_base` then and never read again, though the base
-  arrived a poll later; and one whose installation failed on a full state
-  directory was not retried. The poll now remembers a file together with
-  the generation the node held, and does not remember a failure to read the
-  file or write state. Tests:
-  `a_delta_that_came_before_its_base_is_applied_when_the_base_arrives`
-  (`crates/hoike-core/tests/installation.rs`),
-  `a_delta_file_is_tried_again_after_a_failure_that_was_not_its_own`
-  (`crates/hoike-core/src/install.rs`).
-
 - **A revocation is not missed by the urgent pass because of when it
   happened.** With `urgent_revocation` on, the signer compares the source
   with the revocations it takes as dealt with. That set was read from the
@@ -242,6 +241,21 @@ incremental signing and chained admission.
   (`crates/hoike-cli/src/main.rs`),
   `a_generation_says_which_revocations_it_holds`
   (`crates/hoike-sign/tests/incremental_signing.rs`).
+
+### Fixed
+
+- **A delta file is looked at again when it may have become useful.** The
+  directory poll remembered a `<label>.delta.ahu` by size and time before it
+  knew what came of it. A delta copied to a node ahead of the generation it
+  applies to was `other_base` then and never read again, though the base
+  arrived a poll later; and one whose installation failed on a full state
+  directory was not retried. The poll now remembers a file together with
+  the generation the node held, and does not remember a failure to read the
+  file or write state. Tests:
+  `a_delta_that_came_before_its_base_is_applied_when_the_base_arrives`
+  (`crates/hoike-core/tests/installation.rs`),
+  `a_delta_file_is_tried_again_after_a_failure_that_was_not_its_own`
+  (`crates/hoike-core/src/install.rs`).
 
 - **An urgent delta pass does not mix signature algorithms in one
   generation.** After `sig_alg` was changed on the same key and responder

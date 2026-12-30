@@ -790,6 +790,17 @@ predecessor — the signature of two signers — in addition to the same-epoch
 check it always made. A full generation further ahead is admitted on its epoch
 and seal: an edge that missed a pass is not locked out.
 
+That admission is not a check of descent: nothing the edge holds says whether
+a generation two or more epochs ahead was built, some generations back, on
+the one it holds. Each one is logged as `bundle_chain_skipped` on the `audit`
+target (producer, `held_epoch`, `epoch`, the number `skipped`) and counted in
+`hoike_bundle_chain_skipped_total{producer}`. An edge that receives every
+generation never counts one; a steady rate means the edge is fed less often
+than the signer signs — a pull or poll interval longer than the shortest
+interval between passes, urgent ones included — and for that edge the chain
+detects a second signer only when it happens to receive the generation
+directly after the one it holds.
+
 **Upgrade every edge before switching this on.** Readers from 0.3.2 and
 earlier apply the link strictly: after one missed generation they refuse
 every later chained one with `reason="fork"`, and stay that way until their
@@ -976,6 +987,7 @@ The `audit` tracing target is always compiled in, feature flags or not, and
 carries the operationally significant events: `bundle_admission`,
 `bundle_load_failed`, `bundle_install`, `bundle_install_committed`,
 `bundle_install_publication_warning`, `bundle_served_from_snapshot`,
+`bundle_chain_skipped`,
 `signer_generation`,
 `signer_generation_failed`, `signer_standby`, `signer_activated`,
 `foreign_signer_seen`, `signer_stalled`, `bundle_pull_started`,
