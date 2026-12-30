@@ -359,7 +359,7 @@ exercised by these tests.
   `forwarded` only when the upstream's answer was relayed. Dashboards that
   read `forwarded` as "requests sent upstream" should read
   `hoike_nonce_requests_total{outcome="forwarded"}` instead.
-- `GET /api/admin/status` reports `configured_completeness` next to
+- `GET /api/admin/bundles` reports `configured_completeness` next to
   `completeness` for each bundle; `completeness` is now the value in force.
 - **The request path does less for each request**
   ([#31](https://github.com/czinda/hoike/issues/31)). For a stored response
@@ -575,6 +575,9 @@ source.
   failed to load.** The changelog, timestamp and full-poll feeds now page
   their searches. The syncrepl feed cannot; it stops with an error naming
   `nsSizeLimit`.
+- **`serialno` was read with its length prefix.** Dogtag writes it with a
+  two-digit length in front. It is only a fallback for a record whose `cn`
+  is not a serial; the prefix is now stripped.
 
 ### Security
 

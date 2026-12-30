@@ -4,8 +4,8 @@
 
 | Version | Supported |
 |---------|-----------|
-| 0.2.x   | Yes       |
-| 0.1.x   | No — upgrade; 0.1 bundles and sync cookies are read by 0.2 with a full refresh |
+| 0.4.x   | Yes       |
+| 0.3.x and earlier | No — upgrade. 0.3.0 to 0.3.2 let a client grow a node's memory through a metric label, fixed in 0.4.0; `CHANGELOG.md` and runbook §9 give the upgrade steps |
 
 ## Reporting a vulnerability
 

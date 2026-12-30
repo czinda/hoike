@@ -50,7 +50,7 @@ requiring HSM access on every serving node. hoike separates signing from serving
 | RFC 5280 | AIA, responder certificate profile |
 | RFC 5652 | CMS SignedData (bundle seal) |
 
-Validated by a 20-check conformance test suite in `crates/hoike-server/tests/conformance.rs`.
+Validated by a 27-test conformance suite in `crates/hoike-server/tests/conformance.rs`.
 What OpenSSL, NSS, Go, Java and Python clients make of a running server is in
 [`docs/interop-matrix.md`](docs/interop-matrix.md).
 
