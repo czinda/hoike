@@ -911,6 +911,71 @@ async fn a_peer_that_lies_about_a_host_does_not_stop_pulls_from_it() {
     wait_for_epoch(&edge, 3).await;
 }
 
+/// A publishing node whose transfer slots are taken answers 503 with
+/// `Retry-After`. That is a peer to ask again, not a peer that failed.
+#[tokio::test]
+async fn a_busy_peer_is_asked_again_and_not_backed_off() {
+    let maker = Maker::new();
+    let first = maker.bundle(1);
+    let second = maker.bundle(2);
+    let third = maker.bundle(3);
+
+    // 503 to the first request and to the third and fourth; the bundle
+    // asked for otherwise.
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counter = hits.clone();
+    let bodies = [second.clone(), third.clone()];
+    let app = axum::Router::new().fallback(move |uri: axum::http::Uri| {
+        let n = counter.fetch_add(1, Ordering::SeqCst);
+        let body = bodies
+            .iter()
+            .find(|b| uri.path().ends_with(&hex::encode(digest_of(b))))
+            .cloned();
+        async move {
+            use axum::response::IntoResponse;
+            match body {
+                Some(body) if !matches!(n, 0 | 2 | 3) => body.into_response(),
+                _ => (
+                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                    [("retry-after", "1")],
+                )
+                    .into_response(),
+            }
+        }
+    });
+    let host = serve(app).await;
+    let edge = Node::new(
+        &maker,
+        &first,
+        Opts {
+            allowed: std::slice::from_ref(&host),
+            ..Opts::default()
+        },
+    );
+    let handle = pull::spawn(edge.state.clone(), edge.settings());
+
+    // Busy, then served: installed from one announcement.
+    handle.notify(&announcement(&offer_for(
+        &second,
+        by_digest(&host, &digest_of(&second)),
+    )));
+    wait_for_epoch(&edge, 2).await;
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+    // Busy twice: given up for now — and the next announcement is fetched
+    // at once, where a failed host would be left alone for 30 seconds.
+    let offer = offer_for(&third, by_digest(&host, &digest_of(&third)));
+    handle.notify(&announcement(&offer));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while hits.load(Ordering::SeqCst) < 4 {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(edge.epoch(), 2);
+    handle.notify(&announcement(&offer));
+    wait_for_epoch(&edge, 3).await;
+}
+
 #[tokio::test]
 async fn an_urgent_revocation_pulls_what_was_announced_without_waiting() {
     let maker = Maker::new();

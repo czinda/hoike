@@ -45,6 +45,8 @@ const TRANSFER_DEADLINE: Duration = Duration::from_secs(300);
 const TRANSFER_CHUNK: usize = 64 * 1024;
 
 static TRANSFERS: Semaphore = Semaphore::const_new(MAX_CONCURRENT_TRANSFERS);
+/// Searches of the delta files in progress at once.
+static DELTA_LOOKUPS: Semaphore = Semaphore::const_new(2);
 
 /// A response body that keeps its transfer slot for as long as it keeps its
 /// bytes.
@@ -242,45 +244,52 @@ pub fn delta_url_for(announced_url: &str, held: &[u8; 32]) -> Option<String> {
 /// keeps the delta it used. Anything else is 404, and the caller fetches the
 /// full bundle.
 pub async fn delta(State(state): State<AppState>, Path(digest): Path<String>) -> Response {
-    if digest.len() != 64 {
-        return plain(StatusCode::NOT_FOUND, "not_found", "not found\n");
-    }
-    let Ok(permit) = TRANSFERS.try_acquire() else {
+    let busy = || {
         crate::obs::record_bundle_publish("busy");
-        return (
+        (
             StatusCode::SERVICE_UNAVAILABLE,
             [(header::RETRY_AFTER, "5")],
             "too many bundle transfers in progress\n",
         )
-            .into_response();
+            .into_response()
     };
-    let config = state.admin.config.clone();
-    let Some(target) = hex::decode(&digest)
-        .ok()
+    let Some(target) = (digest.len() == 64)
+        .then(|| hex::decode(&digest).ok())
+        .flatten()
         .and_then(|d| <[u8; 32]>::try_from(d.as_slice()).ok())
     else {
         return plain(StatusCode::NOT_FOUND, "not_found", "not found\n");
     };
+    // Finding out whether this node holds the delta means reading the delta
+    // files, for any 64 hex digits a client cares to send. That is bounded
+    // on its own, and takes no transfer slot: asking for deltas that do not
+    // exist must not be a way to have the bundle route answer 503.
+    let Ok(lookup) = DELTA_LOOKUPS.try_acquire() else {
+        return busy();
+    };
+    let config = state.admin.config.clone();
     let found = tokio::task::spawn_blocking(move || held_delta(&config, &target))
         .await
         .ok()
         .flatten()
         .map(|(_, bytes)| bytes);
-    match found {
-        Some(bytes) => {
-            crate::obs::record_bundle_publish("delta");
-            (
-                StatusCode::OK,
-                [
-                    (header::CONTENT_TYPE, MEDIA_TYPE),
-                    (header::CACHE_CONTROL, "public, max-age=86400, immutable"),
-                ],
-                Transfer::body(Bytes::from(bytes), permit),
-            )
-                .into_response()
-        }
-        None => plain(StatusCode::NOT_FOUND, "not_found", "not found\n"),
-    }
+    drop(lookup);
+    let Some(bytes) = found else {
+        return plain(StatusCode::NOT_FOUND, "not_found", "not found\n");
+    };
+    let Ok(permit) = TRANSFERS.try_acquire() else {
+        return busy();
+    };
+    crate::obs::record_bundle_publish("delta");
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, MEDIA_TYPE),
+            (header::CACHE_CONTROL, "public, max-age=86400, immutable"),
+        ],
+        Transfer::body(Bytes::from(bytes), permit),
+    )
+        .into_response()
 }
 
 /// `bytes=a-b`, `bytes=a-` or `bytes=-n` over a body of `len` bytes, as an

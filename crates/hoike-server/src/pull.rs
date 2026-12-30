@@ -33,6 +33,10 @@ use crate::state::AppState;
 const BACKOFF_BASE: Duration = Duration::from_secs(30);
 const BACKOFF_MAX: Duration = Duration::from_secs(600);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long to wait before the one retry of a fetch a peer answered 503,
+/// when it names no `Retry-After`, and the longest it may ask for.
+const BUSY_RETRY_DEFAULT: Duration = Duration::from_secs(5);
+const BUSY_RETRY_MAX: Duration = Duration::from_secs(10);
 
 /// One entry of `gossip.pull.allowed_hosts`, as the URL parser would write
 /// it: the host in lower case (an internationalised name in its ASCII form,
@@ -245,6 +249,17 @@ impl PullSettings {
             .send()
             .await
             .map_err(|e| PullError::Transfer(e.to_string()))?;
+        if response.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE {
+            // What the bundle route answers when its transfer slots are
+            // taken. The peer is there and has the bundle.
+            let wait = response
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .map_or(BUSY_RETRY_DEFAULT, Duration::from_secs);
+            return Err(PullError::Busy(wait.min(BUSY_RETRY_MAX)));
+        }
         if response.status() != reqwest::StatusCode::OK {
             return Err(PullError::Transfer(format!(
                 "the peer answered {}",
@@ -284,6 +299,9 @@ pub enum PullError {
     /// The bytes are not the generation that was announced, or admission
     /// refused them.
     Rejected(String),
+    /// The peer answered 503: its transfer slots are taken. Worth one more
+    /// try after this long, and not a failure of the peer.
+    Busy(Duration),
     /// This node is an active signer, or stopped being a standby meanwhile.
     NotAPuller,
 }
@@ -297,6 +315,7 @@ impl PullError {
             PullError::TooLarge(_) => "too_large",
             PullError::Rejected(_) => "rejected",
             PullError::NotAPuller => "error",
+            PullError::Busy(_) => "error",
         }
     }
 }
@@ -314,6 +333,7 @@ impl std::fmt::Display for PullError {
             }
             PullError::Rejected(why) => write!(f, "rejected: {why}"),
             PullError::NotAPuller => f.write_str("this node signs its own generations"),
+            PullError::Busy(_) => f.write_str("transfer failed: the peer answered 503, twice"),
         }
     }
 }
@@ -746,7 +766,12 @@ impl Puller {
             return false;
         }
         let started = Instant::now();
-        match pull_offer(&self.state, &self.settings, &label, offer).await {
+        let mut result = pull_offer(&self.state, &self.settings, &label, offer).await;
+        if let Err(PullError::Busy(wait)) = result {
+            tokio::time::sleep(wait).await;
+            result = pull_offer(&self.state, &self.settings, &label, offer).await;
+        }
+        match result {
             Ok(bytes) => {
                 self.backoff.succeeded(&offer.origin_node, &host);
                 let seconds = started.elapsed().as_secs_f64();
@@ -768,9 +793,16 @@ impl Puller {
             }
             Err(PullError::NotAPuller) => false,
             Err(error) => {
-                let wait = self
-                    .backoff
-                    .failed(&offer.origin_node, &host, Instant::now());
+                // A peer that is busy has not failed. Anybody can keep the
+                // slots of a publishing node taken, and a back-off here
+                // would turn that into this node not asking for minutes;
+                // the next announcement or catch-up pass asks again.
+                let wait = if matches!(error, PullError::Busy(_)) {
+                    Duration::ZERO
+                } else {
+                    self.backoff
+                        .failed(&offer.origin_node, &host, Instant::now())
+                };
                 crate::obs::record_bundle_pull(
                     &label,
                     error.result(),

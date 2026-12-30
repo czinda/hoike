@@ -117,6 +117,19 @@ client of the OCSP listener, to stop a node doing its work.
   entry that is not a host or host:port; the node still starts. Test:
   `an_allowed_host_matches_however_it_is_written` (`pull.rs`).
 
+- **A busy publishing node is asked again, not backed off; asking for deltas
+  takes no transfer slot.** `GET /.well-known/ahu/delta/<hex>` took one of
+  the 8 transfer slots and read every delta file before finding that it held
+  no such delta, so a client asking for invented digests could keep the
+  slots taken; other nodes then got 503 for the bundle itself, counted it as
+  a failed host, and stopped asking for 30 seconds to 10 minutes. The delta
+  search now has its own limit of two and takes a transfer slot only to
+  send a delta it found. A puller that is answered 503 waits for
+  `Retry-After` (at most 10 seconds), tries once more, and if the peer is
+  still busy records `result="error"` with `backoff_secs=0`: the next
+  announcement or catch-up pass asks again. Test:
+  `a_busy_peer_is_asked_again_and_not_backed_off`.
+
 ## [0.4.0] — 2026-12-28
 
 Running more than one signer, moving only what changed, and seeing what a
