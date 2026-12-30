@@ -295,7 +295,7 @@ async fn metrics_handler(State(state): State<AppState>) -> Response {
             .collect();
         obs::update_signer_state(ctx.control.state_name(), &cas);
         if let Some(lease) = ctx.control.lease() {
-            obs::update_signer_lease(lease.holds());
+            obs::update_signer_lease(lease.holds(), lease.unpublished_epochs());
         }
     }
 

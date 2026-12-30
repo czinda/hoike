@@ -815,9 +815,26 @@ to the database; `--online` adds the rows. `GET /api/admin/signer` has a
 `lease` object: `held`, this node's `holder` name, `store_error` when the
 last renewal failed, and each CA's row. Metrics:
 `hoike_signer_lease_held` (0/1), `hoike_signer_lease_renew_failures_total`,
+`hoike_signer_lease_unpublished_epochs_total`,
 and `hoike_signer_state{state="no_lease"}`. Audit events:
 `signer_lease_acquired`, `signer_lease_lost`, `signer_lease_unavailable`,
-`signer_lease_released`, `signer_lease_discarded`.
+`signer_lease_released`, `signer_lease_discarded`,
+`signer_generation_discarded`, `signer_lease_first_generation`.
+
+**Epochs that are used and not published.** The database hands out an epoch
+before a pass signs. A pass that then fails, or is discarded, leaves that
+number unused: the next generation skips it. That is harmless one at a time,
+and edges accept a jump of up to 10,000. A signer that fails every pass for
+long enough — an HSM that is down, a source that is down — uses that
+distance up while the fleet stays on its last generation, and the first
+generation it does publish is then refused everywhere as an implausible
+jump. `hoike_signer_lease_unpublished_epochs_total` counts them per signer
+(it lags by one pass and restarts at zero with the process). No alert rule
+ships for it yet; a starting point is
+`increase(hoike_signer_lease_unpublished_epochs_total[6h]) > 50`, and
+`HoikeSignerPassFailing` already fires on the failing passes
+themselves. Compare the row's `epoch` and `confirmed` in `hoike check
+--online` for how far apart they are.
 
 **What it does not do.** It does not stop a host you have lost control of
 from *serving*, and it does not protect against two signers pointed at

@@ -35,6 +35,14 @@ for what is built versus what is qualified.
   (`crates/hoike-core/tests/anti_rollback.rs`),
   `an_installation_across_a_gap_is_counted_once`
   (`crates/hoike-core/tests/installation.rs`).
+- **`hoike_signer_lease_unpublished_epochs_total`.** Under a lease the
+  database hands out the epoch before a pass signs, so a pass that fails or
+  is discarded leaves a gap in the numbering. A signer failing every pass
+  for long enough can use up the jump an edge accepts (10,000) while the
+  fleet waits. The counter makes that visible per signer; the runbook has a
+  starting expression for an alert. No rule ships yet, and the lease's
+  numbering is unchanged. Test: `epochs_issued_and_never_cleared_are_counted`
+  (`crates/hoike-core/src/lease.rs`).
 
 ### Security
 

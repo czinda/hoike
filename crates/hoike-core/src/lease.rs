@@ -351,6 +351,10 @@ pub struct LeaseKeeper {
     lost_unreported: std::sync::atomic::AtomicBool,
     /// Why the store could not be asked, the last time it could not.
     trouble: Mutex<Option<String>>,
+    /// Scopes with an epoch issued to this node and not cleared since.
+    pending: Mutex<BTreeSet<String>>,
+    /// See [`unpublished_epochs`](Self::unpublished_epochs).
+    unpublished: std::sync::atomic::AtomicU64,
 }
 
 impl LeaseKeeper {
@@ -378,6 +382,8 @@ impl LeaseKeeper {
             held: Mutex::new(None),
             lost_unreported: std::sync::atomic::AtomicBool::new(false),
             trouble: Mutex::new(None),
+            pending: Mutex::new(BTreeSet::new()),
+            unpublished: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -536,7 +542,15 @@ impl LeaseKeeper {
     pub fn issue(&self, scope: &str, floor: u64) -> Result<Issued, LeaseRefusal> {
         let term = self.term(scope).ok_or(LeaseRefusal::NotHeld)?;
         match self.store.issue(scope, &self.holder, term, floor) {
-            Ok(Some(issued)) => Ok(issued),
+            Ok(Some(issued)) => {
+                let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+                if !pending.insert(scope.to_owned()) {
+                    // The epoch before this one was never cleared.
+                    self.unpublished
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                Ok(issued)
+            }
             Ok(None) => {
                 self.lost_now();
                 Err(LeaseRefusal::Lost)
@@ -551,6 +565,10 @@ impl LeaseKeeper {
         let term = self.term(scope).ok_or(LeaseRefusal::NotHeld)?;
         match self.store.confirm(scope, &self.holder, term, epoch, digest) {
             Ok(true) => {
+                self.pending
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(scope);
                 if let Some(held) = self.lock().as_mut() {
                     held.fresh.remove(scope);
                     held.cleared.insert(scope.to_owned(), (*digest, epoch));
@@ -563,6 +581,17 @@ impl LeaseKeeper {
             }
             Err(e) => Err(LeaseRefusal::Unavailable(e.0)),
         }
+    }
+
+    /// How many epochs this node was issued and then asked for the next
+    /// one without having the first cleared: passes that signed, or began
+    /// to, and published nothing. Each is a gap in the CA's numbering. One
+    /// now and then is a pass that failed; a steady rate is a signer that
+    /// cannot publish, using up the distance an edge lets an epoch jump
+    /// (`MAX_EPOCH_JUMP`) while the fleet stays on its last generation.
+    /// Since this process started.
+    pub fn unpublished_epochs(&self) -> u64 {
+        self.unpublished.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// The store refused a pass: the lease is gone, and the next renewal
@@ -828,6 +857,27 @@ mod tests {
         assert!(a.release());
         assert_eq!(a.last_error(), None);
         assert!(!store.peek(SCOPE).unwrap().unwrap().live);
+    }
+
+    /// Epochs taken and not published are counted, for an alert: nothing
+    /// else shows a signer that signs and discards pass after pass.
+    #[test]
+    fn epochs_issued_and_never_cleared_are_counted() {
+        let clock = Hand::default();
+        let store = MemoryLease::new(clock.clock());
+        let a = keeper(&store, "a", &clock);
+        a.tick();
+        let first = a.issue(SCOPE, 0).unwrap();
+        a.confirm(SCOPE, first.epoch, &[1; 32]).unwrap();
+        a.issue(SCOPE, 0).unwrap();
+        assert_eq!(a.unpublished_epochs(), 0, "a pass in progress is not a gap");
+        a.issue(SCOPE, 0).unwrap();
+        a.issue(SCOPE, 0).unwrap();
+        assert_eq!(a.unpublished_epochs(), 2);
+        let last = a.issue(SCOPE, 0).unwrap();
+        a.confirm(SCOPE, last.epoch, &[2; 32]).unwrap();
+        a.issue(SCOPE, 0).unwrap();
+        assert_eq!(a.unpublished_epochs(), 3);
     }
 
     #[test]

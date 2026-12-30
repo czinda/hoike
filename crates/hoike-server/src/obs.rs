@@ -203,6 +203,11 @@ mod imp {
             "hoike_signer_lease_renew_failures_total",
             "Rounds in which the lease store could not be reached"
         );
+        describe_counter!(
+            "hoike_signer_lease_unpublished_epochs_total",
+            "Epochs this node was issued under the lease and did not publish \
+             (a pass that failed or was discarded); each is a gap in the numbering"
+        );
         describe_gauge!(
             "hoike_signer_state",
             "1 for the state this signer is in (active|standby|stalled|no_lease), 0 for the others"
@@ -325,9 +330,11 @@ mod imp {
 
     /// Export whether this node holds the signer lease. Called on each
     /// scrape, for a node with `[signer.lease]`.
-    pub fn update_signer_lease(held: bool) {
+    pub fn update_signer_lease(held: bool, unpublished_epochs: u64) {
         metrics::gauge!("hoike_signer_lease_held").set(if held { 1.0 } else { 0.0 });
         metrics::counter!("hoike_signer_lease_renew_failures_total").increment(0);
+        metrics::counter!("hoike_signer_lease_unpublished_epochs_total")
+            .absolute(unpublished_epochs);
     }
 
     pub fn record_foreign_signer(ca: &str) {
@@ -653,7 +660,7 @@ mod imp {
     #[inline]
     pub fn record_lease_renew_failure() {}
     #[inline]
-    pub fn update_signer_lease(_held: bool) {}
+    pub fn update_signer_lease(_held: bool, _unpublished_epochs: u64) {}
     #[inline]
     pub fn record_foreign_signer(_ca: &str) {}
     #[inline]
