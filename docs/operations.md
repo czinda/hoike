@@ -519,7 +519,13 @@ Things to know before turning it on:
   for failover without a delivery job.
 - **Memory.** One download at a time, held in memory: budget
   `max_bundle_bytes` on top of the serving footprint, and the same per
-  concurrent transfer (at most 8) on a node that publishes.
+  concurrent transfer (at most 8) on a node that publishes. A transfer keeps
+  its slot until the client has taken the whole body or five minutes have
+  passed, whichever is first; a ninth request meanwhile is answered 503 with
+  `Retry-After` (`hoike_bundle_publish_total{result="busy"}`). The route is
+  unauthenticated, so eight clients that do not read can hold every slot for
+  those five minutes: keep it off an untrusted network, or put a proxy with
+  per-client limits in front of it.
 
 `hoike check` prints `Publish:` and `Pull:` lines for the effective posture.
 Watch `hoike_bundle_pull_total{result}`; the audit events

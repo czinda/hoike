@@ -15,10 +15,14 @@
 //! bundles are large, and this is the one place the OCSP listener sends
 //! megabytes in answer to a short request.
 
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::body::{Body, Bytes};
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, SemaphorePermit};
 
 use crate::state::AppState;
 
@@ -26,10 +30,119 @@ use crate::state::AppState;
 pub const WELL_KNOWN_PREFIX: &str = "/.well-known/ahu";
 /// Media type of an ahu bundle.
 pub const MEDIA_TYPE: &str = "application/vnd.hoike.ahu";
-/// Transfers in flight at once. Each holds a whole bundle in memory.
+/// Transfers in flight at once. Each holds a whole bundle in memory, from
+/// the read of the file until the last of it has been handed to the
+/// connection — or until [`TRANSFER_DEADLINE`], whichever is first.
 const MAX_CONCURRENT_TRANSFERS: usize = 8;
+/// How long one transfer may take. A client that has not taken the whole
+/// body by then loses the rest: the memory and the transfer slot are given
+/// back and the connection is closed. The puller's own default for a whole
+/// transfer is two minutes (`gossip.pull.timeout_secs`).
+const TRANSFER_DEADLINE: Duration = Duration::from_secs(300);
+/// The body is handed to the connection in pieces of this size, so that what
+/// a slow client has not read yet stays here, where the deadline can free
+/// it, and not in the connection's write buffer.
+const TRANSFER_CHUNK: usize = 64 * 1024;
 
 static TRANSFERS: Semaphore = Semaphore::const_new(MAX_CONCURRENT_TRANSFERS);
+
+/// A response body that keeps its transfer slot for as long as it keeps its
+/// bytes.
+///
+/// The slot used to be a local of the handler, given back when the handler
+/// returned — before the connection had written any of the body. The limit
+/// then bounded how many files were being *read* at once, not how many
+/// bundles were in memory: any number of clients could each ask for a bundle
+/// and not read it. Here the bytes and the slot live and die together.
+struct Transfer {
+    held: Arc<Mutex<Held>>,
+    timer: tokio::task::JoinHandle<()>,
+}
+
+enum Held {
+    /// What has not been handed to the connection yet, and the slot.
+    Sending(Bytes, #[allow(dead_code)] SemaphorePermit<'static>),
+    /// All of it was handed over.
+    Sent,
+    /// The deadline passed first; the rest was dropped.
+    Expired,
+}
+
+impl Transfer {
+    fn new(bytes: Bytes, permit: SemaphorePermit<'static>, deadline: Duration) -> Self {
+        let held = Arc::new(Mutex::new(Held::Sending(bytes, permit)));
+        let expired = Arc::downgrade(&held);
+        let timer = tokio::spawn(async move {
+            tokio::time::sleep(deadline).await;
+            // The connection may be stuck writing and never ask again: free
+            // the bundle from here.
+            if let Some(held) = expired.upgrade() {
+                let mut held = held.lock().unwrap_or_else(|e| e.into_inner());
+                if matches!(*held, Held::Sending(..)) {
+                    *held = Held::Expired;
+                }
+            }
+        });
+        Transfer { held, timer }
+    }
+
+    fn body(bytes: Bytes, permit: SemaphorePermit<'static>) -> Body {
+        Body::new(Transfer::new(bytes, permit, TRANSFER_DEADLINE))
+    }
+}
+
+impl Drop for Transfer {
+    fn drop(&mut self) {
+        self.timer.abort();
+    }
+}
+
+impl hyper::body::Body for Transfer {
+    type Data = Bytes;
+    type Error = std::io::Error;
+
+    fn poll_frame(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<hyper::body::Frame<Bytes>, Self::Error>>> {
+        use std::task::Poll;
+        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        match &mut *held {
+            Held::Sending(bytes, _) if !bytes.is_empty() => {
+                let chunk = bytes.split_to(bytes.len().min(TRANSFER_CHUNK));
+                if bytes.is_empty() {
+                    // Nothing left to protect: give the slot back.
+                    *held = Held::Sent;
+                }
+                Poll::Ready(Some(Ok(hyper::body::Frame::data(chunk))))
+            }
+            Held::Sending(..) | Held::Sent => {
+                *held = Held::Sent;
+                Poll::Ready(None)
+            }
+            // An error closes the connection; ending quietly would leave the
+            // client waiting for the rest of its Content-Length.
+            Held::Expired => Poll::Ready(Some(Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "bundle transfer took too long",
+            )))),
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        matches!(
+            *self.held.lock().unwrap_or_else(|e| e.into_inner()),
+            Held::Sent
+        )
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        match &*self.held.lock().unwrap_or_else(|e| e.into_inner()) {
+            Held::Sending(bytes, _) => hyper::body::SizeHint::with_exact(bytes.len() as u64),
+            Held::Sent | Held::Expired => hyper::body::SizeHint::with_exact(0),
+        }
+    }
+}
 
 /// The URL of a bundle on a node whose base URL is `base`.
 pub fn by_digest_url(base: &str, manifest_digest: &[u8; 32]) -> String {
@@ -132,7 +245,7 @@ pub async fn delta(State(state): State<AppState>, Path(digest): Path<String>) ->
     if digest.len() != 64 {
         return plain(StatusCode::NOT_FOUND, "not_found", "not found\n");
     }
-    let Ok(_permit) = TRANSFERS.try_acquire() else {
+    let Ok(permit) = TRANSFERS.try_acquire() else {
         crate::obs::record_bundle_publish("busy");
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -162,7 +275,7 @@ pub async fn delta(State(state): State<AppState>, Path(digest): Path<String>) ->
                     (header::CONTENT_TYPE, MEDIA_TYPE),
                     (header::CACHE_CONTROL, "public, max-age=86400, immutable"),
                 ],
-                bytes,
+                Transfer::body(Bytes::from(bytes), permit),
             )
                 .into_response()
         }
@@ -222,7 +335,7 @@ async fn send(
         return (StatusCode::NOT_MODIFIED, [(header::ETAG, etag)]).into_response();
     }
     // Refuse rather than queue: a puller has other peers and a backoff.
-    let Ok(_permit) = TRANSFERS.try_acquire() else {
+    let Ok(permit) = TRANSFERS.try_acquire() else {
         crate::obs::record_bundle_publish("busy");
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -233,7 +346,7 @@ async fn send(
     };
     let path = bundle.path.clone();
     let bytes = match tokio::task::spawn_blocking(move || std::fs::read(path)).await {
-        Ok(Ok(bytes)) => bytes,
+        Ok(Ok(bytes)) => Bytes::from(bytes),
         _ => return plain(StatusCode::NOT_FOUND, "not_found", "not found\n"),
     };
     let len = bytes.len() as u64;
@@ -254,15 +367,22 @@ async fn send(
     match parse_range(headers, len) {
         None => {
             crate::obs::record_bundle_publish("ok");
-            (StatusCode::OK, out, bytes).into_response()
+            (StatusCode::OK, out, Transfer::body(bytes, permit)).into_response()
         }
         Some(Ok((start, end))) => {
             if let Ok(value) = HeaderValue::from_str(&format!("bytes {start}-{end}/{len}")) {
                 out.insert(header::CONTENT_RANGE, value);
             }
             crate::obs::record_bundle_publish("partial");
-            let body = bytes[start as usize..=end as usize].to_vec();
-            (StatusCode::PARTIAL_CONTENT, out, body).into_response()
+            // A slice of the same allocation: the whole bundle stays in
+            // memory for as long as the part is being sent.
+            let body = bytes.slice(start as usize..=end as usize);
+            (
+                StatusCode::PARTIAL_CONTENT,
+                out,
+                Transfer::body(body, permit),
+            )
+                .into_response()
         }
         Some(Err(())) => {
             if let Ok(value) = HeaderValue::from_str(&format!("bytes */{len}")) {
@@ -299,6 +419,61 @@ mod tests {
         assert_eq!(range("bytes=0-1,4-5", 10), None);
         assert_eq!(range("items=0-1", 10), None);
         assert_eq!(range("bytes=a-b", 10), None);
+    }
+
+    async fn frames(body: &mut Transfer) -> Option<Result<Bytes, std::io::Error>> {
+        std::future::poll_fn(|cx| hyper::body::Body::poll_frame(std::pin::Pin::new(&mut *body), cx))
+            .await
+            .map(|frame| frame.map(|f| f.into_data().unwrap()))
+    }
+
+    /// The slot is the body's: held while any of it is unsent, given back
+    /// with the last piece, on drop, or at the deadline — whichever is first.
+    #[tokio::test]
+    async fn a_transfer_keeps_its_slot_until_the_body_is_sent_or_the_deadline() {
+        let slots: &'static Semaphore = Box::leak(Box::new(Semaphore::new(1)));
+        let payload = Bytes::from(vec![7u8; TRANSFER_CHUNK * 2 + 5]);
+        let long = Duration::from_secs(3600);
+
+        // Sent in pieces; the slot comes back with the last one.
+        let mut body = Transfer::new(payload.clone(), slots.try_acquire().unwrap(), long);
+        assert_eq!(
+            hyper::body::Body::size_hint(&body).exact(),
+            Some(payload.len() as u64)
+        );
+        let first = frames(&mut body).await.unwrap().unwrap();
+        assert_eq!(first.len(), TRANSFER_CHUNK);
+        assert_eq!(slots.available_permits(), 0, "the rest is still held");
+        assert!(slots.try_acquire().is_err());
+        let mut sent = first.len();
+        while let Some(frame) = frames(&mut body).await {
+            sent += frame.unwrap().len();
+        }
+        assert_eq!(sent, payload.len());
+        assert_eq!(slots.available_permits(), 1);
+
+        // A client that goes away.
+        let body = Transfer::new(payload.clone(), slots.try_acquire().unwrap(), long);
+        assert_eq!(slots.available_permits(), 0);
+        drop(body);
+        assert_eq!(slots.available_permits(), 1);
+
+        // A client that stops reading: at the deadline the slot and the
+        // bytes are given back without the body being polled, and the
+        // next poll fails the connection.
+        let mut body = Transfer::new(
+            payload,
+            slots.try_acquire().unwrap(),
+            Duration::from_millis(50),
+        );
+        frames(&mut body).await.unwrap().unwrap();
+        let waited = tokio::time::Instant::now();
+        while slots.available_permits() == 0 {
+            assert!(waited.elapsed() < Duration::from_secs(10));
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let error = frames(&mut body).await.unwrap().unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
     }
 
     #[test]

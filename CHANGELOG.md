@@ -69,6 +69,19 @@ client of the OCSP listener, to stop a node doing its work.
   `only_a_listed_signer_stalls_when_the_other_signers_are_listed`
   (`signer_control.rs`), `signer_block_is_for_signing_nodes_and_stall_needs_gossip`.
 
+- **The bundle route's transfer limit now bounds memory.** With
+  `server.publish_bundles`, each of the 8 transfer slots was given back when
+  the request handler returned — before any of the bundle had been written
+  to the client. Any number of clients could ask for a bundle and not read
+  it, and each unread response was a whole bundle in memory. A slot is now
+  kept until the body has been handed to the connection, the client goes
+  away, or five minutes pass (the rest of the body is then dropped and the
+  connection closed); further requests meanwhile get 503. A range request no
+  longer copies the part it sends. Tests:
+  `an_unread_bundle_keeps_its_transfer_slot`
+  (`crates/hoike-server/tests/bundle_publish_slots.rs`),
+  `a_transfer_keeps_its_slot_until_the_body_is_sent_or_the_deadline`.
+
 ## [0.4.0] — 2026-12-28
 
 Running more than one signer, moving only what changed, and seeing what a
