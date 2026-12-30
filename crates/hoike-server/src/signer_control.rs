@@ -148,7 +148,7 @@ pub struct SignerControl {
     /// `signer.other_signers`: when not empty, the only nodes whose
     /// announcements stall this one.
     other_signers: Vec<String>,
-    inner: Mutex<Inner>,
+    inner: std::sync::Arc<Mutex<Inner>>,
     /// The signer lease, when `[signer.lease]` is configured. Whether it is
     /// held is asked of the keeper each time, never remembered here: a lease
     /// runs out on its own.
@@ -163,10 +163,10 @@ impl SignerControl {
         SignerControl {
             policy: config.on_foreign_signer,
             other_signers: config.other_signers.clone(),
-            inner: Mutex::new(Inner {
+            inner: std::sync::Arc::new(Mutex::new(Inner {
                 standby: config.standby,
                 ..Inner::default()
-            }),
+            })),
             lease: None,
             stall_file: None,
         }
@@ -186,6 +186,22 @@ impl SignerControl {
     pub fn with_lease(mut self, lease: std::sync::Arc<hoike_core::lease::LeaseKeeper>) -> Self {
         self.lease = Some(lease);
         self
+    }
+
+    /// What a pass asks before each CA and before it publishes
+    /// (`hoike_sign::PublishGate`): whether this node has been stalled or
+    /// stood down since the pass began. The lease is not asked here — its
+    /// own confirmation is the answer for that.
+    pub fn publish_gate(&self) -> hoike_sign::PublishGate {
+        let inner = self.inner.clone();
+        std::sync::Arc::new(move || {
+            let inner = inner.lock().unwrap_or_else(|e| e.into_inner());
+            match (&inner.stalled, inner.standby) {
+                (Some(seen), _) => Err(SignerHold::Stalled(seen.clone()).to_string()),
+                (None, true) => Err(SignerHold::Standby.to_string()),
+                (None, false) => Ok(()),
+            }
+        })
     }
 
     pub fn lease(&self) -> Option<&std::sync::Arc<hoike_core::lease::LeaseKeeper>> {
@@ -543,6 +559,19 @@ mod tests {
         // A record the node cannot read is a stall it cannot explain.
         std::fs::write(&path, b"{").unwrap();
         assert!(matches!(node().hold(), Some(SignerHold::Stalled(_))));
+    }
+
+    /// The gate a pass asks follows the stall as it happens.
+    #[test]
+    fn a_pass_under_way_is_told_of_a_stall() {
+        let c = control(false, OnForeignSigner::Stall);
+        let gate = c.publish_gate();
+        assert_eq!(gate(), Ok(()));
+        c.observe(ann("signer-b", "p", 6, &THEIRS), Some((5, OURS)), 0);
+        assert!(gate().unwrap_err().contains("stalled"));
+        c.activate();
+        assert_eq!(gate(), Ok(()));
+        assert!(control(true, OnForeignSigner::Alert).publish_gate()().is_err());
     }
 
     #[test]

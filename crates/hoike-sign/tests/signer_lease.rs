@@ -682,3 +682,85 @@ fn a_store_restored_to_an_older_state() {
     w.edge.take(&sixth).unwrap();
     assert_eq!(w.edge.holds_epoch(), 6);
 }
+
+/// The directory, saying it was read: a pass is in the middle of its work.
+struct Watched {
+    directory: Directory,
+    read: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl RevocationSource for Watched {
+    fn snapshot(&self, ca: &CaIdentity) -> hoike_sign::Result<StatusSnapshot> {
+        self.read.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.directory.snapshot(ca)
+    }
+    fn changes_since(
+        &self,
+        ca: &CaIdentity,
+        since: Epoch,
+    ) -> hoike_sign::Result<Vec<StatusChange>> {
+        self.directory.changes_since(ca, since)
+    }
+    fn supports_streaming(&self) -> bool {
+        false
+    }
+}
+
+/// A hold that lands while a pass is signing — a second signer is seen —
+/// stops that pass too: what it signed is not cleared, written or returned.
+#[test]
+fn a_node_held_in_the_middle_of_a_pass_publishes_nothing() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let mut w = world();
+    w.a.keeper().tick();
+    let first = w.a.sign().unwrap();
+    w.edge.take(&first).unwrap();
+
+    // The node is held from the moment the pass has read its source.
+    let (read, armed) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(true)),
+    );
+    w.a.sources.insert(
+        "test".to_string(),
+        Box::new(Watched {
+            directory: w.directory.clone(),
+            read: read.clone(),
+        }),
+    );
+    let (seen, on) = (read.clone(), armed.clone());
+    w.a.sources.set_publish_gate(Arc::new(move || {
+        if on.load(Ordering::SeqCst) && seen.load(Ordering::SeqCst) {
+            Err("this signer is stalled".to_string())
+        } else {
+            Ok(())
+        }
+    }));
+
+    let held = w.a.sign().unwrap_err();
+    assert!(held.contains("this signer is stalled"), "{held}");
+    assert!(held.contains("not published"), "{held}");
+    assert_eq!(w.a.on_disk().as_deref(), Some(first.bytes.as_slice()));
+    // Nor was the lease asked to clear it: the row still names the first.
+    assert_eq!(w.store.peek(&w.scope).unwrap().unwrap().confirmed_epoch, 1);
+
+    // An urgent pass is a pass.
+    read.store(false, Ordering::SeqCst);
+    let changed = w.directory.revoke(5);
+    let held = w.a.sign_delta(&changed).unwrap_err();
+    assert!(held.contains("this signer is stalled"), "{held}");
+    assert!(!w.a.delta_path().exists());
+    assert_eq!(w.a.on_disk().as_deref(), Some(first.bytes.as_slice()));
+
+    // A node held before the pass does not start on the CA at all.
+    read.store(true, Ordering::SeqCst);
+    let before = w.store.peek(&w.scope).unwrap().unwrap().epoch;
+    assert!(w.a.sign().is_err());
+    assert_eq!(w.store.peek(&w.scope).unwrap().unwrap().epoch, before);
+
+    // The hold ends: the next pass publishes, on from the first.
+    armed.store(false, Ordering::SeqCst);
+    let next = w.a.sign().unwrap();
+    assert_eq!(next.follows, Some(first.digest));
+    w.edge.take(&next).unwrap();
+}

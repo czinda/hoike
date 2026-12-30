@@ -44,7 +44,17 @@ pub struct PersistentSources {
     /// configured. With one, every pass takes its epoch from the lease and
     /// is published only once the lease has cleared it.
     lease: Option<Arc<hoike_core::lease::LeaseKeeper>>,
+    /// Whether this node may still publish: see [`PublishGate`].
+    gate: Option<PublishGate>,
 }
+
+/// Asked by a pass for each CA, before it starts on it and again before the
+/// generation it signed is cleared and written: `Err` says why this node
+/// must not publish now. A node's hold on signing is checked before a pass,
+/// but a pass is long and a hold can land in the middle of one — a second
+/// signer is seen while this one signs. What the pass has in hand is then
+/// dropped, and the CAs it has not reached are not signed.
+pub type PublishGate = Arc<dyn Fn() -> std::result::Result<(), String> + Send + Sync>;
 
 impl PersistentSources {
     /// An empty set (the `HashMap::new` this type used to be).
@@ -76,6 +86,34 @@ impl PersistentSources {
     /// Sign under `lease` from now on.
     pub fn set_lease(&mut self, lease: Arc<hoike_core::lease::LeaseKeeper>) {
         self.lease = Some(lease);
+    }
+
+    /// Ask `gate` before each CA of a pass is signed and before it is
+    /// published.
+    pub fn set_publish_gate(&mut self, gate: PublishGate) {
+        self.gate = Some(gate);
+    }
+
+    /// The gate's answer for a generation of `label`. `signed`: the epoch of
+    /// one that is signed and would now be published.
+    fn may_publish(&self, label: &str, signed: Option<u64>) -> std::result::Result<(), String> {
+        let Some(Err(why)) = self.gate.as_ref().map(|gate| gate()) else {
+            return Ok(());
+        };
+        Err(match signed {
+            None => format!("CA '{label}': not signed: {why}"),
+            Some(epoch) => {
+                tracing::warn!(
+                    target: "audit",
+                    event = "signer_generation_discarded",
+                    ca = %label,
+                    epoch,
+                    reason = %why,
+                    "a signed generation was discarded: this node was held while it was signing"
+                );
+                format!("CA '{label}': epoch {epoch} was signed but not published: {why}")
+            }
+        })
     }
 
     /// The signer lease this node keeps, if it is configured with one.
@@ -1198,9 +1236,11 @@ pub fn sign_and_write_scope_delta(
     let mut fresh_holder: Option<Box<dyn RevocationSource>> = None;
     let source = resolve_source(ca_config, persistent_sources, &mut fresh_holder)?;
     let lease = persistent_sources.lease().map(Arc::as_ref);
+    persistent_sources.may_publish(&ca_config.label, None)?;
     let Some(signed) = sign_ca_scope_delta_under(config, ca_config, source, changed, lease)? else {
         return Ok(None);
     };
+    persistent_sources.may_publish(&signed.scope.label, Some(signed.scope.epoch))?;
     confirm_with_lease(lease, ca_config, &signed.scope)?;
     let path = write_bundle(config, &signed.scope.label, &signed.scope.bytes)?;
     let delta_path = config
@@ -1339,7 +1379,11 @@ pub fn sign_scope(
     let mut fresh_holder: Option<Box<dyn RevocationSource>> = None;
     let source = resolve_source(ca_config, persistent_sources, &mut fresh_holder)?;
     let lease = persistent_sources.lease().map(Arc::as_ref);
+    persistent_sources.may_publish(&ca_config.label, None)?;
     let signed = sign_ca_scope_under(config, ca_config, source, lease)?;
+    // Before the lease is asked: a generation this node will not publish is
+    // not recorded as the one the next follows.
+    persistent_sources.may_publish(&signed.label, Some(signed.epoch))?;
     confirm_with_lease(lease, ca_config, &signed)?;
     Ok(signed)
 }

@@ -62,8 +62,9 @@ pub struct SignerContext {
     pub sources: Mutex<hoike_sign::PersistentSources>,
     /// Whether this node may sign right now. Every signing path reads it
     /// after taking `sources`, and activation changes it under `sources`, so
-    /// activation never lands in the middle of a pass. A stall can: the pass
-    /// already running finishes, the next one does not start.
+    /// activation never lands in the middle of a pass. A stall can, and the
+    /// pass asks again before each CA and before it publishes
+    /// (`SignerControl::publish_gate`): what it has signed is dropped.
     pub control: crate::signer_control::SignerControl,
 }
 
@@ -83,6 +84,8 @@ impl SignerContext {
         if let Some(lease) = sources.lease() {
             control = control.with_lease(lease.clone());
         }
+        let mut sources = sources;
+        sources.set_publish_gate(control.publish_gate());
         SignerContext {
             sources: Mutex::new(sources),
             control,

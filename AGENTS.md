@@ -226,7 +226,10 @@ cargo run --bin hoike -- query --url http://localhost:2560 --serial 0A --issuer-
   `OnForeignSigner`). Runtime state is `hoike_server::signer_control::SignerControl` on
   `SignerContext.control`: every signing path (signer loop, urgent pass, admin
   `sign/*`) takes `ctx.sources` and then checks `control.hold()` — a new signing path
-  must do the same. A standby skips the startup pass and runs
+  must do the same. A hold that lands mid-pass is caught by the `PublishGate` the
+  context puts on its `PersistentSources` (`SignerControl::publish_gate`): `sign_scope`
+  and `sign_and_write_scope_delta` ask it before signing a CA and before confirming and
+  writing — a new publishing path in `orchestrate` must ask it too. A standby skips the startup pass and runs
   `follow_bundles_in_standby` (edge-style reload poll) until
   `POST /api/admin/signer/activate` (Administrator; refuses while
   `behind_the_fleet`, `force` overrides). `hoike_server::weigh_generation_announcement`

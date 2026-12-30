@@ -37,10 +37,10 @@ pub use ml_dsa_bridge::{
     ml_dsa_87_signer, ml_dsa_signature_size,
 };
 pub use orchestrate::{
-    COMBINED_PRODUCER_ID, PersistentSources, SignedDelta, SignedScope, create_persistent_sources,
-    decode_issuer_key, revoked_in_generation, revoked_serials_for_scope, revoked_serials_held,
-    sign_and_write_all, sign_and_write_scope, sign_and_write_scope_delta, sign_ca_scope,
-    sign_ca_scope_delta, write_bundle,
+    COMBINED_PRODUCER_ID, PersistentSources, PublishGate, SignedDelta, SignedScope,
+    create_persistent_sources, decode_issuer_key, revoked_in_generation, revoked_serials_for_scope,
+    revoked_serials_held, sign_and_write_all, sign_and_write_scope, sign_and_write_scope_delta,
+    sign_ca_scope, sign_ca_scope_delta, write_bundle,
 };
 #[cfg(feature = "pkcs11")]
 pub use pkcs11::{

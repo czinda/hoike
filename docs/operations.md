@@ -649,7 +649,10 @@ activates it — across restarts too: the stall is recorded in
 `<state_db>/signer-stalled.json`, a node that starts with that record signs
 nothing at start (`signer_stalled`, `trigger="startup"`), and `hoike sign
 --config` refuses. Activation removes the record. (0.4.0 kept the stall in
-memory, so a restart ended it and the node signed at once.) **List the other signer hosts in `other_signers` whenever you
+memory, so a restart ended it and the node signed at once.) A stall that
+lands while a pass is signing stops that pass as well: the CA it is on is
+signed but not written (`signer_generation_discarded`), and the CAs it has
+not reached are not signed. **List the other signer hosts in `other_signers` whenever you
 use `"stall"`.** Every node announces the generations it holds, edges
 included, and a signer cannot tell from an announcement whether a signer made
 it. With the list empty, an announcement from *any* node that names one of

@@ -566,6 +566,19 @@ These are findings of a review of 0.4.0's audit file.
   `a_holder_accounts_for_what_the_one_counter_numbered`
   (`crates/hoike-core/src/lease.rs`).
 
+- **A stall stops the pass that is running, not only the next one.** A
+  signer checked whether it was held once, before a pass. A second signer
+  seen while the pass was signing — minutes, for a large CA or several — was
+  audited as `signer_stalled`, and the pass still signed, wrote and
+  announced every CA it had left. A pass now asks again before each CA and
+  before each generation is cleared and written: the generation in hand is
+  dropped (`signer_generation_discarded`, and the sign routes answer with the
+  reason), and the remaining CAs are not signed. Tests:
+  `a_node_held_in_the_middle_of_a_pass_publishes_nothing`
+  (`crates/hoike-sign/tests/signer_lease.rs`),
+  `a_pass_under_way_is_told_of_a_stall`
+  (`crates/hoike-server/src/signer_control.rs`).
+
 ## [0.4.0] — 2026-12-28
 
 Running more than one signer, moving only what changed, and seeing what a
