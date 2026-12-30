@@ -1020,7 +1020,10 @@ mirror_backend = "sqlite"     # sqlite (default) | postgres | mariadb
 
 > **`tls` defaults to `"none"`, and that default is inconsistent with the rest
 > of the tree.** With `tls` unset, the directory bind password crosses the
-> network in cleartext. Every other transport added since requires an explicit
+> network in cleartext, and so do the certificate records, which unlike a CRL
+> are not signed: whoever can alter the search on the wire can make a revoked
+> certificate read `VALID`, and the signer signs `good`. `hoike check` warns
+> about both, with or without a bind. Every other transport added since requires an explicit
 > decision — cleartext forwarding needs `forward_insecure`, and the SQL mirror
 > backends take either verified TLS or `sslmode=disable` / `ssl-mode=DISABLED`
 > spelled out, which warns loudly at open. The LDAP path kept a permissive default for backward

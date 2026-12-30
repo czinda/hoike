@@ -2724,6 +2724,29 @@ fn check_crl_urls(config: &hoike_core::Config, online: bool) {
     }
 }
 
+/// What `hoike check` says about a `dogtag-sync` source with `tls = "none"`
+/// (the default), or `None` when the URL is `ldaps://` and so is TLS anyway.
+///
+/// Certificate records are not signed, unlike a CRL: whoever can alter the
+/// search on the wire decides what the signer signs. That holds with or
+/// without a bind; a bind adds the password.
+fn dogtag_cleartext_warning(ldap_url: &str, has_bind_pw: bool) -> Option<String> {
+    if ldap_url.to_ascii_lowercase().starts_with("ldaps://") {
+        return None;
+    }
+    let password = if has_bind_pw {
+        " and the bind password crosses in cleartext"
+    } else {
+        ""
+    };
+    Some(format!(
+        "dogtag-sync reads {ldap_url} without TLS (tls = \"none\", the default): the \
+         directory's records are not signed, so anyone on the path can turn a revoked \
+         certificate into a valid one before it is signed{password}. Set tls = \"starttls\" or \
+         tls = \"ldaps\", with ca_cert (FTP_ITC.1)."
+    ))
+}
+
 /// What `hoike check` says about a timestamp feed with no reconciliation.
 ///
 /// The feed finds a change by its `modifyTimestamp`. One that reaches the
@@ -3122,15 +3145,11 @@ fn check_trusted_channels(config: &hoike_core::Config) {
                 "ldaps" | "starttls" => {
                     println!("    Syncrepl ({}): {tls} (FTP_ITC.1)", ca.label);
                 }
-                "none" if has_bind_pw => {
-                    eprintln!(
-                        "    WARNING: CA '{}' dogtag-sync uses plaintext {ldap_url} with a bind \
-                         password — the password crosses in cleartext. Set tls=\"ldaps\" or \
-                         tls=\"starttls\" (FTP_ITC.1).",
-                        ca.label
-                    );
+                "none" => {
+                    if let Some(warning) = dogtag_cleartext_warning(ldap_url, has_bind_pw) {
+                        eprintln!("    WARNING: CA '{}' {warning}", ca.label);
+                    }
                 }
-                "none" => {}
                 other => {
                     eprintln!(
                         "    FAIL: CA '{}' dogtag-sync tls={other:?} is invalid (expected \
@@ -4472,6 +4491,20 @@ mod signer_schedule_tests {
                 (10000, true, vec![]),
             ]
         );
+    }
+
+    #[test]
+    fn check_warns_about_a_cleartext_directory_with_or_without_a_bind() {
+        let with_bind = dogtag_cleartext_warning("ldap://ds.example:389", true).unwrap();
+        assert!(with_bind.contains("not signed"), "{with_bind}");
+        assert!(with_bind.contains("bind password"), "{with_bind}");
+        // An anonymous read is altered on the wire just as easily.
+        let anonymous = dogtag_cleartext_warning("ldap://ds.example:389", false).unwrap();
+        assert!(anonymous.contains("not signed"), "{anonymous}");
+        assert!(!anonymous.contains("bind password"), "{anonymous}");
+        // An ldaps:// URL is TLS whatever `tls` says.
+        assert_eq!(dogtag_cleartext_warning("ldaps://ds.example", true), None);
+        assert_eq!(dogtag_cleartext_warning("LDAPS://ds.example", false), None);
     }
 
     #[test]

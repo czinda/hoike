@@ -242,6 +242,19 @@ incremental signing and chained admission.
   `a_generation_says_which_revocations_it_holds`
   (`crates/hoike-sign/tests/incremental_signing.rs`).
 
+- **`hoike check` says what a cleartext `dogtag-sync` directory costs.** With
+  `tls = "none"` (still the default) the check warned only when a bind
+  password was configured, and only about the password. The larger exposure
+  is the data: certificate records are not signed, so anyone on the path can
+  turn `REVOKED` into `VALID` in the search and the signer signs `good`. The
+  warning now says so, and is printed for an anonymous read too; an
+  `ldaps://` URL, which is TLS whatever `tls` says, no longer draws it. It
+  stays a warning: `hoike check` is used as a readiness gate, and failing it
+  would stop deployments that run today. Whether `"none"` becomes an explicit
+  opt-in is the owner's decision (README, `dogtag-sync`). Test:
+  `check_warns_about_a_cleartext_directory_with_or_without_a_bind`
+  (`crates/hoike-cli/src/main.rs`).
+
 ### Fixed
 
 - **A delta file is looked at again when it may have become useful.** The
