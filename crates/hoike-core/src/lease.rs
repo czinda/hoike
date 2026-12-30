@@ -346,6 +346,9 @@ pub struct LeaseKeeper {
     clock: Clock,
     scopes: Vec<String>,
     held: Mutex<Option<Held>>,
+    /// A pass found the lease gone (`issue` or `confirm` was refused) and
+    /// no renewal has reported it yet.
+    lost_unreported: std::sync::atomic::AtomicBool,
     /// Why the store could not be asked, the last time it could not.
     trouble: Mutex<Option<String>>,
 }
@@ -373,6 +376,7 @@ impl LeaseKeeper {
             clock,
             scopes,
             held: Mutex::new(None),
+            lost_unreported: std::sync::atomic::AtomicBool::new(false),
             trouble: Mutex::new(None),
         }
     }
@@ -463,6 +467,7 @@ impl LeaseKeeper {
 
     /// Acquire every scope, or extend them. Run on an interval.
     pub fn tick(&self) -> Tick {
+        use std::sync::atomic::Ordering;
         let started = (self.clock)();
         let was = self.holds();
         let mut terms = BTreeMap::new();
@@ -479,7 +484,9 @@ impl LeaseKeeper {
                     }
                     *self.lock() = None;
                     self.note(None);
-                    return Tick::NotHeld { lost: was };
+                    // Lost here, or by a pass since the last round.
+                    let lost = self.lost_unreported.swap(false, Ordering::SeqCst) || was;
+                    return Tick::NotHeld { lost };
                 }
                 Err(e) => {
                     self.note(Some(e.0));
@@ -491,6 +498,8 @@ impl LeaseKeeper {
             }
         }
         self.note(None);
+        // Held again: what a pass lost in between is this round's `gained`.
+        self.lost_unreported.store(false, Ordering::SeqCst);
         let mut held = self.lock();
         let fresh = match held.as_ref() {
             Some(prior) => terms
@@ -529,7 +538,7 @@ impl LeaseKeeper {
         match self.store.issue(scope, &self.holder, term, floor) {
             Ok(Some(issued)) => Ok(issued),
             Ok(None) => {
-                *self.lock() = None;
+                self.lost_now();
                 Err(LeaseRefusal::Lost)
             }
             Err(e) => Err(LeaseRefusal::Unavailable(e.0)),
@@ -549,22 +558,37 @@ impl LeaseKeeper {
                 Ok(())
             }
             Ok(false) => {
-                *self.lock() = None;
+                self.lost_now();
                 Err(LeaseRefusal::Lost)
             }
             Err(e) => Err(LeaseRefusal::Unavailable(e.0)),
         }
     }
 
+    /// The store refused a pass: the lease is gone, and the next renewal
+    /// says so.
+    fn lost_now(&self) {
+        if self.lock().take().is_some() {
+            self.lost_unreported
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
     /// Give every scope up, for a planned handover. Returns whether this
-    /// node held the lease.
+    /// node held the lease. A store that could not be told still has the
+    /// lease as live until it expires; [`last_error`](Self::last_error) then
+    /// says why, and is `None` after a release every scope's row heard.
     pub fn release(&self) -> bool {
         let Some(held) = self.lock().take() else {
             return false;
         };
+        let mut trouble = None;
         for (scope, term) in &held.terms {
-            let _ = self.store.release(scope, &self.holder, *term);
+            if let Err(e) = self.store.release(scope, &self.holder, *term) {
+                trouble.get_or_insert(e.0);
+            }
         }
+        self.note(trouble);
         true
     }
 
@@ -763,6 +787,47 @@ mod tests {
         b.tick();
         assert!(!b.accounts_for(SCOPE, issued.epoch + 1, &[9; 32]));
         assert!(b.accounts_for(SCOPE, issued.epoch, &[2; 32]));
+    }
+
+    /// A lease found lost by a pass, not by a renewal, is still reported as
+    /// lost by the renewal that follows: that report is the audit record.
+    #[test]
+    fn a_lease_a_pass_found_lost_is_reported_lost() {
+        let (hands, clock) = (Hand::default(), Hand::default());
+        let store = MemoryLease::new(hands.clock());
+        let (a, b) = (keeper(&store, "a", &clock), keeper(&store, "b", &clock));
+        assert_eq!(a.tick(), Tick::Held { gained: true });
+        // The database's clock runs past the lease; this node's has not.
+        hands.advance(61);
+        assert_eq!(b.tick(), Tick::Held { gained: true });
+        assert_eq!(a.issue(SCOPE, 0), Err(LeaseRefusal::Lost));
+        assert_eq!(a.tick(), Tick::NotHeld { lost: true });
+        // Said once.
+        assert_eq!(a.tick(), Tick::NotHeld { lost: false });
+    }
+
+    /// A release the store never heard leaves the lease live there until it
+    /// expires; the node says so instead of reporting a clean handover.
+    #[test]
+    fn a_release_the_store_did_not_hear_is_said() {
+        let clock = Hand::default();
+        let store = MemoryLease::new(clock.clock());
+        let a = keeper(&store, "a", &clock);
+        a.tick();
+        store.set_unreachable(true);
+        assert!(a.release());
+        assert!(
+            a.last_error().is_some(),
+            "the failed release is not reported"
+        );
+        store.set_unreachable(false);
+        assert!(store.peek(SCOPE).unwrap().unwrap().live);
+
+        // A release that reached the store leaves nothing to report.
+        a.tick();
+        assert!(a.release());
+        assert_eq!(a.last_error(), None);
+        assert!(!store.peek(SCOPE).unwrap().unwrap().live);
     }
 
     #[test]

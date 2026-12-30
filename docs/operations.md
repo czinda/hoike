@@ -745,6 +745,18 @@ competes again after `POST /api/admin/signer/activate` (or a restart, unless
 `signer.standby = true`). `activate` on a node in `no_lease` answers `409`:
 a lease is not granted by an operator, it is released by the holder.
 `signer.standby = true` still means "do not compete".
+If the database could not be told, the answer and the audit record carry
+`store_error`: this node has stopped signing, but the lease stays its own in
+the database until it expires, so the other signer takes over after up to a
+TTL, not a renewal interval.
+
+**Every signer of a lease must be configured with the same CAs.** A node
+holds the lease for all of its CAs or for none, and hands back what it took
+when it cannot have the rest. Two signers whose `[[ca]]` sets overlap but
+differ can each be refused by the other for good — one holds CA A, the
+other wants A and B and gives B back each round — or trade the lease back
+and forth. `hoike check --online` on each signer prints the row per CA;
+the holder must be the same in all of them.
 
 **The database is now a signing dependency.** While no signer can reach it,
 no signer signs (`HoikeSignerLeaseStoreUnreachable`); serving is unaffected

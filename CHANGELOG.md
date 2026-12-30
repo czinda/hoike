@@ -622,6 +622,21 @@ These are findings of a review of 0.4.0's audit file.
   (`crates/hoike-sign/src/mirror/lease.rs`), against a stand-in connection;
   not exercised against a real hung PostgreSQL or MariaDB server.
 
+- **Signer lease: a lost lease and a failed release are reported.** Two
+  reports were missing. A lease that a signing pass found gone (the store
+  refused the epoch or the confirmation) was dropped quietly, and the
+  renewal after it reported "not held" without `signer_lease_lost` — the
+  audit record of the takeover as this node saw it. And `POST
+  /api/admin/signer/release` answered `ok` when the database could not be
+  told: the node stopped signing, but the lease stayed live in the database
+  for up to a TTL while the operator expected the other signer at once. The
+  renewal now reports the loss, and the release answer and
+  `signer_lease_released` carry `store_error` when the store was not told.
+  The runbook now says that every signer of a lease needs the same `[[ca]]`
+  set. Tests: `a_lease_a_pass_found_lost_is_reported_lost`,
+  `a_release_the_store_did_not_hear_is_said`
+  (`crates/hoike-core/src/lease.rs`).
+
 ## [0.4.0] — 2026-12-28
 
 Running more than one signer, moving only what changed, and seeing what a
