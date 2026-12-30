@@ -63,11 +63,24 @@ impl Maker {
     /// A signed, sealed full bundle at `epoch`. `serial` varies the content,
     /// so two bundles at one epoch have different manifests.
     fn sealed_by(&self, epoch: u64, serial: u8, seal_key: &SigningKey, cert: &[u8]) -> Vec<u8> {
+        self.sealed_for_ca(1, epoch, serial, seal_key, cert)
+    }
+
+    /// The same for the CA whose key is `key(ca_seed)`: another CA of the
+    /// same producer, sealed by the same signer.
+    fn sealed_for_ca(
+        &self,
+        ca_seed: u8,
+        epoch: u64,
+        serial: u8,
+        seal_key: &SigningKey,
+        cert: &[u8],
+    ) -> Vec<u8> {
         let now = now();
-        let ocsp_key = key(1);
+        let ocsp_key = key(ca_seed);
         let ca = hoike_sign::CaIdentity {
             label: "test".into(),
-            issuer_name_der: "CN=Pull Test CA"
+            issuer_name_der: format!("CN=Pull Test CA {ca_seed}")
                 .parse::<x509_cert::name::Name>()
                 .unwrap()
                 .to_der()
@@ -102,6 +115,11 @@ impl Maker {
 
     fn bundle(&self, epoch: u64) -> Vec<u8> {
         self.sealed_by(epoch, 42, &self.seal_key, &self.seal_cert)
+    }
+
+    /// A bundle of this fleet's second CA.
+    fn other_ca_bundle(&self, epoch: u64) -> Vec<u8> {
+        self.sealed_for_ca(2, epoch, 42, &self.seal_key, &self.seal_cert)
     }
 }
 
@@ -163,8 +181,20 @@ struct Node {
 
 impl Node {
     fn new(maker: &Maker, initial: &[u8], opts: Opts<'_>) -> Self {
+        Self::with_cas(maker, &[("test", initial)], opts)
+    }
+
+    /// A node serving one bundle per CA label.
+    fn with_cas(maker: &Maker, cas: &[(&str, &[u8])], opts: Opts<'_>) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("test.ahu"), initial).unwrap();
+        let mut ca_tables = String::new();
+        for (label, initial) in cas {
+            std::fs::write(dir.path().join(format!("{label}.ahu")), initial).unwrap();
+            ca_tables.push_str(&format!(
+                "[[ca]]\nlabel = '{label}'\nbundle_file = '{}/{label}.ahu'\n",
+                dir.path().display()
+            ));
+        }
         std::fs::write(dir.path().join("signer.der"), &maker.seal_cert).unwrap();
         let pull = if opts.allowed.is_empty() {
             String::new()
@@ -186,8 +216,7 @@ impl Node {
         };
         let text = format!(
             "[server]\nmode = 'edge'\npublish_bundles = {}\n[storage]\nbundle_dir = '{dir}'\n\
-             state_db = '{dir}/state'\nseal_signer_pins = ['{dir}/signer.der']\n[[ca]]\nlabel = \
-             'test'\nbundle_file = '{dir}/test.ahu'\n{pull}",
+             state_db = '{dir}/state'\nseal_signer_pins = ['{dir}/signer.der']\n{ca_tables}{pull}",
             opts.publish,
             dir = dir.path().display(),
         );
@@ -434,6 +463,71 @@ async fn bytes_other_than_the_announced_generation_are_rejected() {
         assert_eq!(edge.epoch(), 1, "the node keeps what it had");
         assert_eq!(edge.held_bytes(), first);
     }
+}
+
+/// A two-CA edge is offered CA `test`'s next epoch under the digest and URL of
+/// the bundle it already serves for CA `other`. The bytes are sealed by the
+/// fleet's signer and are exactly what was announced by digest — and they are
+/// not a generation of the announced scope, so they must not be installed
+/// for it.
+#[tokio::test]
+async fn a_bundle_of_another_ca_is_not_installed_for_the_announced_scope() {
+    let maker = Maker::new();
+    let ours = maker.bundle(1);
+    let theirs = maker.other_ca_bundle(1);
+    let cas: [(&str, &[u8]); 2] = [("test", &ours), ("other", &theirs)];
+    let source = Node::with_cas(
+        &maker,
+        &cas,
+        Opts {
+            publish: true,
+            ..Opts::default()
+        },
+    );
+    let host = source.serve().await;
+    let edge = Node::with_cas(
+        &maker,
+        &cas,
+        Opts {
+            allowed: std::slice::from_ref(&host),
+            ..Opts::default()
+        },
+    );
+
+    // The scope of `test`, one epoch on; the digest and URL of `other`.
+    let mut offer = offer_for(&ours, by_digest(&host, &digest_of(&theirs)));
+    offer.epoch = 2;
+    offer.manifest_digest = digest_of(&theirs);
+    assert_eq!(
+        pull::need(&edge.state, &offer),
+        Need::Fetch {
+            label: "test".into(),
+            local_epoch: 1
+        }
+    );
+    let error = pull::pull_offer(&edge.state, &edge.settings(), "test", &offer)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, PullError::Rejected(text) if text.contains("not a generation of")),
+        "{error}"
+    );
+
+    let held = edge.state.responder.committed_bundles();
+    let of = |label: &str| held.iter().find(|b| b.label == label).unwrap();
+    assert_eq!(of("test").manifest_digest, digest_of(&ours));
+    assert_eq!(of("other").manifest_digest, digest_of(&theirs));
+    assert_eq!(
+        std::fs::read(edge._dir.path().join("test.ahu")).unwrap(),
+        ours,
+        "the configured path keeps the CA's own bundle"
+    );
+    // And the real next generation of `test` is still wanted.
+    let next = maker.bundle(2);
+    assert!(matches!(
+        pull::need(&edge.state, &offer_for(&next, offer.url.clone())),
+        Need::Fetch { .. }
+    ));
 }
 
 #[tokio::test]

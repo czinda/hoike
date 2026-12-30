@@ -22,6 +22,27 @@ for what is built versus what is qualified.
   `crates/hoike-sign/tests/pkcs11_softhsm.rs`, `pkcs11_kryoptic.rs`
   (ML-DSA-65).
 
+### Security
+
+These are findings of a review of 0.4.0's bundle transport and fleet
+statements. None lets a node serve a bundle its seal trust does not admit, or
+an older generation than it holds; each is a way for a gossip peer, or a
+client of the OCSP listener, to stop a node doing its work.
+
+- **A pulled bundle is installed only for the scope that was announced.**
+  With `[gossip.pull]` on and more than one `[[ca]]`, a gossip peer could
+  announce the next epoch of one CA under the manifest digest and URL of
+  another CA's current bundle. The node fetched that bundle — sealed, and
+  exactly the digest announced — and installed it under the first CA's
+  label, overwriting its bundle file; the first CA then went unanswered
+  until its bundle was delivered again by hand, because the node no longer
+  held a generation of it to compare announcements with. A pulled bundle, and
+  a pulled delta, must now be of the announced producer and issuer key (and,
+  for a bundle, at the announced epoch) or it is counted `rejected` and
+  nothing is installed. Test:
+  `a_bundle_of_another_ca_is_not_installed_for_the_announced_scope`
+  (`crates/hoike-server/tests/bundle_pull.rs`).
+
 ## [0.4.0] — 2026-12-28
 
 Running more than one signer, moving only what changed, and seeing what a

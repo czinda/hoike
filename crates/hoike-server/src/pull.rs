@@ -252,6 +252,42 @@ impl Offer {
         })
     }
 
+    /// Whether a manifest is a generation of the producer and CA scope this
+    /// offer names (and, for a full bundle, at the epoch it names). The
+    /// manifest digest an announcement carries only says which bytes the
+    /// peer means; it is the peer's word, and any sealed bundle of the fleet
+    /// has one. Without this a peer could name one CA's scope and another
+    /// CA's bundle, and the bundle would be installed under the first CA's
+    /// label.
+    fn check_manifest(&self, manifest: &ahu::Manifest, epoch_too: bool) -> Result<(), String> {
+        if manifest.producer_id != self.producer_id {
+            return Err(format!(
+                "the bundle is not a generation of the announced scope: its producer is '{}', \
+                 not '{}'",
+                manifest.producer_id, self.producer_id
+            ));
+        }
+        let Some(scope) = manifest
+            .ca_scopes
+            .iter()
+            .find(|scope| hex::encode(&scope.issuer_key_hash) == self.issuer_key_hash)
+        else {
+            return Err(format!(
+                "the bundle is not a generation of the announced scope: it carries no scope for \
+                 issuer key {}",
+                self.issuer_key_hash
+            ));
+        };
+        if epoch_too && scope.epoch != self.epoch {
+            return Err(format!(
+                "the bundle is not a generation of the announced scope at epoch {}: it is at \
+                 epoch {}",
+                self.epoch, scope.epoch
+            ));
+        }
+        Ok(())
+    }
+
     fn from_record(record: &hoike_gossip::node::GenRecord) -> Option<Self> {
         let digest = hex::decode(&record.manifest_digest).ok()?;
         Some(Offer {
@@ -368,6 +404,7 @@ pub async fn pull_offer(
 
     let label_owned = label.to_owned();
     let expected = offer.manifest_digest;
+    let expected_offer = offer.clone();
     let install_state = state.clone();
     // A standby signer installs under the signing lock, so an activation
     // never lands in the middle of an installation — and one that landed
@@ -390,6 +427,12 @@ pub async fn pull_offer(
                 hex::encode(expected)
             )));
         }
+        // The digest is whatever the announcement said. That the bytes are a
+        // generation of the scope it named — the scope `label` was chosen
+        // for — is a separate matter, and installation does not look at it.
+        expected_offer
+            .check_manifest(&bundle.manifest, true)
+            .map_err(PullError::Rejected)?;
         drop(bundle);
         let result = install_state
             .responder
@@ -434,12 +477,17 @@ async fn pull_delta(
     if !may_pull(state) {
         return None;
     }
-    let (state, label, expected) = (state.clone(), label.to_owned(), offer.manifest_digest);
+    let (state, label, offer) = (state.clone(), label.to_owned(), offer.clone());
     tokio::task::spawn_blocking(move || {
-        let link = ahu::delta_link(&ahu::Bundle::from_bytes(&bytes).ok()?).ok()??;
-        if link.target != expected {
+        let delta = ahu::Bundle::from_bytes(&bytes).ok()?;
+        let link = ahu::delta_link(&delta).ok()??;
+        if link.target != offer.manifest_digest {
             return None;
         }
+        // A delta for another producer or CA is not a way to the announced
+        // generation; the full bundle is checked the same way.
+        offer.check_manifest(&delta.manifest, false).ok()?;
+        drop(delta);
         let outcome = state.responder.install_delta(&label, &bytes);
         if !crate::record_delta_outcome(&label, "pull", &from, &outcome) {
             return None;
