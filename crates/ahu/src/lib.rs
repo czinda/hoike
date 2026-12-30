@@ -22,7 +22,7 @@ pub use manifest::{
 pub use mmap_bundle::MmapBundle;
 pub use ops::{
     ApplyResult, DeltaLink, DeltaStat, DiffResult, EntryRef, KeptValidity, RecordKey, apply,
-    build_delta, carry_forward, delta_link, diff, materialize, overlay,
+    build_delta, carry_forward, delta_link, delta_target, diff, materialize, overlay,
 };
 #[cfg(feature = "seal-verify")]
 pub use seal::{SealVerification, verify_seal, verify_seal_with_anchors, verify_seal_with_pins};

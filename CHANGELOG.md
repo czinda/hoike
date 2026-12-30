@@ -163,6 +163,27 @@ client of the OCSP listener, to stop a node doing its work.
   `what_a_node_holds_is_answered_while_an_installation_holds_the_store`
   (`crates/hoike-core/src/install.rs`).
 
+The following are findings of a review of 0.4.0's delta generations,
+incremental signing and chained admission.
+
+- **A delta cannot make a node write out more than it holds.** A delta is
+  not authenticated — what it rebuilds is — and its index could name one
+  range of its data section from any number of records. A node that held
+  the delta's base copied that range once per record before it found that
+  the result was not the bundle named: a few megabytes dropped in the bundle
+  directory as `<label>.delta.ahu`, or sent by a peer answering a pull, asked
+  for terabytes, the node was killed, and on restart it read the file again.
+  A node now refuses a delta whose records claim more payload than its data
+  section holds, rebuilds without copying a payload per record, and checks
+  the seal, epoch and predecessor of the manifest the delta names *before*
+  rebuilding anything, so a delta for a bundle the node would refuse costs
+  it one seal verification. `ahu-format-spec.md` §4.1 says so for other
+  readers. Tests:
+  `a_delta_whose_records_claim_more_than_its_data_is_refused_before_any_copy`
+  (`crates/ahu/src/ops.rs`),
+  `a_delta_cannot_carry_a_bundle_admission_would_refuse`
+  (`crates/hoike-core/src/install.rs`).
+
 ## [0.4.0] — 2026-12-28
 
 Running more than one signer, moving only what changed, and seeing what a

@@ -32,7 +32,7 @@ use std::path::PathBuf;
 use ahu::Bundle;
 use tracing::info;
 
-use crate::admission::{authenticate_bundle, validate_serving_profile};
+use crate::admission::{authenticate_bundle, authenticate_seal, validate_serving_profile};
 use crate::config::Config;
 use crate::error::{CoreError, Result};
 use crate::state::StateStore;
@@ -174,6 +174,29 @@ pub(crate) fn install_delta_into(
     }
     if held != link.base {
         return Ok(DeltaOutcome::NotApplicable(DeltaMismatch::OtherBase));
+    }
+    // The target's manifest and seal are in the delta whole, so what
+    // admission decides by them is decided now. Rebuilding the target reads
+    // and writes the whole bundle, and a delta is not authenticated: one
+    // that names a target this node would refuse costs nothing more than
+    // this. The rebuilt bundle goes through `install_into` all the same.
+    if let Some((manifest_bytes, seal_bytes)) = ahu::delta_target(&delta) {
+        let named = Bundle {
+            header: delta.header.clone(),
+            manifest: ahu::Manifest::from_cbor(manifest_bytes)?,
+            manifest_bytes: manifest_bytes.to_vec(),
+            seal_bytes: seal_bytes.to_vec(),
+            index: Vec::new(),
+            data: Vec::new(),
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|e| CoreError::Config(e.to_string()))?
+            .as_secs();
+        authenticate_seal(&named, &config.storage, now)?;
+        validate_serving_profile(&named)?;
+        store.check_rollback(&named)?;
+        store.check_continuity(&named)?;
     }
     let target = ahu::materialize(&base, &delta)?;
     tracing::info!(
@@ -668,6 +691,17 @@ mod fault_tests {
         );
         assert_eq!(fixture.state_bytes(), state);
         assert_eq!(fixture.destination_bytes(), one);
+
+        // That seal is refused before the records are looked at: the same
+        // delta with its data damaged fails on the seal, not on the data.
+        let mut both = fixture.delta(&one, &forged);
+        let last = both.len() - 1;
+        both[last] ^= 0x01;
+        let err = fixture.install_delta(&both).unwrap_err();
+        assert!(
+            err.to_string().contains("seal verification failed"),
+            "{err}"
+        );
 
         // A delta with a record changed after it was built no longer
         // reproduces the bundle it names.
