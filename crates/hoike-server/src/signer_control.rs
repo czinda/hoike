@@ -138,6 +138,7 @@ pub struct Announced<'a> {
     pub ca: &'a str,
     pub origin_node: &'a str,
     pub producer_id: &'a str,
+    pub issuer_key_hash: &'a [u8],
     pub epoch: u64,
     pub manifest_digest: &'a [u8; 32],
 }
@@ -273,6 +274,12 @@ impl SignerControl {
     ///
     /// A standby does not sign, so the active signer's announcements are
     /// what it expects to see: nothing is reported while in standby.
+    ///
+    /// A lease holder does not report what its lease accounts for
+    /// (`LeaseKeeper::accounts_for`): the last holder's generations until
+    /// one of its own is cleared, and after that anything older than its
+    /// own. An epoch past the one it last had cleared, or that epoch under
+    /// another manifest, was numbered by something else and is reported.
     pub fn observe(
         &self,
         announced: Announced<'_>,
@@ -283,6 +290,7 @@ impl SignerControl {
             ca,
             origin_node,
             producer_id,
+            issuer_key_hash,
             epoch,
             manifest_digest,
         } = announced;
@@ -297,6 +305,18 @@ impl SignerControl {
         }
         if self.follows() {
             return ForeignVerdict::Ignored;
+        }
+        // Under a lease every epoch of a scope comes from one counter, and
+        // every node announces what it holds. A holder that is behind —
+        // it took over without the last holder's last generation, or that
+        // one is published late — hears of epochs its lease numbered. They
+        // are not a second signer, and stalling on them would stop the one
+        // node that may sign.
+        if let Some(lease) = &self.lease {
+            let scope = format!("{producer_id}:{}", hex::encode(issuer_key_hash));
+            if lease.accounts_for(&scope, epoch, manifest_digest) {
+                return ForeignVerdict::Ignored;
+            }
         }
         let mut inner = self.lock();
         let digest_hex = hex::encode(manifest_digest);
@@ -396,6 +416,7 @@ mod tests {
             ca: "ca",
             origin_node,
             producer_id,
+            issuer_key_hash: &[0xaa],
             epoch,
             manifest_digest,
         }
@@ -542,6 +563,9 @@ mod tests {
         ));
     }
 
+    /// The lease scope of what `ann` announces under producer "p".
+    const SCOPE: &str = "p:aa";
+
     /// A control with a lease on a clock the test moves, and the store.
     fn leased(
         standby: bool,
@@ -553,7 +577,7 @@ mod tests {
         let keeper = hoike_core::lease::LeaseKeeper::new(
             std::sync::Arc::new(store.clone()),
             holder.to_string(),
-            vec!["scope".to_string()],
+            vec![SCOPE.to_string()],
             std::time::Duration::from_secs(60),
             std::time::Duration::from_secs(15),
             clock,
@@ -582,6 +606,10 @@ mod tests {
 
         a.lease().unwrap().tick();
         b.lease().unwrap().tick();
+        // The generation a holds: epoch 5, cleared by the lease.
+        let lease = a.lease().unwrap();
+        while lease.issue(SCOPE, 0).unwrap().epoch < 5 {}
+        lease.confirm(SCOPE, 5, &OURS).unwrap();
         assert_eq!(a.hold(), None);
         assert!(!a.follows());
         assert_eq!(b.hold(), Some(SignerHold::NoLease));
@@ -609,6 +637,66 @@ mod tests {
         assert_eq!(a.hold(), Some(SignerHold::NoLease));
     }
 
+    /// A node that takes the lease over need not hold the last holder's
+    /// generations, and every node announces what it holds. Those
+    /// announcements are the lease's own numbering, not a second signer:
+    /// the new holder goes on to sign.
+    #[test]
+    fn a_new_holder_behind_the_fleet_is_not_stalled_by_what_the_lease_numbered() {
+        let hands = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let store = hoike_core::lease::MemoryLease::new(clock_of(&hands));
+        let a = leased(false, "a", &store, &hands);
+        let b = leased(false, "b", &store, &hands);
+
+        // a signs epochs 1 to 6; b was given none past 5, and takes over.
+        let (lease_a, lease_b) = (a.lease().unwrap(), b.lease().unwrap());
+        lease_a.tick();
+        for _ in 0..6 {
+            let issued = lease_a.issue(SCOPE, 0).unwrap();
+            lease_a.confirm(SCOPE, issued.epoch, &THEIRS).unwrap();
+        }
+        lease_a.release();
+        lease_b.tick();
+        assert_eq!(b.hold(), None);
+
+        // An edge says what it holds, and a publishes late, while b's first
+        // pass is still signing.
+        for node in ["edge-1", "a"] {
+            assert_eq!(
+                b.observe(ann(node, "p", 6, &THEIRS), Some((5, OURS)), 0),
+                ForeignVerdict::Ignored
+            );
+        }
+        assert_eq!(b.hold(), None, "the new holder goes on signing");
+
+        // b's own generation is cleared, and not yet loaded when the same
+        // announcements come again, and its own comes back from an edge.
+        let issued = lease_b.issue(SCOPE, 5).unwrap();
+        assert_eq!(issued.epoch, 7);
+        lease_b.confirm(SCOPE, 7, &OURS).unwrap();
+        for seen in [ann("a", "p", 6, &THEIRS), ann("edge-1", "p", 7, &OURS)] {
+            assert_eq!(b.observe(seen, Some((5, OURS)), 0), ForeignVerdict::Ignored);
+        }
+        assert_eq!(b.foreign_total(), 0);
+
+        // What the lease did not number is a second signer, as before: its
+        // epoch under another manifest, an epoch past it, another producer.
+        assert!(matches!(
+            b.observe(ann("x", "p", 7, &THEIRS), Some((7, OURS)), 0),
+            ForeignVerdict::Stalled(_)
+        ));
+        b.activate();
+        assert!(matches!(
+            b.observe(ann("y", "p", 8, &THEIRS), Some((7, OURS)), 0),
+            ForeignVerdict::Stalled(_)
+        ));
+        b.activate();
+        assert!(matches!(
+            b.observe(ann("z", "other", 1, &THEIRS), None, 0),
+            ForeignVerdict::Stalled(_)
+        ));
+    }
+
     #[test]
     fn standing_down_releases_the_lease_and_stays_out() {
         let hands = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -629,6 +717,6 @@ mod tests {
         // No waiting for the TTL: the next round is b's.
         b.lease().unwrap().tick();
         assert_eq!(b.hold(), None);
-        assert_eq!(store.peek("scope").unwrap().unwrap().term, 2);
+        assert_eq!(store.peek(SCOPE).unwrap().unwrap().term, 2);
     }
 }

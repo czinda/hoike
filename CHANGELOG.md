@@ -549,6 +549,23 @@ These are findings of a review of 0.4.0's audit file.
   `a_stall_outlives_the_process_and_ends_with_activation`
   (`crates/hoike-server/src/signer_control.rs`).
 
+- **Signer lease: a new holder is not stalled by the fleet catching up.**
+  With `[signer.lease]` and `on_foreign_signer = "stall"`, a signer that took
+  the lease over while a generation behind — it was not delivered the last
+  holder's last one, or that holder published it late — stalled on the first
+  announcement of that generation, from the old holder or from any edge
+  re-announcing what it holds. It then kept the lease and signed nothing more
+  until an operator activated it, which is the failover the lease exists to
+  make unattended. A holder now leaves out the epochs its lease accounts
+  for: all of them until one of its own generations is cleared, and after
+  that any epoch below its own. An epoch past its own, its own epoch under
+  another manifest, and another producer are a second signer as before; a
+  node without a lease is unchanged. Tests:
+  `a_new_holder_behind_the_fleet_is_not_stalled_by_what_the_lease_numbered`
+  (`crates/hoike-server/src/signer_control.rs`),
+  `a_holder_accounts_for_what_the_one_counter_numbered`
+  (`crates/hoike-core/src/lease.rs`).
+
 ## [0.4.0] — 2026-12-28
 
 Running more than one signer, moving only what changed, and seeing what a

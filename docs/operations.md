@@ -785,7 +785,16 @@ and `hoike_signer_state{state="no_lease"}`. Audit events:
 from *serving*, and it does not protect against two signers pointed at
 different lease databases, or one configured without `[signer.lease]` at
 all — `on_foreign_signer` detection (above) still covers those, and stays
-on. It has run against single PostgreSQL and MariaDB servers, not against
+on. What it treats as a second signer is narrower for the holder: every
+node announces what it holds, and a holder that took over without the last
+holder's last generation — or whose predecessor publishes one late — hears
+of epochs its own lease numbered. Until one of its own generations has been
+cleared it reports none of them; after that it reports an epoch past the one
+it last had cleared, or that epoch under another manifest. (0.4.0 stalled
+on any of them, which with `"stall"` stopped the new holder in its first
+pass.) **A stalled holder keeps the lease**: it goes on renewing, so no
+other signer takes over until it is activated or released — the stall is
+meant for the CA, not for one host. It has run against single PostgreSQL and MariaDB servers, not against
 managed or clustered databases (`docs/qualification/sql-mirrors.md`).
 
 ### Chained generations

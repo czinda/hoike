@@ -213,6 +213,7 @@ pub fn weigh_generation_announcement(
             ca: &ca,
             origin_node,
             producer_id,
+            issuer_key_hash,
             epoch: *epoch,
             manifest_digest,
         },

@@ -303,6 +303,9 @@ struct Held {
     deadline: Duration,
     /// Scopes with no generation confirmed since this node took them.
     fresh: BTreeSet<String>,
+    /// Per scope, the last epoch this node had cleared in this term, and its
+    /// manifest digest.
+    cleared: BTreeMap<String, ([u8; 32], u64)>,
 }
 
 /// A node's hold on the lease for the scopes it signs: all of them or none.
@@ -403,6 +406,32 @@ impl LeaseKeeper {
             .is_some_and(|held| held.fresh.contains(scope))
     }
 
+    /// Whether a generation of `scope` at `epoch`, seen in another node's
+    /// hands, is one the lease accounts for — so not the work of a signer
+    /// outside it.
+    ///
+    /// Every epoch of a scope comes from the one counter, and what this node
+    /// is issued is above all that was issued before. So until this node has
+    /// had a generation cleared since it took the scope, whatever is out
+    /// there is the last holder's: a new holder need not have been given it,
+    /// and a holder cleared just before it lost the lease publishes late.
+    /// After that, an epoch below the one this node last had cleared is
+    /// older than its own, and that epoch itself is its own if the manifest
+    /// is. An epoch above it, or that epoch under another manifest, is not
+    /// accounted for.
+    ///
+    /// `false` when this node does not hold `scope`.
+    pub fn accounts_for(&self, scope: &str, epoch: u64, digest: &[u8; 32]) -> bool {
+        let held = self.lock();
+        let Some(held) = held.as_ref().filter(|held| held.terms.contains_key(scope)) else {
+            return false;
+        };
+        match held.cleared.get(scope) {
+            Some((cleared, at)) => epoch < *at || (epoch == *at && digest == cleared),
+            None => held.fresh.contains(scope),
+        }
+    }
+
     /// Acquire every scope, or extend them. Run on an interval.
     pub fn tick(&self) -> Tick {
         let started = (self.clock)();
@@ -444,10 +473,22 @@ impl LeaseKeeper {
                 .collect(),
             None => terms.keys().cloned().collect(),
         };
+        let cleared = held
+            .as_ref()
+            .map(|prior| {
+                prior
+                    .cleared
+                    .iter()
+                    .filter(|(scope, _)| prior.terms.get(*scope) == terms.get(*scope))
+                    .map(|(scope, cleared)| (scope.clone(), *cleared))
+                    .collect()
+            })
+            .unwrap_or_default();
         *held = Some(Held {
             terms,
             deadline: started + self.ttl,
             fresh,
+            cleared,
         });
         Tick::Held { gained: !was }
     }
@@ -474,6 +515,7 @@ impl LeaseKeeper {
             Ok(true) => {
                 if let Some(held) = self.lock().as_mut() {
                     held.fresh.remove(scope);
+                    held.cleared.insert(scope.to_owned(), (*digest, epoch));
                 }
                 Ok(())
             }
@@ -659,6 +701,39 @@ mod tests {
         store.set_unreachable(false);
         assert_eq!(b.tick(), Tick::Held { gained: true });
         assert_eq!(a.tick(), Tick::NotHeld { lost: false });
+    }
+
+    #[test]
+    fn a_holder_accounts_for_what_the_one_counter_numbered() {
+        let time = Hand::default();
+        let store = MemoryLease::new(time.clock());
+        let (a, b) = (keeper(&store, "a", &time), keeper(&store, "b", &time));
+        a.tick();
+        a.confirm(SCOPE, a.issue(SCOPE, 0).unwrap().epoch, &[1; 32])
+            .unwrap();
+        assert!(!b.accounts_for(SCOPE, 1, &[1; 32]), "b holds nothing");
+
+        // b takes over without ever having been given a's generation.
+        a.release();
+        b.tick();
+        assert!(b.accounts_for(SCOPE, 1, &[1; 32]));
+        let issued = b.issue(SCOPE, 0).unwrap();
+        assert!(
+            b.accounts_for(SCOPE, 1, &[1; 32]),
+            "until one of b's is cleared"
+        );
+        b.confirm(SCOPE, issued.epoch, &[2; 32]).unwrap();
+
+        // From then on: older than b's, or b's own. Nothing else.
+        assert!(b.accounts_for(SCOPE, 1, &[1; 32]));
+        assert!(b.accounts_for(SCOPE, issued.epoch, &[2; 32]));
+        assert!(!b.accounts_for(SCOPE, issued.epoch, &[9; 32]));
+        assert!(!b.accounts_for(SCOPE, issued.epoch + 1, &[9; 32]));
+        assert!(!b.accounts_for("another:scope", 1, &[1; 32]));
+        // Renewing forgets none of it.
+        b.tick();
+        assert!(!b.accounts_for(SCOPE, issued.epoch + 1, &[9; 32]));
+        assert!(b.accounts_for(SCOPE, issued.epoch, &[2; 32]));
     }
 
     #[test]

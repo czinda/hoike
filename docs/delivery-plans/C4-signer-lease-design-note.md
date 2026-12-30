@@ -173,9 +173,15 @@ build without them is a startup error, not a silent no-lease.
 - `POST /api/admin/signer/activate` on a lease node is refused with a pointer
   to the lease; a planned handover is `POST /api/admin/signer/release`
   (Administrator, audited) on the holder.
-- Foreign-signer detection stays on, unchanged, as the check that does not
-  depend on the database: it catches two signers pointed at different
-  databases, or one with no lease configured at all.
+- Foreign-signer detection stays on, as the check that does not depend on
+  the database: it catches two signers pointed at different databases, or one
+  with no lease configured at all. Not unchanged, as first written here: once
+  every node announces what it holds, a holder that is behind hears of epochs
+  the lease itself numbered, and with `stall` the new holder stopped in its
+  first pass (review of 0.4.0). The holder now leaves out what its lease
+  accounts for (`LeaseKeeper::accounts_for`): everything until one of its own
+  generations is cleared, then anything older than its own. A stalled holder
+  still renews and keeps the lease; whether it should hand it on is open.
 - A new holder's first pass is a full generation. Delta passes resume after it.
 
 ## What this does not cover
