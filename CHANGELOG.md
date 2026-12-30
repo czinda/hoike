@@ -637,6 +637,17 @@ These are findings of a review of 0.4.0's audit file.
   `a_release_the_store_did_not_hear_is_said`
   (`crates/hoike-core/src/lease.rs`).
 
+- **Signer lease: the database account needs the right to create a table
+  only once.** The runbook said so; the code ran `CREATE TABLE IF NOT
+  EXISTS` on every new connection, and both PostgreSQL and MariaDB refuse
+  that to an account without the right to create even when the table is
+  there. A signer whose account had been reduced to the rights on the table
+  could not connect, so no signer held the lease and none signed. A
+  connection now goes on when the table answers. Test:
+  `an_account_that_cannot_create_the_table_uses_the_one_that_is_there`
+  (`crates/hoike-sign/src/mirror/lease.rs`), on the rule alone: what each
+  server answers to an account without the right is for the SQL lab to show.
+
 ## [0.4.0] — 2026-12-28
 
 Running more than one signer, moving only what changed, and seeing what a

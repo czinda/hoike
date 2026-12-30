@@ -244,6 +244,30 @@ impl<C: Send + 'static> Link<C> {
     }
 }
 
+/// Make sure the lease table is there, on a new connection. `create` is the
+/// `CREATE TABLE IF NOT EXISTS`; both servers check the right to create
+/// before they look whether the table exists, so for an account that was
+/// given that right once, to make the table, and has since only the rights
+/// on the table, it fails on every connection. A table that answers `probe`
+/// is all the lease needs: only when it does not is the failure to create
+/// it the error.
+#[cfg(any(test, feature = "mirror-postgres", feature = "mirror-mariadb"))]
+fn ensure_table<C, E>(
+    conn: &mut C,
+    create: impl Fn(&mut C) -> std::result::Result<(), E>,
+    probe: impl FnOnce(&mut C) -> std::result::Result<(), E>,
+) -> std::result::Result<(), E> {
+    match create(conn) {
+        Ok(()) => Ok(()),
+        Err(refused) => probe(conn).map_err(|_| refused),
+    }
+}
+
+/// Answers on any table with the lease's columns, whatever it holds.
+#[cfg(any(feature = "mirror-postgres", feature = "mirror-mariadb"))]
+const PROBE: &str = "SELECT scope, holder, term, epoch, confirmed_epoch, confirmed_digest
+    FROM signer_lease WHERE 1 = 0";
+
 #[cfg(feature = "mirror-postgres")]
 mod pg {
     use super::*;
@@ -326,9 +350,12 @@ mod pg {
             .map_err(|e| LeaseUnavailable(lease_wording(e)))?;
             // Two nodes starting together can both find no table and both
             // create it; PostgreSQL fails the second. It is there by then.
-            if client.batch_execute(SCHEMA).is_err() {
-                client.batch_execute(SCHEMA).map_err(gone)?;
-            }
+            ensure_table(
+                &mut client,
+                |client| client.batch_execute(SCHEMA),
+                |client| client.batch_execute(PROBE),
+            )
+            .map_err(gone)?;
             Ok(client)
         }
 
@@ -491,7 +518,12 @@ mod my {
                 bound.as_secs().max(1)
             ))
             .map_err(gone)?;
-            conn.query_drop(SCHEMA).map_err(gone)?;
+            ensure_table(
+                &mut conn,
+                |conn| conn.query_drop(SCHEMA),
+                |conn| conn.query_drop(PROBE),
+            )
+            .map_err(gone)?;
             Ok(conn)
         }
 
@@ -792,6 +824,36 @@ mod tests {
         assert!(late.is_err());
         std::thread::sleep(Duration::from_millis(500));
         assert_eq!(made.load(Ordering::SeqCst), 0);
+    }
+
+    /// An account that may use the table but not create one connects, as
+    /// the runbook says it does; with no table, the refusal to create it is
+    /// the error.
+    #[test]
+    fn an_account_that_cannot_create_the_table_uses_the_one_that_is_there() {
+        // (may create, table exists) -> the connection's verdict.
+        let connect = |may_create: bool, exists: bool| {
+            let mut asked = Vec::new();
+            let verdict = ensure_table(
+                &mut asked,
+                |asked| {
+                    asked.push("create");
+                    may_create.then_some(()).ok_or("permission denied")
+                },
+                |asked| {
+                    asked.push("probe");
+                    exists.then_some(()).ok_or("no such table")
+                },
+            );
+            (verdict, asked)
+        };
+        assert_eq!(connect(true, false), (Ok(()), vec!["create"]));
+        assert_eq!(connect(true, true), (Ok(()), vec!["create"]));
+        assert_eq!(connect(false, true), (Ok(()), vec!["create", "probe"]));
+        assert_eq!(
+            connect(false, false),
+            (Err("permission denied"), vec!["create", "probe"])
+        );
     }
 
     #[test]

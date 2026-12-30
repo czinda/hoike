@@ -695,6 +695,12 @@ The DSN follows the SQL mirror's rules (README, "SQL issuance mirror"):
 only by an explicit `disable` / `DISABLED`. The database need not be the
 mirror's. hoike creates one table, `signer_lease`, with one row per CA; the
 account needs `CREATE TABLE` once and `SELECT`, `INSERT`, `UPDATE` on it.
+"Once" is literal from this release on: each new connection still tries to
+create the table, and when that is refused it goes on if the table is there.
+(0.4.0 failed every connection for an account whose right to create had
+been withdrawn, so no signer got the lease.) The table can equally be
+created by a DBA beforehand from the statement in
+`crates/hoike-sign/src/mirror/lease.rs`.
 
 **What it guarantees.** The database, not the signer, numbers the
 generations. A pass asks it for the next epoch, signs, and then asks it to
