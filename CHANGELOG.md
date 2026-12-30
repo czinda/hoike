@@ -291,6 +291,17 @@ These are findings of a review of 0.4.0's audit file.
 
 ### Fixed
 
+- **A failed audit write no longer takes the next record with it.** A write
+  that put part of a line down before failing (a full disk) left the writer
+  where it was, and the next record was written on the end of that part: one
+  line holding both, which `hoike audit verify` could not read, and a record
+  after it naming a line that was not in the file — two faults for good, and
+  a genuine record unreadable. The writer now ends the partial line first
+  and chains to it, as a start does after a crash: one damaged line is
+  reported and nothing else is lost. Test:
+  `a_write_that_fails_part_way_costs_one_line`
+  (`crates/hoike-core/src/audit_log.rs`).
+
 - **A delta file is looked at again when it may have become useful.** The
   directory poll remembered a `<label>.delta.ahu` by size and time before it
   knew what came of it. A delta copied to a node ahead of the generation it

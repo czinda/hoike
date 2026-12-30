@@ -199,6 +199,12 @@ pub struct ChainWriter {
     /// Where the head of the chain is kept, when it is kept.
     head: Option<File>,
     resume: Resume,
+    /// The last write failed, and may have left part of a line.
+    unsettled: bool,
+    /// Tests: let the next write put down this many octets and then fail,
+    /// as a full disk does.
+    #[cfg(test)]
+    cut_next_write: Option<usize>,
 }
 
 impl ChainWriter {
@@ -271,6 +277,9 @@ impl ChainWriter {
             prev,
             head,
             resume,
+            unsettled: false,
+            #[cfg(test)]
+            cut_next_write: None,
         })
     }
 
@@ -290,6 +299,11 @@ impl ChainWriter {
         event: &str,
         fields: serde_json::Map<String, serde_json::Value>,
     ) -> io::Result<String> {
+        if self.unsettled {
+            // Before looking for a rotation: what the failed write left is
+            // in the file that is open.
+            self.settle()?;
+        }
         self.follow_rotation()?;
         let record = serde_json::json!({
             "seq": self.next_seq,
@@ -304,7 +318,10 @@ impl ChainWriter {
         let mut bytes = Vec::with_capacity(line.len() + 1);
         bytes.extend_from_slice(line.as_bytes());
         bytes.push(b'\n');
-        self.file.write_all(&bytes)?;
+        if let Err(e) = self.write_line(&bytes) {
+            self.unsettled = true;
+            return Err(e);
+        }
         self.prev = line_digest(line.as_bytes());
         if let Some(head) = self.head.as_ref() {
             use std::os::unix::fs::FileExt;
@@ -324,6 +341,33 @@ impl ChainWriter {
         fields.insert("key".into(), key.public_hex().into());
         fields.insert("sig".into(), hex::encode(signature.to_bytes()).into());
         self.append(CHECKPOINT_EVENT, fields)
+    }
+
+    fn write_line(&mut self, bytes: &[u8]) -> io::Result<()> {
+        #[cfg(test)]
+        if let Some(octets) = self.cut_next_write.take() {
+            self.file.write_all(&bytes[..octets])?;
+            return Err(io::Error::other("no space left on device"));
+        }
+        self.file.write_all(bytes)
+    }
+
+    /// After a write that failed: end the part of a line it may have left,
+    /// so that the next record starts a line of its own, and name that
+    /// part as the line before — what [`open`](Self::open) does with a
+    /// file that a crash left ending mid-line. Written straight after it,
+    /// the next record would share its line: neither would be read, and
+    /// the record after would name a line that is not in the file.
+    fn settle(&mut self) -> io::Result<()> {
+        if self.file.metadata()?.len() > 0 {
+            let (_, prev, torn) = chain_position(&mut self.file)?;
+            if torn {
+                self.file.write_all(b"\n")?;
+            }
+            self.prev = prev;
+        }
+        self.unsettled = false;
+        Ok(())
     }
 
     /// Sequence number of the next record.
@@ -915,6 +959,36 @@ mod tests {
         assert!(newer.starts_mid_chain);
         assert_eq!(newer.first_seq, Some(4));
         assert_eq!(start(&path, &head, &key).resume(), &Resume::Continues);
+    }
+
+    /// A write that fails part-way — a full disk — leaves part of a line
+    /// and a writer that goes on. The record after it must be a line of
+    /// its own: one damaged line is reported, and nothing else is lost.
+    #[test]
+    fn a_write_that_fails_part_way_costs_one_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.jsonl");
+        let mut writer = ChainWriter::open(&path).unwrap();
+        writer.append("a", fields(1)).unwrap();
+        writer.append("b", fields(2)).unwrap();
+        writer.cut_next_write = Some(17);
+        assert!(writer.append("lost", fields(3)).is_err());
+        writer.append("c", fields(4)).unwrap();
+        writer.append("d", fields(5)).unwrap();
+        // One that fails before anything is written leaves nothing to end.
+        writer.cut_next_write = Some(0);
+        assert!(writer.append("lost", fields(6)).is_err());
+        writer.append("e", fields(7)).unwrap();
+        drop(writer);
+
+        let all = lines(&path);
+        assert_eq!(all.len(), 6, "{all:?}");
+        assert_eq!(all[2].len(), 17);
+        let report = verify(std::slice::from_ref(&path)).unwrap();
+        assert_eq!(report.issues.len(), 1, "{report:?}");
+        assert_eq!(report.issues[0].line, 3);
+        assert_eq!(report.records, 5);
+        assert_eq!(report.head.unwrap().0, 5);
     }
 
     #[test]

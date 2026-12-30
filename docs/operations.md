@@ -1072,6 +1072,9 @@ Operating it:
   the file. The node keeps serving, says so on stderr, and counts it in
   `hoike_audit_log_write_failures_total`; the event is still on the
   diagnostic stream. Alert on that counter if the file is your record.
+  A write that got part of a line down before it failed leaves that part
+  as a line of its own, which `verify` reports once, like a record cut
+  short by a crash; the records after it are whole and chained to it.
   `hoike_audit_log_records_total` counts what was written.
 - **Durability.** A record is handed to the operating system when the event
   happens and is not forced to disk, so a power loss can lose the last few.
