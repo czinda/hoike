@@ -859,10 +859,28 @@ where
 
     let buckets: Vec<&[PreparedEntry]> = prepared.chunks(bucket_size).collect();
     // One signed response per bucket: its entry keys and its DER.
+    // Set by the thread that fails, so that the others stop: the pass has
+    // failed, and every further signature is a call to the key (an HSM, a
+    // KMS) for a response nobody will publish.
+    let failed = std::sync::atomic::AtomicBool::new(false);
+    struct OnFailure<'a>(&'a std::sync::atomic::AtomicBool, bool);
+    impl Drop for OnFailure<'_> {
+        fn drop(&mut self) {
+            if !self.1 {
+                self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
     let sign_buckets = |buckets: &[&[PreparedEntry]]| -> Result<Vec<SignedBucket>> {
+        // Dropped unfinished on an error and on a panic alike.
+        let mut finished = OnFailure(&failed, false);
         let mut shared = SharedSigner(signer);
         let mut signed = Vec::with_capacity(buckets.len());
         for bucket in buckets {
+            if failed.load(std::sync::atomic::Ordering::Relaxed) {
+                // Another thread's error is the one reported.
+                break;
+            }
             let mut response_builder = OcspResponseBuilder::new(responder_id.clone());
             let mut all_keys: Vec<[u8; 32]> = Vec::new();
             for entry in *bucket {
@@ -877,6 +895,7 @@ where
                 .map_err(SignError::from)?;
             signed.push((all_keys, ocsp_response.to_der().map_err(SignError::Der)?));
         }
+        finished.1 = true;
         Ok(signed)
     };
 
@@ -892,16 +911,23 @@ where
                 .chunks(share)
                 .map(|part| scope.spawn(|| sign_buckets(part)))
                 .collect();
-            workers
+            // Every thread is joined before any result is looked at: a
+            // thread left to the scope to join takes the whole process with
+            // it if it panicked.
+            let joined: Vec<_> = workers.into_iter().map(|worker| worker.join()).collect();
+            joined
                 .into_iter()
-                .map(|worker| {
-                    worker
-                        .join()
-                        .map_err(|_| SignError::Config("a signing thread panicked".into()))?
+                .map(|outcome| {
+                    outcome.map_err(|_| SignError::Config("a signing thread panicked".into()))?
                 })
                 .collect::<Result<Vec<_>>>()
         })?
     };
+    if failed.load(std::sync::atomic::Ordering::Relaxed) {
+        // Unreachable while a failure is always some thread's `Err`; a share
+        // cut short must never reach the builder as if it were whole.
+        return Err(SignError::Config("a signing thread stopped early".into()));
+    }
 
     for (all_keys, response_der) in signed.into_iter().flatten() {
         add_shared_entries(builder, &all_keys, response_der, discriminator);
@@ -1479,6 +1505,122 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The demo key behind a counter: the call numbered `fails_at` is
+    /// refused, and with `then_panics` every call after it panics.
+    struct Faulty {
+        key: crate::EcdsaP256Signer,
+        calls: std::sync::atomic::AtomicUsize,
+        fails_at: usize,
+        then_panics: bool,
+    }
+
+    impl Signer<crate::EcdsaSignatureBytes> for Faulty {
+        fn try_sign(
+            &self,
+            msg: &[u8],
+        ) -> std::result::Result<crate::EcdsaSignatureBytes, signature::Error> {
+            let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            // Long enough for the other threads to be told.
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            if call == self.fails_at {
+                return Err(signature::Error::new());
+            }
+            if call > self.fails_at && self.then_panics {
+                panic!("the token went away");
+            }
+            self.key.try_sign(msg)
+        }
+    }
+
+    impl DynSignatureAlgorithmIdentifier for Faulty {
+        fn signature_algorithm_identifier(&self) -> spki::Result<AlgorithmIdentifierOwned> {
+            self.key.signature_algorithm_identifier()
+        }
+    }
+
+    fn sign_with(faulty: &Faulty, certificates: usize, threads: usize) -> Result<()> {
+        let ca = test_ca();
+        let snapshot = large_snapshot(certificates);
+        let sha256_oid = const_oid::ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.2.1");
+        let sha1_oid = const_oid::ObjectIdentifier::new_unwrap("1.3.14.3.2.26");
+        let responder_id = ResponderId::ByKey(
+            OctetString::new(Sha1::digest(&ca.issuer_key_bytes).to_vec()).unwrap(),
+        );
+        let config = GenerationConfig::default();
+        let prepared = prepare_entries(
+            &snapshot,
+            &config,
+            &sha256_oid,
+            &sha1_oid,
+            &Sha256::digest(&ca.issuer_name_der),
+            &Sha256::digest(&ca.issuer_key_bytes),
+            &Sha1::digest(&ca.issuer_name_der),
+            &Sha1::digest(&ca.issuer_key_bytes),
+            ocsp_time(snapshot.this_update).unwrap(),
+            snapshot.this_update + 3600,
+        )
+        .unwrap();
+        let manifest = ahu::Bundle::from_bytes(
+            &produce_bundle::<_, crate::EcdsaSignatureBytes>(
+                &ca,
+                &large_snapshot(1),
+                &config,
+                &mut crate::EcdsaP256Signer::new(test_signing_key()),
+                |m| Ok(Sha256::digest(m).to_vec()),
+                None,
+            )
+            .unwrap(),
+        )
+        .unwrap()
+        .manifest;
+        let mut builder = BundleBuilder::new(manifest);
+        sign_and_add_entries(
+            &mut builder,
+            &prepared,
+            1,
+            threads,
+            faulty,
+            &responder_id,
+            None,
+            ocsp_time(snapshot.this_update).unwrap(),
+            0,
+        )
+    }
+
+    /// When one signing thread fails the pass has failed, and the others
+    /// stop asking the key for signatures nobody will use.
+    #[test]
+    fn a_failed_signing_thread_stops_the_others() {
+        let faulty = Faulty {
+            key: crate::EcdsaP256Signer::new(test_signing_key()),
+            calls: 0.into(),
+            fails_at: 0,
+            then_panics: false,
+        };
+        assert!(sign_with(&faulty, 400, 4).is_err());
+        let calls = faulty.calls.into_inner();
+        assert!(calls < 40, "{calls} signatures asked for of 400");
+    }
+
+    /// A signing thread that panics is an error of the pass, whichever
+    /// thread is found to have failed first.
+    #[test]
+    fn a_panic_in_a_signing_thread_is_an_error_not_a_panic() {
+        let faulty = Faulty {
+            key: crate::EcdsaP256Signer::new(test_signing_key()),
+            calls: 0.into(),
+            fails_at: 0,
+            then_panics: true,
+        };
+        let outcome =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sign_with(&faulty, 8, 4)));
+        assert!(
+            matches!(outcome, Ok(Err(_))),
+            "the pass panicked: {}",
+            outcome.is_err()
+        );
     }
 
     #[test]

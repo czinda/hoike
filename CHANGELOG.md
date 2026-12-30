@@ -253,6 +253,17 @@ incremental signing and chained admission.
   `an_urgent_pass_does_not_mix_signature_algorithms`
   (`crates/hoike-sign/tests/incremental_signing.rs`).
 
+- **A signing pass with `sign_threads` above 1 stops when one thread
+  fails.** The other threads went on to sign their whole share against the
+  key — on an HSM or a KMS, every remaining signature of a generation that
+  was already lost — before the error was reported. And a signing thread
+  that panicked while an earlier one had returned an error was never
+  joined, which turned the error into a panic of the signer process. All
+  threads are now told to stop and are joined, and the pass returns the
+  error. Tests: `a_failed_signing_thread_stops_the_others`,
+  `a_panic_in_a_signing_thread_is_an_error_not_a_panic`
+  (`crates/hoike-sign/src/generate.rs`).
+
 ## [0.4.0] — 2026-12-28
 
 Running more than one signer, moving only what changed, and seeing what a
