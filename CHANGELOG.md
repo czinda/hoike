@@ -336,6 +336,17 @@ incremental signing and chained admission.
   be. Test: `a_cache_from_another_issuer_key_is_not_a_replay_floor`
   (`crates/hoike-sign/tests/crl_fetch.rs`).
 
+- **Changelog feed: a backlog is read in one sync whatever the server's size
+  limit.** The feed asks for 5,000 changes at a time and took fewer as the end
+  of the log. 389 DS stops a search by a non-root bind at 2,000 entries, so
+  each sync applied 2,000 changes and stopped; after an outage or a bulk load
+  a revocation at the end of the backlog waited one batch interval per 2,000
+  changes ahead of it (the changelog covers the whole directory). The feed
+  now keeps reading while the directory answers `sizeLimitExceeded`. Test:
+  `a_read_cut_short_by_the_server_is_not_caught_up`
+  (`crates/hoike-sign/src/dogtag_sync.rs`); a backlog above 2,000 changes has
+  not been run against a directory.
+
 ## [0.4.0] — 2026-12-28
 
 Running more than one signer, moving only what changed, and seeing what a

@@ -1085,7 +1085,7 @@ impl DogtagSyncSource {
             // outside this binding's base, which were processed as no-ops.
             apply_changelog_batch(store, binding, &ops, last.changenumber, resume)?;
             cursor = last.changenumber;
-            if batch.entries.len() < CHANGELOG_BATCH_CAP as usize {
+            if batch.caught_up() {
                 return Ok(());
             }
         }
@@ -1297,6 +1297,19 @@ struct ChangelogEntry {
 /// result), ascending by `changenumber`.
 struct ChangelogBatch {
     entries: Vec<ChangelogEntry>,
+    /// The search ended with sizeLimitExceeded: the directory holds more
+    /// than it returned, whichever limit stopped it — the one this reader
+    /// asked for or a lower one of the server's.
+    truncated: bool,
+}
+
+impl ChangelogBatch {
+    /// Whether this read reached the end of the changelog. The result code
+    /// says so, not the number of entries: a server limit below
+    /// [`CHANGELOG_BATCH_CAP`] ends a read early with fewer.
+    fn caught_up(&self) -> bool {
+        !self.truncated
+    }
 }
 
 /// A changelog entry's staged effect on the mirror, resolved off the wire.
@@ -1621,13 +1634,14 @@ fn resolve_changelog_entries(
 }
 
 /// Check the completion of one `cn=changelog` search: success and the
-/// expected sizeLimitExceeded (rc 4, a capped read) pass; anything else
+/// expected sizeLimitExceeded (rc 4, a capped read) pass, and the answer is
+/// whether the read was capped; anything else
 /// fails the exchange classified — an absent backend
 /// ([`ChangelogFailure::Absent`]) carries its [`CHANGELOG_ABSENT`]
 /// marker so the dispatch can escalate to a plain full poll.
-fn changelog_search_completion(res: LdapResult) -> Result<()> {
+fn changelog_search_completion(res: LdapResult) -> Result<bool> {
     if res.rc == 0 || res.rc == 4 {
-        return Ok(());
+        return Ok(res.rc == 4);
     }
     match ChangelogFailure::of_result_code(res.rc) {
         ChangelogFailure::Absent => Err(SignError::Config(format!(
@@ -1670,13 +1684,13 @@ fn read_changelog(conn: &mut LdapConn, cursor: Option<&str>) -> Result<Changelog
     // the caller continues from the batch's last changenumber; anything
     // else fails the exchange classified (a missing `cn=changelog` base
     // escalates upstream, see `changelog_search_completion`).
-    changelog_search_completion(result.1)?;
+    let truncated = changelog_search_completion(result.1)?;
     let mut entries = Vec::with_capacity(result.0.len());
     for entry in result.0 {
         entries.push(parse_changelog_entry(&SearchEntry::construct(entry))?);
     }
     entries.sort_unstable_by_key(|entry| entry.changenumber);
-    Ok(ChangelogBatch { entries })
+    Ok(ChangelogBatch { entries, truncated })
 }
 
 /// Does the changelog still retain any entry with `changenumber <= cursor`?
@@ -3654,6 +3668,38 @@ mod tests {
             ChangelogFallback::Reconcile,
             "a detected gap is the reconciliation trigger, not base-absence"
         );
+    }
+
+    #[test]
+    fn a_read_cut_short_by_the_server_is_not_caught_up() {
+        let entry = |n| {
+            parsed_changelog_entry(
+                n,
+                "modify",
+                "cn=1,ou=certificateRepository,ou=ca,o=test",
+                None,
+                "20010909014650Z",
+            )
+        };
+        // 389 DS stops a non-root search at 2,000 entries, under the 5,000
+        // this reader asks for. The rest of the backlog is still there.
+        let batch = ChangelogBatch {
+            entries: (1..=2000).map(entry).collect(),
+            truncated: true,
+        };
+        assert!(!batch.caught_up());
+        // The same entries with a clean result are the whole log, and so is
+        // a full batch that happened to end the log.
+        let batch = ChangelogBatch {
+            entries: (1..=2000).map(entry).collect(),
+            truncated: false,
+        };
+        assert!(batch.caught_up());
+        let batch = ChangelogBatch {
+            entries: (1..=CHANGELOG_BATCH_CAP as u64).map(entry).collect(),
+            truncated: false,
+        };
+        assert!(batch.caught_up());
     }
 
     #[test]
