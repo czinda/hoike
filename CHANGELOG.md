@@ -347,6 +347,16 @@ incremental signing and chained admission.
   (`crates/hoike-sign/src/dogtag_sync.rs`); a backlog above 2,000 changes has
   not been run against a directory.
 
+- **A full read of the directory refuses one serial on two records.** The
+  syncrepl, timestamp and changelog batches already refused it; the
+  `fullpoll` feed and every reconciliation did not, and the mirror kept
+  whichever record the search returned last — a `VALID` and a `REVOKED`
+  record with one serial were signed by the order of a search. The sync now
+  fails with `duplicate certificate serial <hex> in source` and the mirror is
+  left as it was. Test:
+  `a_full_read_with_one_serial_twice_is_refused_before_any_write`
+  (`crates/hoike-sign/src/dogtag_sync.rs`).
+
 ## [0.4.0] — 2026-12-28
 
 Running more than one signer, moving only what changed, and seeing what a

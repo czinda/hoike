@@ -1124,7 +1124,28 @@ impl DogtagSyncSource {
 /// (value-diffing upsert plus delete of absent serials) and the binding's
 /// meta records the reconciliation. Split from the LDAP exchange so
 /// reconciliation behavior is testable without a directory.
+/// Refuse a full read that carries one serial twice.
+///
+/// Two directory entries with one serial is a clone misconfiguration, and
+/// the store's (binding, serial) key keeps whichever arrived last: one
+/// `VALID` and one `REVOKED` record would be signed `good` or `revoked` by
+/// the order of a search. The incremental batches refuse this before any
+/// write; a full read does too.
+fn reject_duplicate_serials(records: &[StoredRecord]) -> Result<()> {
+    let mut serials = BTreeSet::new();
+    for record in records {
+        if !serials.insert(record.serial.as_slice()) {
+            return Err(SignError::Config(format!(
+                "duplicate certificate serial {} in source",
+                hex::encode(&record.serial)
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn apply_full_poll(store: &Store, binding: &str, records: Vec<StoredRecord>) -> Result<()> {
+    reject_duplicate_serials(&records)?;
     let now = crate::source::unix_now()?;
     let rows: Vec<MirrorRow> = records.iter().map(|r| r.to_row(None, now)).collect();
     let record_count = rows.len() as u64;
@@ -1959,6 +1980,7 @@ fn apply_changelog_reconciliation(
     max_changenumber: u64,
     resume: Option<&MirrorMeta>,
 ) -> Result<()> {
+    reject_duplicate_serials(&records)?;
     degrade_changelog_position(store, binding, resume)?;
     let now = crate::source::unix_now()?;
     let rows: Vec<MirrorRow> = records.iter().map(|r| r.to_row(None, now)).collect();
@@ -2730,6 +2752,49 @@ mod tests {
         assert_eq!(store.snapshot_rows("source-a").unwrap(), before_rows);
         assert_eq!(store.get_meta("source-a").unwrap().unwrap(), before_meta);
         assert_eq!(store.point_lookup("source-a", &[0xff]).unwrap(), None);
+    }
+
+    #[test]
+    fn a_full_read_with_one_serial_twice_is_refused_before_any_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_store(dir.path());
+        apply_full_poll(
+            &store,
+            "ca",
+            vec![stored_record(&[0x01], Some((55, Some(1))), false, None)],
+        )
+        .unwrap();
+        let before = (
+            store.snapshot_rows("ca").unwrap(),
+            store.get_meta("ca").unwrap(),
+        );
+
+        // Two records, one serial, one revoked and one not: which the
+        // mirror kept depended on the order the directory returned them in.
+        let twice = || {
+            vec![
+                stored_record(&[0x01], Some((55, Some(1))), false, None),
+                stored_record(&[0x02], None, false, None),
+                stored_record(&[0x01], None, false, None),
+            ]
+        };
+        let refused = apply_full_poll(&store, "ca", twice()).unwrap_err();
+        assert!(
+            refused
+                .to_string()
+                .contains("duplicate certificate serial 01"),
+            "{refused}"
+        );
+        let refused = apply_changelog_reconciliation(&store, "ca", twice(), 7, before.1.as_ref())
+            .unwrap_err();
+        assert!(refused.to_string().contains("duplicate"), "{refused}");
+        assert_eq!(
+            (
+                store.snapshot_rows("ca").unwrap(),
+                store.get_meta("ca").unwrap()
+            ),
+            before
+        );
     }
 
     #[test]
