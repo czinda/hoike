@@ -32,6 +32,8 @@ enum Behaviour {
     },
     Status(u16),
     Redirect(String),
+    /// The same, this long after the request.
+    RedirectAfter(Duration, String),
     /// Read the request and send nothing for this long.
     Stall(Duration),
 }
@@ -118,6 +120,15 @@ fn serve(mut stream: TcpStream, behaviour: Behaviour, seen: &Mutex<Vec<String>>)
             &format!("Location: {location}\r\n"),
             b"",
         ),
+        Behaviour::RedirectAfter(wait, location) => {
+            std::thread::sleep(wait);
+            reply(
+                &mut stream,
+                "302 Found",
+                &format!("Location: {location}\r\n"),
+                b"",
+            );
+        }
         Behaviour::Stall(time) => std::thread::sleep(time),
     }
 }
@@ -397,6 +408,34 @@ fn redirects_are_followed_a_bounded_number_of_times() {
     let source = CrlUrlSource::new(settings(&ca, elsewhere.url(), dir.path())).unwrap();
     let err = source.snapshot(&ca.identity).unwrap_err().to_string();
     assert!(err.contains("refused a redirect"), "{err}");
+}
+
+/// `fetch_timeout_secs` is the time for the fetch, not for each host a
+/// redirect leads through.
+#[test]
+fn the_timeout_covers_the_whole_redirect_chain() {
+    let ca = ca();
+    let dir = tempfile::tempdir().unwrap();
+    let last = Server::start(Behaviour::Serve {
+        body: crl(&ca, 1, &[0x0a], 10, 3600),
+        etag: "\"one\"",
+    });
+    let wait = Duration::from_millis(1300);
+    let second = Server::start(Behaviour::RedirectAfter(wait, last.url()));
+    let first = Server::start(Behaviour::RedirectAfter(wait, second.url()));
+    let source = CrlUrlSource::new(CrlFetchSettings {
+        timeout: Duration::from_secs(2),
+        ..settings(&ca, first.url(), dir.path())
+    })
+    .unwrap();
+    let started = Instant::now();
+    let err = source.snapshot(&ca.identity).unwrap_err().to_string();
+    assert!(
+        err.contains("timed out") || err.contains("timeout"),
+        "{err}"
+    );
+    assert!(started.elapsed() < Duration::from_millis(2600));
+    assert!(last.requests().is_empty());
 }
 
 /// A cache whose two files disagree (a crash between the two writes) counts

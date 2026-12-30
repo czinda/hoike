@@ -14,9 +14,9 @@
 //!   `thisUpdate`) is refused, so a replayed CRL cannot un-revoke anything;
 //!   a cache read from disk counts only once it has authenticated against
 //!   the issuer certificate too (expired or not);
-//! * a size cap, connect and total timeouts, at most [`MAX_REDIRECTS`]
-//!   redirects and never from `https` to `http`, and no proxy taken from the
-//!   environment.
+//! * a size cap, a connect timeout and one total timeout for the fetch
+//!   (redirects included), at most [`MAX_REDIRECTS`] redirects and never
+//!   from `https` to `http`, and no proxy taken from the environment.
 //!
 //! Plain `http://` is acceptable for a CRL: it is signed, and RFC 5280
 //! distribution points are normally HTTP. The URL is operator configuration,
@@ -646,8 +646,24 @@ fn fetch(
     let conditional = validators
         .as_ref()
         .is_some_and(|(etag, modified)| etag.is_some() || modified.is_some());
+    // One deadline for the fetch, redirects included: the agent's own
+    // timeout starts again with every request.
+    let deadline = std::time::Instant::now() + settings.timeout;
     for _ in 0..=MAX_REDIRECTS {
-        let mut request = agent.get(url.as_str());
+        let left = deadline
+            .checked_duration_since(std::time::Instant::now())
+            .filter(|left| !left.is_zero())
+            .ok_or_else(|| {
+                format!(
+                    "timed out after {} s (following redirects)",
+                    settings.timeout.as_secs()
+                )
+            })?;
+        let mut request = agent
+            .get(url.as_str())
+            .config()
+            .timeout_global(Some(left))
+            .build();
         if let Some((etag, modified)) = &validators {
             if let Some(etag) = etag {
                 request = request.header("If-None-Match", etag);

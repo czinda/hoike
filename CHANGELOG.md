@@ -382,6 +382,13 @@ incremental signing and chained admission.
   parser. Test: `a_serial_is_read_one_way_wherever_it_is_written`
   (`crates/hoike-sign/src/dogtag_sync.rs`).
 
+- **CRL by URL: `fetch_timeout_secs` covers the redirects too.** Each
+  request of a redirect chain had the whole timeout to itself, so a fetch
+  through three redirects could take four times `fetch_timeout_secs`. The
+  time is now counted once from the first request. Test:
+  `the_timeout_covers_the_whole_redirect_chain`
+  (`crates/hoike-sign/tests/crl_fetch.rs`).
+
 ## [0.4.0] — 2026-12-28
 
 Running more than one signer, moving only what changed, and seeing what a
