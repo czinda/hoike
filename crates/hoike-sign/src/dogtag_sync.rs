@@ -59,6 +59,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use ldap3::{LdapConn, LdapConnSettings, LdapResult, Scope, SearchEntry, SearchOptions};
 
@@ -172,6 +173,17 @@ impl DogtagSyncConfig {
     }
 }
 
+/// How long connecting to the directory may take.
+const LDAP_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long one step of an exchange with the directory may take: the bind,
+/// and each wait for the next entry or the result of a search. It bounds
+/// silence, not the exchange: a refresh of any size passes as long as the
+/// directory keeps sending. Without it a directory that accepts the
+/// connection and stops answering held the sync, and with it the signer's
+/// passes for that CA, for as long as the process lived.
+const LDAP_OP_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 300 });
+
 /// Open an `LdapConn` honoring the configured transport security (FTP_ITC.1).
 ///
 /// - `"starttls"` sets `set_starttls(true)` so TLS is negotiated *before* the
@@ -183,7 +195,8 @@ impl DogtagSyncConfig {
 /// exactly that PEM anchor (via a rustls `ClientConfig` on the aws-lc-rs
 /// provider); otherwise the platform trust store is used.
 fn connect(ldap_url: &str, tls: &str, ca_cert: Option<&Path>) -> Result<LdapConn> {
-    let mut settings = LdapConnSettings::new();
+    // Covers the TCP connection, StartTLS and the TLS handshake.
+    let mut settings = LdapConnSettings::new().set_conn_timeout(LDAP_CONNECT_TIMEOUT);
 
     match tls {
         "starttls" => settings = settings.set_starttls(true),
@@ -719,7 +732,8 @@ impl DogtagSyncSource {
     ) -> Result<()> {
         use ldap3::controls::{EntryState, SyncDone, SyncInfo, SyncState, parse_syncinfo};
         let mut conn = connect(&config.ldap_url, &config.tls, config.ca_cert.as_deref())?;
-        conn.simple_bind(&config.bind_dn, &config.bind_password)
+        conn.with_timeout(LDAP_OP_TIMEOUT)
+            .simple_bind(&config.bind_dn, &config.bind_password)
             .map_err(|e| SignError::Config(format!("LDAP bind: {e}")))?
             .success()
             .map_err(|e| SignError::Config(format!("LDAP bind: {e}")))?;
@@ -742,6 +756,7 @@ impl DogtagSyncSource {
             val: Some(encode_sync_request(1, batch.cookie.as_deref())),
         };
         let mut search = conn
+            .with_timeout(LDAP_OP_TIMEOUT)
             .with_controls(vec![control])
             .streaming_search(
                 &config.base_dn,
@@ -866,7 +881,8 @@ impl DogtagSyncSource {
     /// cost is a full poll per batch, which is negligible at lab scale.
     fn do_full_poll(config: &DogtagSyncConfig, binding: &str, store: &Store) -> Result<()> {
         let mut conn = connect(&config.ldap_url, &config.tls, config.ca_cert.as_deref())?;
-        conn.simple_bind(&config.bind_dn, &config.bind_password)
+        conn.with_timeout(LDAP_OP_TIMEOUT)
+            .simple_bind(&config.bind_dn, &config.bind_password)
             .map_err(|e| SignError::Config(format!("LDAP bind: {e}")))?
             .success()
             .map_err(|e| SignError::Config(format!("LDAP bind: {e}")))?;
@@ -918,7 +934,8 @@ impl DogtagSyncSource {
         let mut attrs = DogtagSyncConfig::attrs();
         attrs.push("modifyTimestamp");
         let mut conn = connect(&config.ldap_url, &config.tls, config.ca_cert.as_deref())?;
-        conn.simple_bind(&config.bind_dn, &config.bind_password)
+        conn.with_timeout(LDAP_OP_TIMEOUT)
+            .simple_bind(&config.bind_dn, &config.bind_password)
             .map_err(|e| SignError::Config(format!("LDAP bind: {e}")))?
             .success()
             .map_err(|e| SignError::Config(format!("LDAP bind: {e}")))?;
@@ -1040,7 +1057,8 @@ impl DogtagSyncSource {
             return Self::reconcile_changelog(config, binding, store, resume);
         };
         let mut conn = connect(&config.ldap_url, &config.tls, config.ca_cert.as_deref())?;
-        conn.simple_bind(&config.bind_dn, &config.bind_password)
+        conn.with_timeout(LDAP_OP_TIMEOUT)
+            .simple_bind(&config.bind_dn, &config.bind_password)
             .map_err(|e| SignError::Config(format!("LDAP bind: {e}")))?
             .success()
             .map_err(|e| SignError::Config(format!("LDAP bind: {e}")))?;
@@ -1086,7 +1104,8 @@ impl DogtagSyncSource {
         resume: Option<&MirrorMeta>,
     ) -> Result<()> {
         let mut conn = connect(&config.ldap_url, &config.tls, config.ca_cert.as_deref())?;
-        conn.simple_bind(&config.bind_dn, &config.bind_password)
+        conn.with_timeout(LDAP_OP_TIMEOUT)
+            .simple_bind(&config.bind_dn, &config.bind_password)
             .map_err(|e| SignError::Config(format!("LDAP bind: {e}")))?
             .success()
             .map_err(|e| SignError::Config(format!("LDAP bind: {e}")))?;
@@ -1638,6 +1657,7 @@ fn read_changelog(conn: &mut LdapConn, cursor: Option<&str>) -> Result<Changelog
         }
     };
     let result = conn
+        .with_timeout(LDAP_OP_TIMEOUT)
         .with_search_options(SearchOptions::new().sizelimit(CHANGELOG_BATCH_CAP))
         .search(
             CHANGELOG_BASE_DN,
@@ -1666,6 +1686,7 @@ fn read_changelog(conn: &mut LdapConn, cursor: Option<&str>) -> Result<Changelog
 fn changelog_retains_history(conn: &mut LdapConn, cursor: u64) -> Result<bool> {
     let filter = format!("(&(objectclass=changelogentry)(changenumber<={cursor}))");
     let result = conn
+        .with_timeout(LDAP_OP_TIMEOUT)
         .with_search_options(SearchOptions::new().sizelimit(1))
         .search(
             CHANGELOG_BASE_DN,
@@ -1690,6 +1711,7 @@ fn read_max_changenumber(conn: &mut LdapConn) -> Result<u64> {
     let exists = |conn: &mut LdapConn, from: u64| -> Result<bool> {
         let filter = format!("(&(objectclass=changelogentry)(changenumber>={from}))");
         let result = conn
+            .with_timeout(LDAP_OP_TIMEOUT)
             .with_search_options(SearchOptions::new().sizelimit(1))
             .search(
                 CHANGELOG_BASE_DN,
@@ -1729,6 +1751,7 @@ fn read_max_changenumber(conn: &mut LdapConn) -> Result<u64> {
 /// exchange (fail-closed) rather than silently deleting.
 fn fetch_target_entry(conn: &mut LdapConn, target_dn: &str) -> Result<Option<StoredRecord>> {
     let result = conn
+        .with_timeout(LDAP_OP_TIMEOUT)
         .search(
             target_dn,
             Scope::Base,
@@ -1773,6 +1796,7 @@ fn search_certificates(
         Box::new(PagedResults::new(SEARCH_PAGE_SIZE)),
     ];
     let mut search = conn
+        .with_timeout(LDAP_OP_TIMEOUT)
         .streaming_search_with(adapters, base, Scope::Subtree, filter, attrs)
         .map_err(|e| SignError::Config(format!("LDAP search: {e}")))?;
     let mut entries = Vec::new();
@@ -2056,6 +2080,7 @@ impl RevocationSource for DogtagSyncSource {
 /// connection that fails is an error: nothing is known about the server.
 fn server_is_389ds(conn: &mut LdapConn) -> Result<bool> {
     let ldap3::SearchResult(entries, _) = conn
+        .with_timeout(LDAP_OP_TIMEOUT)
         .search("", Scope::Base, "(objectClass=*)", vec!["vendorName"])
         .map_err(|e| SignError::Config(format!("LDAP root DSE read: {e}")))?;
     Ok(entries.into_iter().any(|entry| {
@@ -3318,6 +3343,30 @@ mod tests {
         assert_eq!(meta.feed_kind, "timestamp");
         assert_eq!(meta.cursor, Some(generalized_time_from_unix(mtime + 10)));
         assert_eq!(meta.record_count, 2);
+    }
+
+    #[test]
+    fn a_directory_that_stops_answering_fails_the_sync() {
+        // Accepts the connection, reads the bind and never answers.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let held: Vec<_> = listener.incoming().flatten().collect();
+            drop(held);
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(open_store(dir.path()));
+        let mut config = test_config(&dir.path().join("cookie"));
+        config.ldap_url = format!("ldap://127.0.0.1:{port}");
+        let (done, outcome) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done.send(DogtagSyncSource::do_full_poll(&config, "ca", &store));
+        });
+        let outcome = outcome
+            .recv_timeout(LDAP_OP_TIMEOUT + std::time::Duration::from_secs(10))
+            .expect("the sync is still waiting for the directory");
+        let refused = outcome.unwrap_err().to_string();
+        assert!(refused.contains("LDAP bind"), "{refused}");
     }
 
     #[test]

@@ -309,6 +309,19 @@ incremental signing and chained admission.
   `check_warns_about_a_timestamp_feed_that_never_reconciles`
   (`crates/hoike-cli/src/main.rs`). No replicated directory has been run.
 
+- **A directory that stops answering no longer stops the signer.** The
+  `dogtag-sync` feeds set no timeout on the connection, the bind or any
+  search. A directory that accepted the connection and then said nothing, or
+  a firewall that dropped the flow during a refresh, held the sync for as
+  long as the process lived, and with it every later pass for that CA; the
+  edges served the last generation until it expired. Connecting (with
+  StartTLS and the TLS handshake) now has 30 seconds, and the bind and each
+  wait for the next entry or result of a search have five minutes; the limit
+  is on silence, so a long refresh that keeps arriving is not cut. The sync
+  then fails with the LDAP error and the next pass tries again. Test:
+  `a_directory_that_stops_answering_fails_the_sync`
+  (`crates/hoike-sign/src/dogtag_sync.rs`).
+
 ## [0.4.0] — 2026-12-28
 
 Running more than one signer, moving only what changed, and seeing what a
