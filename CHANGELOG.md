@@ -211,6 +211,21 @@ incremental signing and chained admission.
   Test: `a_delta_in_the_directory_is_not_chosen_as_the_bundle`
   (`crates/hoike-core/tests/bundle_selection.rs`).
 
+### Fixed
+
+- **A delta file is looked at again when it may have become useful.** The
+  directory poll remembered a `<label>.delta.ahu` by size and time before it
+  knew what came of it. A delta copied to a node ahead of the generation it
+  applies to was `other_base` then and never read again, though the base
+  arrived a poll later; and one whose installation failed on a full state
+  directory was not retried. The poll now remembers a file together with
+  the generation the node held, and does not remember a failure to read the
+  file or write state. Tests:
+  `a_delta_that_came_before_its_base_is_applied_when_the_base_arrives`
+  (`crates/hoike-core/tests/installation.rs`),
+  `a_delta_file_is_tried_again_after_a_failure_that_was_not_its_own`
+  (`crates/hoike-core/src/install.rs`).
+
 ## [0.4.0] — 2026-12-28
 
 Running more than one signer, moving only what changed, and seeing what a

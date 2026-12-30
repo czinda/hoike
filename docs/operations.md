@@ -477,7 +477,10 @@ that through ordinary admission. Nothing changes in an edge's configuration.
   is picked up by the reload poll; `hoike import --bundle <label>.delta.ahu`
   installs it on a stopped node. If the node does not hold the delta's base
   the file is ignored (`hoike import` says so and exits non-zero): copy the
-  full bundle. A node configured without `[[ca]]` blocks does not apply
+  full bundle. A running node looks at an ignored file again when the
+  generation it holds changes, so a delta that arrived before its base is
+  applied once the base has; and a delta whose installation failed on the
+  node's own disk is tried again at the next poll. A node configured without `[[ca]]` blocks does not apply
   delta files — it has no label to look for one under — and passes over
   them when it chooses its bundle: copy it the full bundle. (0.4.0 chose
   the delta as the newest bundle there and refused it, so nothing in the

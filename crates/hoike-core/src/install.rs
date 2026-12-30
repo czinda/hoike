@@ -662,6 +662,39 @@ mod fault_tests {
         assert_eq!(served(&node), (3, digest(&three)));
     }
 
+    /// A delta file whose installation failed for a reason that is not the
+    /// file's — here the snapshot could not be written — is tried again at
+    /// the next poll.
+    #[test]
+    fn a_delta_file_is_tried_again_after_a_failure_that_was_not_its_own() {
+        let f = Fixture::new();
+        let (one, two) = (f.bundle(1), f.bundle(2));
+        f.install(&one).unwrap();
+        let guard = StateDirectoryLock::acquire(&f.config.storage.state_db).unwrap();
+        let node =
+            crate::ResponderState::load(f.config.clone(), std::sync::Arc::new(guard)).unwrap();
+        std::fs::write(
+            f.config.delta_destination("a").unwrap(),
+            f.delta(&one, &two),
+        )
+        .unwrap();
+
+        fault_injection::set(0, FaultMode::BeforeRename);
+        let results = node.follow_delta_files();
+        fault_injection::clear();
+        assert!(results[0].outcome.is_err(), "{:?}", results[0].outcome);
+        assert_eq!(node.bundle_scopes()[0].epoch, 1);
+
+        let results = node.follow_delta_files();
+        assert_eq!(results.len(), 1, "the file is tried again");
+        assert!(
+            matches!(results[0].outcome, Ok(DeltaOutcome::Installed(_))),
+            "{:?}",
+            results[0].outcome
+        );
+        assert_eq!(node.bundle_scopes()[0].epoch, 2);
+    }
+
     #[test]
     fn a_delta_installs_the_bundle_it_stands_for() {
         let fixture = Fixture::new();

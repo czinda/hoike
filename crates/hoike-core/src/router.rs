@@ -312,14 +312,20 @@ pub struct ResponderState {
     writer_guard: Arc<StateDirectoryLock>,
     /// Per CA label, the newest revocation served and the last measured lag.
     propagation: Mutex<HashMap<String, Propagation>>,
-    /// The delta file last examined for each CA, by size and modification
-    /// time, so that a poll does not parse the same file again.
-    delta_files_seen: Mutex<HashMap<String, (u64, std::time::SystemTime)>>,
+    /// The delta file last examined for each CA — its size and modification
+    /// time — and the generation this node held for the CA once that was
+    /// done, so that a poll does not parse the same file again for the same
+    /// generation.
+    delta_files_seen: Mutex<HashMap<String, DeltaFileSeen>>,
     /// The bundle files as they were when startup or a poll last loaded
     /// them. `None` after a start that recovered from committed snapshots
     /// and after any reload that failed.
     polled_files: Mutex<Option<Vec<FileStamp>>>,
 }
+
+/// A delta file as it was examined: size, modification time, and the
+/// manifest digest of the generation held afterwards (`None`: none held).
+type DeltaFileSeen = (u64, std::time::SystemTime, Option<[u8; 32]>);
 
 /// What identifies one bundle file on disk without reading it.
 ///
@@ -905,19 +911,46 @@ impl ResponderState {
             let Ok(meta) = std::fs::metadata(&path) else {
                 continue;
             };
-            let stamp = (meta.len(), meta.modified().unwrap_or(std::time::UNIX_EPOCH));
-            {
-                let Ok(mut seen) = self.delta_files_seen.lock() else {
-                    continue;
-                };
-                if seen.get(&ca.label) == Some(&stamp) {
-                    continue;
-                }
-                seen.insert(ca.label.clone(), stamp);
+            let held = || {
+                self.committed
+                    .load()
+                    .iter()
+                    .find(|bundle| bundle.label == ca.label)
+                    .map(|bundle| bundle.manifest_digest)
+            };
+            let (len, modified) = (meta.len(), meta.modified().unwrap_or(std::time::UNIX_EPOCH));
+            // What a delta is to this node depends on the generation the
+            // node holds: one that came before its base is for this node
+            // once the base has. So the same file is looked at again when
+            // the generation held has changed since.
+            let examined = self
+                .delta_files_seen
+                .lock()
+                .is_ok_and(|seen| seen.get(&ca.label) == Some(&(len, modified, held())));
+            if examined {
+                continue;
             }
             let outcome = std::fs::read(&path)
                 .map_err(CoreError::from)
                 .and_then(|bytes| self.install_delta(&ca.label, &bytes));
+            // Remembered once it is decided: installed, not for this
+            // generation, or refused for what the file holds. A failure to
+            // read the file or to write state says nothing about the file,
+            // and the next poll tries again.
+            let undecided = matches!(
+                outcome,
+                Err(CoreError::Io(_)
+                    | CoreError::StateStore(_)
+                    | CoreError::StateLock(_)
+                    | CoreError::DurabilityUncertain { .. })
+            );
+            if let Ok(mut seen) = self.delta_files_seen.lock() {
+                if undecided {
+                    seen.remove(&ca.label);
+                } else {
+                    seen.insert(ca.label.clone(), (len, modified, held()));
+                }
+            }
             results.push(DeltaFileResult {
                 label: ca.label.clone(),
                 path,
