@@ -1435,7 +1435,13 @@ order: provision an `identity_key` and the `peer_identities` map on every node �
 set `auth_mode = "permissive"` fleet-wide (unsigned legacy broadcasts still
 accepted, forged signed frames already rejected) → let every node start signing
 → switch to `"required"`. Skipping to `"required"` before every peer is
-provisioned partitions the fleet's broadcast plane. `hoike check` reports the
+provisioned partitions the fleet's broadcast plane. While a node is
+permissive it takes an unsigned broadcast under any node name, so anything
+that can reach the gossip port can speak for a node that does not sign yet:
+do not stay in this mode longer than the rollout takes. Once a node has heard
+a peer's signed broadcast it drops unsigned ones under that peer's name until
+it restarts — so a peer that is switched *back* to not signing goes unheard by
+the nodes that heard it sign, until they restart. `hoike check` reports the
 effective mode and whether unsigned frames are accepted.
 
 ---

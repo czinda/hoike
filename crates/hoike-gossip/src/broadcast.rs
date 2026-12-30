@@ -189,6 +189,10 @@ pub struct HoikeBroadcastHandler {
     /// The latest dated statement admitted from each node for each scope:
     /// (origin, producer, issuer key hash) → `announced_at`.
     said: std::collections::HashMap<(String, String, Vec<u8>), u64>,
+    /// Nodes a signed statement has been admitted from since this node
+    /// started. Bounded by `gossip.peer_identities`: a name gets here only
+    /// with a signature by the key provisioned for it.
+    signs: std::collections::HashSet<String>,
 }
 
 impl HoikeBroadcastHandler {
@@ -201,6 +205,7 @@ impl HoikeBroadcastHandler {
             verifier,
             admitted: Default::default(),
             said: Default::default(),
+            signs: Default::default(),
         }
     }
 }
@@ -244,6 +249,27 @@ impl<T> foca::BroadcastHandler<T> for HoikeBroadcastHandler {
             serde_json::from_slice(payload).map_err(|e| BroadcastError(format!("decode: {e}")))?;
 
         if !msg.valid_bounds() {
+            return Ok(None);
+        }
+        // Permissive mode takes unsigned statements, under any name. A node
+        // that signs does not go back to not signing, so once a signed
+        // statement from a node has been admitted, an unsigned one under
+        // its name is somebody else's: without this, anything that reaches
+        // the gossip port could speak as the signer — date a statement
+        // ahead to shut out the signer's own, or say what a stale node
+        // holds — for as long as any node of the fleet is still permissive.
+        // (`Accept` returns the payload inside a signed frame, or the whole
+        // of an unsigned one.)
+        let signed = payload.len() != data.len();
+        if signed {
+            if self.verifier.binds_origins() && !self.signs.contains(msg.origin_node()) {
+                self.signs.insert(msg.origin_node().to_string());
+            }
+        } else if self.signs.contains(msg.origin_node()) {
+            tracing::warn!(
+                origin = %msg.origin_node(),
+                "unsigned gossip message under the name of a node that signs; dropped"
+            );
             return Ok(None);
         }
         self.admitted
@@ -474,6 +500,14 @@ mod tests {
         };
         let payload = serde_json::to_vec(&msg).unwrap();
 
+        // Plain unsigned payload from the peer, which has not started
+        // signing yet → admitted: the rollout window.
+        let key = handler
+            .receive_item(&payload, None::<&()>)
+            .expect("permissive node decodes unsigned too");
+        assert!(key.is_some());
+        assert_eq!(rx.try_recv().unwrap().epoch(), 11);
+
         // Signed frame from the provisioned peer → verified and admitted.
         let framed = signer.frame(&payload);
         let key = handler
@@ -482,10 +516,41 @@ mod tests {
         assert!(key.is_some());
         assert_eq!(rx.try_recv().unwrap().epoch(), 11);
 
-        // Plain unsigned payload from the same peer → still admitted.
+        // The peer signs now. An unsigned payload under its name is not
+        // the peer: dropped, whatever it says — here, dated ahead, which
+        // would otherwise shut out the peer's own later statements.
+        let mut spoofed = msg.clone();
+        if let GossipMessage::GenerationAnnouncement { announced_at, .. } = &mut spoofed {
+            *announced_at = now_unix() + STATEMENT_MAX_AHEAD_SECS;
+        }
+        for unsigned in [payload.clone(), serde_json::to_vec(&spoofed).unwrap()] {
+            let key = handler
+                .receive_item(&unsigned, None::<&()>)
+                .expect("drop is not a decode error");
+            assert!(key.is_none(), "unsigned under a signing node's name");
+            assert!(rx.try_recv().is_err());
+        }
+        // Its own dated, signed statement is still heard.
+        let mut dated = msg.clone();
+        if let GossipMessage::GenerationAnnouncement { announced_at, .. } = &mut dated {
+            *announced_at = now_unix();
+        }
         let key = handler
-            .receive_item(&payload, None::<&()>)
-            .expect("permissive node decodes unsigned too");
+            .receive_item(
+                &signer.frame(&serde_json::to_vec(&dated).unwrap()),
+                None::<&()>,
+            )
+            .unwrap();
+        assert!(key.is_some());
+        assert_eq!(rx.try_recv().unwrap().epoch(), 11);
+        // A node that has not signed is still taken unsigned.
+        let mut other = msg.clone();
+        if let GossipMessage::GenerationAnnouncement { origin_node, .. } = &mut other {
+            *origin_node = "node-b".into();
+        }
+        let key = handler
+            .receive_item(&serde_json::to_vec(&other).unwrap(), None::<&()>)
+            .unwrap();
         assert!(key.is_some());
         assert_eq!(rx.try_recv().unwrap().epoch(), 11);
 

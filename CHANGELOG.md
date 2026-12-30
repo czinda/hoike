@@ -82,6 +82,23 @@ client of the OCSP listener, to stop a node doing its work.
   (`crates/hoike-server/tests/bundle_publish_slots.rs`),
   `a_transfer_keeps_its_slot_until_the_body_is_sent_or_the_deadline`.
 
+- **Permissive gossip: a node that signs cannot be spoken for unsigned.**
+  With `gossip.auth_mode = "permissive"`, an unsigned broadcast was accepted
+  under any node name, including the name of a peer whose key is provisioned
+  and which signs. Anything that could reach the gossip port could announce
+  as the signer — dated five minutes ahead, which made every receiver drop
+  the signer's own announcements as "not later" — or state what a stale edge
+  holds. A node now drops unsigned broadcasts under the name of any peer it
+  has heard a signed broadcast from since it started. A peer that has not
+  started signing is still accepted unsigned, as the staged rollout needs;
+  `"required"` is unchanged. **If you switch a peer back from signing to not
+  signing, restart the nodes that heard it sign.** The per-node fleet gauges
+  (`hoike_fleet_node_epochs_behind`, `hoike_fleet_node_last_heard_seconds`)
+  are both limited to the first 4096 node names a process sees; the first of
+  them had no limit. Test:
+  `permissive_handler_decodes_signed_and_unsigned_from_provisioned_peer`
+  (`crates/hoike-gossip/src/broadcast.rs`).
+
 ## [0.4.0] — 2026-12-28
 
 Running more than one signer, moving only what changed, and seeing what a

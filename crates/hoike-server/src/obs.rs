@@ -542,13 +542,18 @@ mod imp {
         };
         let last_seen = guard.get_or_insert_with(Default::default);
         for n in nodes {
+            // A node name is a label value, and a series is never taken
+            // back. In `required` mode a name needs a signature by its
+            // provisioned key; in `permissive` mode anything that reaches
+            // the gossip port can invent names, and the table they come
+            // from forgets a name after an hour and takes another. So both
+            // series are limited to the first 4096 names this process sees.
+            if last_seen.len() >= 4096 && !last_seen.contains_key(&n.node) {
+                continue;
+            }
             metrics::gauge!("hoike_fleet_node_epochs_behind", "node" => n.node.clone())
                 .set(n.epochs_behind as f64);
-            // Bounded: a table row needs a signed announcement from a known
-            // peer, and the table itself is capped.
-            if last_seen.len() < 4096 || last_seen.contains_key(&n.node) {
-                last_seen.insert(n.node.clone(), n.last_seen_unix);
-            }
+            last_seen.insert(n.node.clone(), n.last_seen_unix);
         }
         for (node, at) in last_seen.iter() {
             metrics::gauge!("hoike_fleet_node_last_heard_seconds", "node" => node.clone())
