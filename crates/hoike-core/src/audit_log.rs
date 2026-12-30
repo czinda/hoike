@@ -89,6 +89,57 @@ pub fn load_checkpoint_public(path: &Path) -> io::Result<VerifyingKey> {
     key.map_err(|e| bad_key(path, format!("not an Ed25519 public key: {e}")))
 }
 
+/// The pace of an audit event that anyone who can send a request can cause.
+///
+/// An audit record costs a line in a file that is kept, and a lock every
+/// other record waits for. An event a client causes at will — a request for
+/// a serial no bundle holds — is therefore recorded at most once an
+/// interval, with the number passed over since the record before; the
+/// request counters count every one.
+#[derive(Debug, Default)]
+pub struct Paced {
+    /// Unix seconds of the last record; zero before the first.
+    last: std::sync::atomic::AtomicU64,
+    passed_over: std::sync::atomic::AtomicU64,
+}
+
+impl Paced {
+    pub const fn new() -> Self {
+        Self {
+            last: std::sync::atomic::AtomicU64::new(0),
+            passed_over: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    /// Whether the event that happened at `now` (unix seconds) is one to
+    /// record, at most one every `every` seconds: `Some` with the number
+    /// of events passed over since the last recorded one, `None` when this
+    /// one is passed over too.
+    pub fn due(&self, now: u64, every: u64) -> Option<u64> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let last = self.last.load(Relaxed);
+        let due = last == 0 || now.saturating_sub(last) >= every;
+        if due
+            && self
+                .last
+                .compare_exchange(last, now.max(1), Relaxed, Relaxed)
+                .is_ok()
+        {
+            return Some(self.passed_over.swap(0, Relaxed));
+        }
+        self.passed_over.fetch_add(1, Relaxed);
+        None
+    }
+
+    /// [`due`](Self::due) at the present time.
+    pub fn due_now(&self, every: u64) -> Option<u64> {
+        self.due(unix_ms() / 1000, every)
+    }
+}
+
+/// Seconds between two records of one client-caused audit event.
+pub const CLIENT_EVENT_INTERVAL_SECS: u64 = 10;
+
 /// `prev` of the first record of a chain.
 pub const GENESIS: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
@@ -989,6 +1040,21 @@ mod tests {
         assert_eq!(report.issues[0].line, 3);
         assert_eq!(report.records, 5);
         assert_eq!(report.head.unwrap().0, 5);
+    }
+
+    #[test]
+    fn a_paced_event_is_recorded_once_an_interval_with_the_count_between() {
+        let paced = Paced::new();
+        assert_eq!(paced.due(1000, 10), Some(0), "the first is recorded");
+        for _ in 0..500 {
+            assert_eq!(paced.due(1000, 10), None);
+        }
+        assert_eq!(paced.due(1009, 10), None);
+        assert_eq!(paced.due(1010, 10), Some(501));
+        assert_eq!(paced.due(1011, 10), None);
+        // A clock set back passes events over; it does not open the gate.
+        assert_eq!(paced.due(900, 10), None);
+        assert_eq!(paced.due(1020, 10), Some(2));
     }
 
     #[test]

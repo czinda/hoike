@@ -289,6 +289,22 @@ These are findings of a review of 0.4.0's audit file.
   `the_chain_goes_on_through_a_rotation_and_a_restart`
   (`crates/hoike-core/src/audit_log.rs`).
 
+- **Requests no longer set the size and pace of the audit trail.** Every
+  request for a serial no bundle holds wrote a `request_rejected` audit
+  event, and every hit on a serial two scopes hold a `routing_collision`.
+  With `[audit]` each is a line in a kept file, written under a lock every
+  other audit record waits for, on the thread that answers the request: a
+  client of the unauthenticated listener could grow the file without bound,
+  and once the disk filled, the records of logins, installations and key
+  changes were the ones lost. Both events are now recorded at most once
+  every 10 seconds, with `unrecorded_since_last`; the request counters count
+  every one as before. **If you count `request_rejected` records, count
+  `hoike_requests_total{status="unauthorized"}` instead.** Tests:
+  `requests_do_not_set_the_pace_of_the_audit_trail`
+  (`crates/hoike-server/tests/audit_volume.rs`),
+  `a_paced_event_is_recorded_once_an_interval_with_the_count_between`
+  (`crates/hoike-core/src/audit_log.rs`).
+
 ### Fixed
 
 - **A failed audit write no longer takes the next record with it.** A write

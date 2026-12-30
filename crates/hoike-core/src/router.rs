@@ -1096,25 +1096,36 @@ fn find_entry<'m>(
         crate::certid::alternate_entry_key(&cert_id.certid_der).and_then(|other| search(&other))
     })?;
 
+    // Any client can ask for a serial two scopes hold, as often as it
+    // likes: the collision is said at a bounded pace, with how many were
+    // passed over. The server counts every one
+    // (`hoike_routing_collisions_total`, from `LookupResult::scopes_matched`).
+    static SAID: crate::audit_log::Paced = crate::audit_log::Paced::new();
     if found.matched > 1 {
-        warn!(
-            count = found.matched,
-            serial = hex::encode(&cert_id.serial_number),
-            issuer_key_hash = hex::encode(&cert_id.issuer_key_hash),
-            answered_from = found.entry.ca_label,
-            "multiple scopes hold entry for same serial — answering from first by config order"
-        );
-        // Audited as well as logged: a wrong-status investigation starts
-        // from the audit trail, and the warn! line above can be filtered out
-        // by level.
-        warn!(
-            target: "audit",
-            event = "routing_collision",
-            scopes = found.matched,
-            serial = %hex::encode(&cert_id.serial_number),
-            ca = found.entry.ca_label,
-            "several CA scopes answer for one serial"
-        );
+        if let Some(unrecorded_since_last) =
+            SAID.due_now(crate::audit_log::CLIENT_EVENT_INTERVAL_SECS)
+        {
+            warn!(
+                count = found.matched,
+                serial = hex::encode(&cert_id.serial_number),
+                issuer_key_hash = hex::encode(&cert_id.issuer_key_hash),
+                answered_from = found.entry.ca_label,
+                unrecorded_since_last,
+                "multiple scopes hold entry for same serial — answering from first by config order"
+            );
+            // Audited as well as logged: a wrong-status investigation starts
+            // from the audit trail, and the warn! line above can be filtered
+            // out by level.
+            warn!(
+                target: "audit",
+                event = "routing_collision",
+                scopes = found.matched,
+                serial = %hex::encode(&cert_id.serial_number),
+                ca = found.entry.ca_label,
+                unrecorded_since_last,
+                "several CA scopes answer for one serial"
+            );
+        }
     }
     Some(found)
 }

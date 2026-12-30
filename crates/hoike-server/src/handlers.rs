@@ -396,12 +396,22 @@ fn unauthorized_miss(cert_id: &hoike_core::ParsedCertId) -> (Response, &'static 
         "no entry — returning unauthorized"
     );
     crate::obs::record_certid_alg(UNKNOWN_CA, &cert_id.hash_alg_oid);
-    crate::obs::audit!(
-        event = "request_rejected",
-        reason = "unauthorized",
-        serial = %hex::encode(&cert_id.serial_number),
-        "no bundle entry for requested serial"
-    );
+    // Anyone can send these, at any rate, and an audit record is a line in
+    // a file that is kept: one is recorded at most every few seconds, with
+    // the number passed over since. `hoike_requests_total{status=
+    // "unauthorized"}` counts every one.
+    static RECORDED: hoike_core::audit_log::Paced = hoike_core::audit_log::Paced::new();
+    if let Some(unrecorded_since_last) =
+        RECORDED.due_now(hoike_core::audit_log::CLIENT_EVENT_INTERVAL_SECS)
+    {
+        crate::obs::audit!(
+            event = "request_rejected",
+            reason = "unauthorized",
+            serial = %hex::encode(&cert_id.serial_number),
+            unrecorded_since_last,
+            "no bundle entry for requested serial"
+        );
+    }
     (
         ocsp_error_response(UNAUTHORIZED),
         UNKNOWN_CA,

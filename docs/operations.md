@@ -1000,6 +1000,15 @@ carries the operationally significant events: `bundle_admission`,
 `audit_log_opened` and `audit_checkpoint` (in the audit file only). Route it to a longer-retention sink
 than ordinary diagnostics.
 
+Two of these a client of the OCSP listener causes at will: `request_rejected`
+(a request for a serial no bundle holds) and `routing_collision`. Each is
+recorded at most once every 10 seconds, and the record carries
+`unrecorded_since_last`, the number passed over since the record before it.
+Every request is counted, whatever is recorded:
+`hoike_requests_total{status="unauthorized"}` and
+`hoike_routing_collisions_total`. The audit trail is the record of what was
+done to the node; its size and pace are not something a client sets.
+
 ### The audit file
 
 ```toml
@@ -1220,7 +1229,7 @@ What happens when something on the way is down:
 | The collector | hoike does not know and does not wait. journald keeps the entries on the node; `systemd-journal-upload` keeps its position and sends from there when the collector answers again. Nothing is lost unless journald discards the entries first: size `SystemMaxUse=` and retention for your longest outage. |
 | journald on the node | The record is in the file and not in the journal. hoike keeps serving, says so on stderr, and counts it in `hoike_audit_log_journal_failures_total`. The collector's copy then has a gap, which `verify` reports there as a break. |
 | journald at start | A node with `journal = true` and no journald socket does not start. `hoike check` reports it. |
-| journald's rate limit is reached | journald drops entries without telling hoike (default 10 000 per 30 s per unit). `request_rejected` events can reach that under a flood. The collector's copy has a gap; the node's file does not. Raise `LogRateLimitBurst=` in the unit if the collector's copy must be whole under load. |
+| journald's rate limit is reached | journald drops entries without telling hoike (default 10 000 per 30 s per unit). Events a client causes are paced (above), so this takes an unusual burst of the others. The collector's copy has a gap; the node's file does not. Raise `LogRateLimitBurst=` in the unit if the collector's copy must be whole under load. |
 
 A gap at the collector is not a loss: the node's file has every record, and
 the two can be compared.
