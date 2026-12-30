@@ -132,3 +132,57 @@ allow_unauthenticated_bundles = true
         "epoch-5 bundle (key 0x11) should NOT be loaded"
     );
 }
+
+/// A delta carries its target's epoch and has the `.ahu` extension. A node
+/// without `[[ca]]` blocks chooses its bundle by reading every `.ahu` file in
+/// the directory; a delta there is not a bundle to choose.
+#[test]
+fn a_delta_in_the_directory_is_not_chosen_as_the_bundle() {
+    let dir = tempfile::tempdir().unwrap();
+    let held = build_bundle_at_epoch(5, &[([0x11; 32], b"held")]);
+    let next = build_bundle_at_epoch(6, &[([0x11; 32], b"held"), ([0x22; 32], b"next")]);
+    let delta = ahu::build_delta(
+        &ahu::Bundle::from_bytes(&held).unwrap(),
+        &ahu::Bundle::from_bytes(&next).unwrap(),
+        |_| Ok(Vec::new()),
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("ca.ahu"), &held).unwrap();
+
+    let config_path = dir.path().join("hoike.toml");
+    std::fs::write(
+        &config_path,
+        format!(
+            "[server]\nmode = \"edge\"\nlisten = \"127.0.0.1:0\"\n[storage]\nbundle_dir = \
+             \"{dir}\"\nstate_db = \"{dir}/state\"\nallow_unauthenticated_bundles = true\n",
+            dir = dir.path().display()
+        ),
+    )
+    .unwrap();
+    let config = hoike_core::Config::from_file(&config_path).unwrap();
+    hoike_core::StateStore::initialize(&config.storage.state_db.join("state.json")).unwrap();
+    let guard = std::sync::Arc::new(
+        hoike_core::StateDirectoryLock::acquire(&config.storage.state_db).unwrap(),
+    );
+    let state = hoike_core::ResponderState::load(config, guard).unwrap();
+    let epoch = |state: &hoike_core::ResponderState| state.bundle_scopes()[0].epoch;
+    assert_eq!(epoch(&state), 5);
+
+    // The delta alone: the highest epoch in the directory, and not a bundle.
+    std::fs::write(dir.path().join("ca.delta.ahu"), &delta).unwrap();
+    state
+        .reload()
+        .expect("the bundle that is there still loads");
+    assert_eq!(epoch(&state), 5);
+
+    // With the bundle it stands for beside it — in another file, as the
+    // newest is found by reading them all — that bundle is chosen, whichever
+    // of the two the directory lists first.
+    std::fs::write(dir.path().join("a-next.ahu"), &next).unwrap();
+    state.reload().unwrap();
+    assert_eq!(epoch(&state), 6);
+    std::fs::remove_file(dir.path().join("a-next.ahu")).unwrap();
+    std::fs::write(dir.path().join("z-next.ahu"), &next).unwrap();
+    state.reload().unwrap();
+    assert_eq!(epoch(&state), 6);
+}

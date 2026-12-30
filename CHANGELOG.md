@@ -200,6 +200,17 @@ incremental signing and chained admission.
   `a_running_node_serves_what_it_committed_when_publication_fails`
   (`crates/hoike-core/src/install.rs`).
 
+- **A delta file no longer stops a node without `[[ca]]` blocks loading
+  its bundle.** Such a node serves the `.ahu` file with the highest epoch
+  in its bundle directory. A delta has that extension and the epoch of the
+  bundle it produces: copied there alone it was chosen and refused on every
+  poll, and copied with its bundle the two tied and the directory's listing
+  order decided — so an urgent generation could go unserved until the next
+  scheduled one. Deltas are now passed over in that choice. Such a node
+  still does not apply them (`docs/operations.md`, "Delta generations").
+  Test: `a_delta_in_the_directory_is_not_chosen_as_the_bundle`
+  (`crates/hoike-core/tests/bundle_selection.rs`).
+
 ## [0.4.0] — 2026-12-28
 
 Running more than one signer, moving only what changed, and seeing what a

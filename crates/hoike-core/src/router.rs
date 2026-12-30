@@ -1327,6 +1327,18 @@ fn find_newest_bundle(dir: &Path) -> Result<std::path::PathBuf> {
     let mut best: Option<(std::path::PathBuf, u64)> = None;
     for path in &ahu_files {
         let max_epoch = match ahu::Bundle::from_file(path) {
+            // A delta has the extension and its target's epoch, and is
+            // never what is served. Chosen, it is refused at admission and
+            // the bundle beside it is not loaded. (It is not applied here
+            // either: that needs a `[[ca]]` block to name the bundle it
+            // belongs to.)
+            Ok(bundle) if bundle.manifest.bundle_type == ahu::BundleType::Delta => {
+                tracing::debug!(
+                    path = %path.display(),
+                    "a delta is not a bundle to serve; not considered"
+                );
+                continue;
+            }
             Ok(bundle) => bundle
                 .manifest
                 .ca_scopes

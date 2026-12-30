@@ -477,7 +477,11 @@ that through ordinary admission. Nothing changes in an edge's configuration.
   is picked up by the reload poll; `hoike import --bundle <label>.delta.ahu`
   installs it on a stopped node. If the node does not hold the delta's base
   the file is ignored (`hoike import` says so and exits non-zero): copy the
-  full bundle.
+  full bundle. A node configured without `[[ca]]` blocks does not apply
+  delta files — it has no label to look for one under — and passes over
+  them when it chooses its bundle: copy it the full bundle. (0.4.0 chose
+  the delta as the newest bundle there and refused it, so nothing in the
+  directory was loaded while the delta lay in it.)
 - A delta generation ends when the generation it was built on ends. It buys
   revocation latency, not validity: the scheduled pass must still run. If the
   current generation has under five minutes left, or the signer holds none it
