@@ -184,6 +184,12 @@ pub struct SignedScope {
     /// Set when the pass kept responses of the generation before it
     /// (`incremental_signing`): how many certificates it kept and signed.
     pub carried_forward: Option<CarryForward>,
+    /// The serials the snapshot this generation was signed from reported
+    /// revoked: what the generation states, whatever the source says by the
+    /// time the pass has ended. `None` for a generation that was not signed
+    /// from one whole snapshot (a delta pass keeps the responses of the
+    /// generation before); [`revoked_in_generation`] reads those.
+    pub revoked: Option<std::collections::BTreeSet<crate::source::SerialBytes>>,
 }
 
 impl SignedScope {
@@ -749,6 +755,14 @@ fn sign_ca_scope_under(
         completeness_downgrade,
         bundle_id,
         carried_forward: carried,
+        revoked: Some(
+            snapshot
+                .entries
+                .iter()
+                .filter(|(_, status)| matches!(status, crate::CertificateStatus::Revoked { .. }))
+                .map(|(serial, _)| serial.clone())
+                .collect(),
+        ),
     })
 }
 
@@ -1125,6 +1139,7 @@ fn sign_ca_scope_delta_under(
             bytes: target_bytes,
             completeness_downgrade,
             carried_forward: None,
+            revoked: None,
         },
         delta,
         signed_serials,
@@ -1191,6 +1206,83 @@ pub fn revoked_serials_for_scope(
             matches!(status, crate::CertificateStatus::Revoked { .. }).then_some(serial)
         })
         .collect())
+}
+
+/// The serials the source reports revoked that need no off-cycle pass on a
+/// node holding `bundle`: the bundle states them revoked
+/// ([`revoked_in_generation`]), or a pass would leave them out
+/// (`archive_cutoff_secs`). Where the urgent-revocation detector starts
+/// after a restart.
+pub fn revoked_serials_held(
+    ca_config: &CaConfig,
+    persistent_sources: &PersistentSources,
+    bundle: &ahu::Bundle,
+) -> std::result::Result<std::collections::BTreeSet<crate::source::SerialBytes>, String> {
+    let ca = CaIdentity {
+        label: ca_config.label.clone(),
+        issuer_name_der: decode_issuer_name(ca_config)?,
+        issuer_key_bytes: decode_issuer_key(ca_config)?,
+    };
+    let mut fresh_holder: Option<Box<dyn RevocationSource>> = None;
+    let source = resolve_source(ca_config, persistent_sources, &mut fresh_holder)?;
+    let snapshot = source
+        .snapshot(&ca)
+        .map_err(|e| format!("snapshot failed for {}: {e}", ca_config.label))?;
+    let reported: std::collections::BTreeSet<crate::source::SerialBytes> = snapshot
+        .entries
+        .iter()
+        .filter(|(_, status)| matches!(status, crate::CertificateStatus::Revoked { .. }))
+        .map(|(serial, _)| serial.clone())
+        .collect();
+    let mut held = revoked_in_generation(bundle, reported.clone());
+    held.extend(reported.into_iter().filter(|serial| {
+        crate::generate::archived(&snapshot, ca_config.archive_cutoff_secs, serial)
+    }));
+    Ok(held)
+}
+
+/// Those of `candidates` that `bundle` holds a response for stating
+/// `revoked`. What the urgent-revocation detector starts from on a node that
+/// already holds a generation: a certificate the source reports revoked and
+/// the generation does not is one it still has to sign for, whenever the
+/// revocation happened.
+///
+/// A serial is compared as a certificate serial number, not as bytes: a
+/// response writes one with its high bit set under a leading zero.
+pub fn revoked_in_generation(
+    bundle: &ahu::Bundle,
+    candidates: std::collections::BTreeSet<crate::source::SerialBytes>,
+) -> std::collections::BTreeSet<crate::source::SerialBytes> {
+    use der::Decode;
+    let mut read = std::collections::HashSet::new();
+    let mut stated = std::collections::HashSet::new();
+    for record in &bundle.index {
+        // Records that share a payload share a response.
+        if !read.insert((record.data_offset, record.data_length)) {
+            continue;
+        }
+        let singles = bundle
+            .entry_bytes(record)
+            .and_then(|data| x509_ocsp::OcspResponse::from_der(data).ok())
+            .and_then(|response| response.response_bytes)
+            .and_then(|bytes| {
+                x509_ocsp::BasicOcspResponse::from_der(bytes.response.as_bytes()).ok()
+            })
+            .map(|basic| basic.tbs_response_data.responses)
+            .unwrap_or_default();
+        for single in singles {
+            if matches!(single.cert_status, x509_ocsp::CertStatus::Revoked(_)) {
+                stated.insert(single.cert_id.serial_number.as_bytes().to_vec());
+            }
+        }
+    }
+    candidates
+        .into_iter()
+        .filter(|serial| {
+            <x509_cert::serial_number::SerialNumber>::new(serial)
+                .is_ok_and(|number| stated.contains(number.as_bytes()))
+        })
+        .collect()
 }
 
 /// One CA scope, signed and sealed from the shared sources, and not written

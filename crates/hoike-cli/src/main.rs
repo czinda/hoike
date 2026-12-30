@@ -1371,14 +1371,20 @@ async fn run_signer_loop(
     );
 
     // Seed the per-CA known-revoked sets so certificates already revoked at
-    // startup do not trigger an off-cycle pass on the first wake.
-    let mut known_revoked: std::collections::HashMap<String, std::collections::BTreeSet<Vec<u8>>> =
-        std::collections::HashMap::new();
+    // startup do not trigger an off-cycle pass on the first wake: those the
+    // generation this node holds already states revoked. One the source
+    // revoked while this node was down is not among them, and gets its pass.
+    let mut known_revoked = KnownRevoked::new();
     if any_urgent {
         let sources = ctx.sources.lock().await;
+        let committed = state.responder.committed_bundles();
         for ca in &config.ca {
             if ca.urgent_revocation.enabled() && ca.source.is_some() {
-                match hoike_sign::revoked_serials_for_scope(ca, &sources) {
+                let held = committed
+                    .iter()
+                    .find(|bundle| bundle.label == ca.label)
+                    .map(|bundle| bundle.path.as_path());
+                match seed_known_revoked(ca, &sources, held) {
                     Ok(set) => {
                         known_revoked.insert(ca.label.clone(), set);
                     }
@@ -1449,7 +1455,12 @@ async fn run_signer_loop(
 
         info!("signer loop: starting production cycle");
         let gen_start = std::time::Instant::now();
-        match hoike_sign::sign_and_write_all(&config, &sources) {
+        let produced = hoike_sign::sign_and_write_all(&config, &sources);
+        // The urgent-revocation detector goes on from what this pass
+        // signed — not from the source as it is once the pass has ended, and
+        // not at all from a pass that failed.
+        rebaseline_after_pass(&mut known_revoked, &config, &produced);
+        match produced {
             Ok(signed) => {
                 let gen_secs = gen_start.elapsed().as_secs_f64();
                 for s in &signed {
@@ -1511,18 +1522,54 @@ async fn run_signer_loop(
                 error!(error = %e, "signer loop: production failed");
             }
         }
+    }
+}
 
-        // Re-baseline the urgent-revocation sets against the state just produced,
-        // so the next off-cycle check only fires on revocations newer than this
-        // scheduled pass.
-        if any_urgent {
-            for ca in &config.ca {
-                if ca.urgent_revocation.enabled() && ca.source.is_some() {
-                    if let Ok(set) = hoike_sign::revoked_serials_for_scope(ca, &sources) {
-                        known_revoked.insert(ca.label.clone(), set);
-                    }
-                }
-            }
+/// Per CA label, the revoked serials the urgent-revocation detector takes as
+/// dealt with: a generation states them.
+type KnownRevoked = std::collections::HashMap<String, std::collections::BTreeSet<Vec<u8>>>;
+
+/// Where the detector starts on a node that has just come up: the serials
+/// the source reports revoked that the generation held (the snapshot at
+/// `held`) also states revoked, or that a pass would archive. Without a generation, or with one that
+/// cannot be read, everything the source reports — as before a first pass.
+fn seed_known_revoked(
+    ca: &hoike_core::config::CaConfig,
+    sources: &hoike_sign::PersistentSources,
+    held: Option<&std::path::Path>,
+) -> std::result::Result<std::collections::BTreeSet<Vec<u8>>, String> {
+    match held.map(ahu::Bundle::from_file) {
+        Some(Ok(bundle)) => hoike_sign::revoked_serials_held(ca, sources, &bundle),
+        Some(Err(e)) => {
+            warn!(ca = ca.label, error = %e, "urgent-revocation seed: the held generation cannot be read");
+            hoike_sign::revoked_serials_for_scope(ca, sources)
+        }
+        None => hoike_sign::revoked_serials_for_scope(ca, sources),
+    }
+}
+
+/// Move the detector's baseline to what a scheduled pass signed
+/// ([`hoike_sign::SignedScope::revoked`]).
+///
+/// The source is not asked again: a certificate revoked after the pass read
+/// it is in no generation yet, and a baseline that included it would leave
+/// it `good` until the next scheduled pass. A pass that failed moves
+/// nothing — what it would have signed is still owed.
+fn rebaseline_after_pass(
+    known: &mut KnownRevoked,
+    config: &hoike_core::Config,
+    produced: &std::result::Result<Vec<hoike_sign::SignedScope>, String>,
+) {
+    let Ok(signed) = produced else {
+        return;
+    };
+    for scope in signed {
+        let urgent = config
+            .ca
+            .iter()
+            .any(|ca| ca.label == scope.label && ca.urgent_revocation.enabled());
+        if let (true, Some(revoked)) = (urgent, &scope.revoked) {
+            known.insert(scope.label.clone(), revoked.clone());
         }
     }
 }
@@ -1536,7 +1583,7 @@ async fn urgent_revocation_pass(
     config: &hoike_core::Config,
     ctx: &Arc<hoike_server::SignerContext>,
     gossip: &Option<Arc<hoike_gossip::GossipNode>>,
-    known_revoked: &mut std::collections::HashMap<String, std::collections::BTreeSet<Vec<u8>>>,
+    known_revoked: &mut KnownRevoked,
 ) {
     let sources = ctx.sources.lock().await;
     if ctx.control.hold().is_some() {
@@ -1625,8 +1672,11 @@ async fn urgent_revocation_pass(
                     delta_bytes,
                     "produced off-cycle bundle on new revocation"
                 );
-                // Commit the new baseline only after a successful production.
-                *previous = current;
+                // Commit the new baseline only after a successful production:
+                // what a whole generation was signed from, or, for a delta
+                // (which signed the new revocations of `current` onto the
+                // generation before), what this pass compared.
+                *previous = signed.revoked.clone().unwrap_or(current);
                 if let Err(e) = state.responder.reload() {
                     error!(ca = ca.label, error = %e, "urgent: reload failed after production");
                 } else if let Some(g) = gossip.as_ref() {
@@ -4226,6 +4276,57 @@ mod signer_schedule_tests {
              urgent_revocation = {urgent}\n{extra}\n\
              [ca.source]\ntype = \"crl\"\npath = \"unused.crl\"\nissuer_cert = \"unused.pem\"\n"
         )
+    }
+
+    fn signed(label: &str, revoked: Option<&[u8]>) -> hoike_sign::SignedScope {
+        hoike_sign::SignedScope {
+            label: label.into(),
+            bytes: Vec::new(),
+            entry_count: 0,
+            epoch: 1,
+            completeness_downgrade: None,
+            bundle_id: uuid::Uuid::nil(),
+            carried_forward: None,
+            revoked: revoked.map(|serials| serials.iter().map(|s| vec![*s]).collect()),
+        }
+    }
+
+    /// The urgent detector's baseline after a scheduled pass is what the
+    /// pass signed, and a failed pass leaves it where it was.
+    #[test]
+    fn the_urgent_baseline_follows_what_a_pass_signed() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(
+            dir.path(),
+            &[
+                ca_block("urgent", 3600, true, ""),
+                ca_block("plain", 3600, false, ""),
+            ]
+            .concat(),
+        );
+        let set = |serials: &[u8]| -> std::collections::BTreeSet<Vec<u8>> {
+            serials.iter().map(|s| vec![*s]).collect()
+        };
+        let mut known = KnownRevoked::new();
+        known.insert("urgent".into(), set(&[1]));
+
+        // A pass that failed: nothing is taken as dealt with.
+        rebaseline_after_pass(&mut known, &config, &Err("the token is gone".into()));
+        assert_eq!(known["urgent"], set(&[1]));
+
+        // A pass that signed serials 1 and 2 revoked. Serial 3, revoked at
+        // the source since, is not in the baseline: the next poll finds it.
+        let produced = Ok(vec![
+            signed("urgent", Some(&[1, 2])),
+            signed("plain", Some(&[9])),
+        ]);
+        rebaseline_after_pass(&mut known, &config, &produced);
+        assert_eq!(known["urgent"], set(&[1, 2]));
+        assert!(!known.contains_key("plain"));
+
+        // A generation that does not say what it was signed from.
+        rebaseline_after_pass(&mut known, &config, &Ok(vec![signed("urgent", None)]));
+        assert_eq!(known["urgent"], set(&[1, 2]));
     }
 
     /// Run the schedule for `total` seconds; return `(time, wake)` per wake.

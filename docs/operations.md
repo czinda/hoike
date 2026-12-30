@@ -355,7 +355,14 @@ zero-padding; readers refuse that bundle at load
 **Signer / combined.** Every `batch_interval` seconds the signer reads the
 revocation source, derives the next epoch, produces `<label>.ahu`, commits a
 snapshot and hot-reloads its own router. With `urgent_revocation = true` a
-newly seen revocation triggers an off-cycle pass for that scope alone. With
+newly seen revocation triggers an off-cycle pass for that scope alone. "Newly
+seen" is measured against what the node's generations state: after a
+scheduled pass, the revocations that pass signed; after a restart, the
+revocations in the generation the node holds. So a certificate revoked while
+a scheduled pass was running, while one failed, or while the signer was down
+gets its off-cycle pass at the next poll (releases through 0.4.0 compared
+with the source as read after the pass or at startup, and such a certificate
+waited for the next scheduled pass). With
 `urgent_revocation = "delta"` that pass signs only the newly revoked
 certificates and writes `<label>.delta.ahu` beside the bundle (see "Delta
 generations" below). With `incremental_signing = true` a scheduled or

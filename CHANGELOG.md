@@ -226,6 +226,23 @@ incremental signing and chained admission.
   `a_delta_file_is_tried_again_after_a_failure_that_was_not_its_own`
   (`crates/hoike-core/src/install.rs`).
 
+- **A revocation is not missed by the urgent pass because of when it
+  happened.** With `urgent_revocation` on, the signer compares the source
+  with the revocations it takes as dealt with. That set was read from the
+  source again *after* each scheduled pass, whether the pass had succeeded
+  or not, and at startup. A certificate revoked while a scheduled pass was
+  signing, during a pass that failed, or while the signer was stopped was
+  therefore "known" without being in any generation, and stayed `good` until
+  the next scheduled pass — one `batch_interval`, or as long as scheduled
+  passes kept failing. The set is now what the last pass signed, is left
+  alone by a failed pass, and at startup is what the held generation states.
+  A signer restarted after such a revocation signs an off-cycle generation
+  at its first poll. This predates 0.4.0. Tests:
+  `the_urgent_baseline_follows_what_a_pass_signed`
+  (`crates/hoike-cli/src/main.rs`),
+  `a_generation_says_which_revocations_it_holds`
+  (`crates/hoike-sign/tests/incremental_signing.rs`).
+
 ## [0.4.0] — 2026-12-28
 
 Running more than one signer, moving only what changed, and seeing what a

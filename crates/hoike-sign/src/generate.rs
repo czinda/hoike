@@ -512,7 +512,7 @@ where
 /// whose expiry is unknown (every CRL-sourced entry) is never pruned, so a
 /// still-revoked certificate can never silently degrade to "unknown". This
 /// makes the feature a safe no-op for CRL sources.
-fn archived(snapshot: &StatusSnapshot, archive_cutoff_secs: u64, serial: &[u8]) -> bool {
+pub(crate) fn archived(snapshot: &StatusSnapshot, archive_cutoff_secs: u64, serial: &[u8]) -> bool {
     archive_cutoff_secs > 0
         && snapshot.not_after.get(serial).is_some_and(|not_after| {
             not_after.saturating_add(archive_cutoff_secs) < snapshot.this_update

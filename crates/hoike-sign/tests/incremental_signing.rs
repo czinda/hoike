@@ -18,7 +18,8 @@ use hoike_sign::generate::{CertIdCompat, entry_keys, response_validity};
 use hoike_sign::source::unix_now;
 use hoike_sign::{
     CaIdentity, CertificateStatus, Epoch, PersistentSources, RevocationSource, SignedScope,
-    StatusChange, StatusSnapshot, sign_and_write_scope, sign_and_write_scope_delta,
+    StatusChange, StatusSnapshot, revoked_in_generation, revoked_serials_for_scope,
+    revoked_serials_held, sign_and_write_scope, sign_and_write_scope_delta,
 };
 
 type Records = BTreeMap<Vec<u8>, CertificateStatus>;
@@ -428,4 +429,57 @@ fn it_is_off_unless_asked_for() {
     let second = signer.sign();
     assert_eq!(second.carried_forward, None);
     assert_eq!(second.signed_and_kept(), (5, 0));
+}
+
+/// The urgent-revocation detector compares the source with what it takes
+/// as dealt with. That is what a generation states — the snapshot it was
+/// signed from, or its responses read back — not whatever the source says
+/// a moment after the pass.
+#[test]
+fn a_generation_says_which_revocations_it_holds() {
+    let root = tempfile::tempdir().unwrap();
+    let directory = Directory::issued(1..6);
+    // A serial with its high bit set is written with a leading zero in a
+    // response; it is still the source's serial.
+    directory.issue(0x90);
+    directory.revoke(2);
+    directory.revoke(0x90);
+    let signer = Node::new(root.path(), "signer", &directory, "");
+    let ca = &signer.config.ca[0];
+
+    let first = signer.sign();
+    let signed_from = BTreeSet::from([vec![2], vec![0x90]]);
+    assert_eq!(first.revoked, Some(signed_from.clone()));
+
+    // Revoked after the pass read the source.
+    directory.revoke(4);
+    let source_now = revoked_serials_for_scope(ca, &signer.sources).unwrap();
+    assert_eq!(source_now.len(), 3);
+    let bundle = ahu::Bundle::from_bytes(&first.bytes).unwrap();
+    assert_eq!(
+        revoked_in_generation(&bundle, source_now.clone()),
+        signed_from
+    );
+    // What a restarted signer starts from: serial 4 is still owed a pass.
+    assert_eq!(
+        revoked_serials_held(ca, &signer.sources, &bundle).unwrap(),
+        signed_from
+    );
+
+    // A delta generation was not signed from a whole snapshot and says
+    // nothing itself; its responses do.
+    let urgent = sign_and_write_scope_delta(
+        &signer.config,
+        &signer.sources,
+        ca,
+        &BTreeSet::from([vec![4]]),
+    )
+    .unwrap()
+    .expect("a delta");
+    assert_eq!(urgent.scope.revoked, None);
+    let bundle = ahu::Bundle::from_bytes(&urgent.scope.bytes).unwrap();
+    assert_eq!(
+        revoked_in_generation(&bundle, source_now.clone()),
+        source_now
+    );
 }
