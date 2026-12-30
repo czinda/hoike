@@ -1557,73 +1557,78 @@ async fn run_signer_loop(
         let gen_start = std::time::Instant::now();
         // Off the worker: a pass blocks for as long as it signs, and the
         // lease is renewed by a task of this runtime.
-        let produced = hoike_server::lease::off_the_worker(|| {
-            hoike_sign::sign_and_write_all(&config, &sources)
+        // Every CA is tried. What was signed is in the bundle directory
+        // whether or not another CA failed, so it is loaded and announced
+        // either way: left unloaded, this node's own mark would not move,
+        // and the next pass would give the same epoch to another manifest.
+        let pass = hoike_server::lease::off_the_worker(|| {
+            hoike_sign::sign_and_write_each(&config, &sources)
         });
         // The urgent-revocation detector goes on from what this pass
         // signed — not from the source as it is once the pass has ended, and
-        // not at all from a pass that failed.
-        rebaseline_after_pass(&mut known_revoked, &config, &produced);
-        match produced {
-            Ok(signed) => {
-                let gen_secs = gen_start.elapsed().as_secs_f64();
-                for s in &signed {
-                    hoike_server::obs::record_signer_generation(&s.label, gen_secs);
-                    let (signed, kept) = s.signed_and_kept();
-                    hoike_server::obs::record_signer_certificates(&s.label, signed, kept);
-                    // The completeness-downgrade audit event is emitted by
-                    // orchestrate at the downgrade decision; the loop adds
-                    // the operational log line and — like both admin sign
-                    // paths — the metric.
-                    if let Some(reason) = &s.completeness_downgrade {
-                        warn!(ca = %s.label, reason = %reason, "completeness downgraded");
-                        hoike_server::obs::record_completeness_downgrade(&s.label);
-                    }
-                    hoike_server::obs::audit!(
-                        event = "signer_generation",
-                        ca = %s.label,
-                        trigger = "scheduled",
-                        epoch = s.epoch,
-                        bundle_id = %s.bundle_id,
-                        entry_count = s.entry_count,
-                        signed,
-                        kept,
-                        "produced bundle on schedule"
-                    );
-                }
-                if let Err(e) = state.responder.reload() {
-                    hoike_server::obs::record_bundle_load_failure(
-                        "all",
-                        hoike_server::obs::load_failure_reason(&e),
-                    );
-                    hoike_server::obs::audit!(
-                        event = "bundle_load_failed",
-                        trigger = "scheduled_reload",
-                        reason = hoike_server::obs::load_failure_reason(&e),
-                        error = %e,
-                        "reload failed after scheduled production"
-                    );
-                    error!(error = %e, "signer loop: reload failed after production");
-                } else {
-                    info!(
-                        scopes = signed.len(),
-                        "signer loop: bundles produced and reloaded"
-                    );
-                    // Announce each new generation to the mesh (best-effort).
-                    for s in &signed {
-                        hoike_server::announce_bundle(&state, &s.bytes).await;
-                    }
-                }
+        // not at all for a CA the pass failed on.
+        rebaseline_after_pass(&mut known_revoked, &config, &pass.signed);
+        for (label, e) in &pass.failed {
+            hoike_server::obs::record_signer_generation_failure("scheduled");
+            hoike_server::obs::audit!(
+                event = "signer_generation_failed",
+                ca = %label,
+                trigger = "scheduled",
+                error = %e,
+                "scheduled production failed"
+            );
+            error!(ca = %label, error = %e, "signer loop: production failed");
+        }
+        let signed = pass.signed;
+        if signed.is_empty() {
+            continue;
+        }
+        let gen_secs = gen_start.elapsed().as_secs_f64();
+        for s in &signed {
+            hoike_server::obs::record_signer_generation(&s.label, gen_secs);
+            let (signed, kept) = s.signed_and_kept();
+            hoike_server::obs::record_signer_certificates(&s.label, signed, kept);
+            // The completeness-downgrade audit event is emitted by
+            // orchestrate at the downgrade decision; the loop adds
+            // the operational log line and — like both admin sign
+            // paths — the metric.
+            if let Some(reason) = &s.completeness_downgrade {
+                warn!(ca = %s.label, reason = %reason, "completeness downgraded");
+                hoike_server::obs::record_completeness_downgrade(&s.label);
             }
-            Err(e) => {
-                hoike_server::obs::record_signer_generation_failure("scheduled");
-                hoike_server::obs::audit!(
-                    event = "signer_generation_failed",
-                    trigger = "scheduled",
-                    error = %e,
-                    "scheduled production failed"
-                );
-                error!(error = %e, "signer loop: production failed");
+            hoike_server::obs::audit!(
+                event = "signer_generation",
+                ca = %s.label,
+                trigger = "scheduled",
+                epoch = s.epoch,
+                bundle_id = %s.bundle_id,
+                entry_count = s.entry_count,
+                signed,
+                kept,
+                "produced bundle on schedule"
+            );
+        }
+        if let Err(e) = state.responder.reload() {
+            hoike_server::obs::record_bundle_load_failure(
+                "all",
+                hoike_server::obs::load_failure_reason(&e),
+            );
+            hoike_server::obs::audit!(
+                event = "bundle_load_failed",
+                trigger = "scheduled_reload",
+                reason = hoike_server::obs::load_failure_reason(&e),
+                error = %e,
+                "reload failed after scheduled production"
+            );
+            error!(error = %e, "signer loop: reload failed after production");
+        } else {
+            info!(
+                scopes = signed.len(),
+                "signer loop: bundles produced and reloaded"
+            );
+            // Announce each new generation to the mesh (best-effort).
+            for s in &signed {
+                hoike_server::announce_bundle(&state, &s.bytes).await;
             }
         }
     }
@@ -1662,11 +1667,8 @@ fn seed_known_revoked(
 fn rebaseline_after_pass(
     known: &mut KnownRevoked,
     config: &hoike_core::Config,
-    produced: &std::result::Result<Vec<hoike_sign::SignedScope>, String>,
+    signed: &[hoike_sign::SignedScope],
 ) {
-    let Ok(signed) = produced else {
-        return;
-    };
     for scope in signed {
         let urgent = config
             .ca
@@ -4477,22 +4479,20 @@ mod signer_schedule_tests {
         let mut known = KnownRevoked::new();
         known.insert("urgent".into(), set(&[1]));
 
-        // A pass that failed: nothing is taken as dealt with.
-        rebaseline_after_pass(&mut known, &config, &Err("the token is gone".into()));
+        // A pass that signed nothing of the CA: nothing is taken as dealt
+        // with.
+        rebaseline_after_pass(&mut known, &config, &[]);
         assert_eq!(known["urgent"], set(&[1]));
 
         // A pass that signed serials 1 and 2 revoked. Serial 3, revoked at
         // the source since, is not in the baseline: the next poll finds it.
-        let produced = Ok(vec![
-            signed("urgent", Some(&[1, 2])),
-            signed("plain", Some(&[9])),
-        ]);
+        let produced = vec![signed("urgent", Some(&[1, 2])), signed("plain", Some(&[9]))];
         rebaseline_after_pass(&mut known, &config, &produced);
         assert_eq!(known["urgent"], set(&[1, 2]));
         assert!(!known.contains_key("plain"));
 
         // A generation that does not say what it was signed from.
-        rebaseline_after_pass(&mut known, &config, &Ok(vec![signed("urgent", None)]));
+        rebaseline_after_pass(&mut known, &config, &[signed("urgent", None)]);
         assert_eq!(known["urgent"], set(&[1, 2]));
     }
 

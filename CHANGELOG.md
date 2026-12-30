@@ -579,6 +579,23 @@ These are findings of a review of 0.4.0's audit file.
   `a_pass_under_way_is_told_of_a_stall`
   (`crates/hoike-server/src/signer_control.rs`).
 
+- **One CA that cannot be signed no longer holds back the others.** A pass
+  over every CA (scheduled, or `POST /api/admin/sign/all`) stopped at the
+  first CA that failed and reported only the failure. The CAs signed before
+  it were already in the bundle directory, but the node neither loaded nor
+  announced them: a combined signer went on serving their old generation,
+  pull-on-announce edges were never told, and — without a lease — the node's
+  own mark did not move, so the next pass gave the same epoch to a different
+  manifest, which an edge reading a shared directory refuses as a fork. The
+  CAs after it were not signed at all. A pass now tries every CA, loads and
+  announces what it signed, and reports each failure under its CA
+  (`signer_generation_failed` now carries `ca` for these passes).
+  `sign/all` still answers `500` when any CA failed; the body adds `failed`
+  and lists the `scopes` that were signed. The start-up pass is unchanged.
+  Test: `a_pass_publishes_the_cas_it_signed_when_another_fails`
+  (`crates/hoike-server/tests/e2e.rs`). The scheduled loop shares the
+  function but has no test of its own.
+
 ## [0.4.0] — 2026-12-28
 
 Running more than one signer, moving only what changed, and seeing what a

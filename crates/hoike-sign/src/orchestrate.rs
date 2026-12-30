@@ -1409,8 +1409,58 @@ pub fn sign_and_write_scope(
     Ok(signed)
 }
 
+/// What a pass over every CA came to: the generations it wrote, and the CAs
+/// it could not sign, each with why.
+#[derive(Debug, Default)]
+pub struct PassOutcome {
+    pub signed: Vec<SignedScope>,
+    /// `(label, error)`, in configuration order.
+    pub failed: Vec<(String, String)>,
+}
+
+impl PassOutcome {
+    /// The pass as one result: every CA signed, or the first failure.
+    pub fn all(self) -> std::result::Result<Vec<SignedScope>, String> {
+        match self.failed.into_iter().next() {
+            None => Ok(self.signed),
+            Some((_, error)) => Err(error),
+        }
+    }
+
+    /// The failures in one line, each under its CA's label.
+    pub fn failure(&self) -> Option<String> {
+        (!self.failed.is_empty()).then(|| {
+            self.failed
+                .iter()
+                .map(|(label, error)| format!("CA '{label}': {error}"))
+                .collect::<Vec<_>>()
+                .join("; ")
+        })
+    }
+}
+
+/// Sign every configured CA that has a revocation source, writing each
+/// `.ahu`, and go on past a CA that fails. A generation that was written is
+/// in the bundle directory whatever became of the CAs after it, so the
+/// caller has to be told of it: it is what the node must load and announce,
+/// and — without a lease — what the next pass numbers on from. One CA's
+/// source being down is no reason for the others to go unsigned either.
+pub fn sign_and_write_each(config: &Config, persistent_sources: &PersistentSources) -> PassOutcome {
+    let mut out = PassOutcome::default();
+    for ca_config in config.ca.iter().filter(|ca| ca.source.is_some()) {
+        match sign_and_write_scope(config, persistent_sources, ca_config) {
+            Ok(signed) => out.signed.push(signed),
+            Err(error) => out.failed.push((ca_config.label.clone(), error)),
+        }
+    }
+    out
+}
+
 /// Sign every configured CA that has a revocation source, writing each `.ahu`.
-/// CAs without a source are skipped. Returns the list of signed scopes.
+/// CAs without a source are skipped. Returns the list of signed scopes, or
+/// the first failure — after which nothing further is signed, and what was
+/// written before it is not reported: use [`sign_and_write_each`] where the
+/// result is then loaded or announced.
 pub fn sign_and_write_all(
     config: &Config,
     persistent_sources: &PersistentSources,

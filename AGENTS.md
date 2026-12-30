@@ -229,7 +229,10 @@ cargo run --bin hoike -- query --url http://localhost:2560 --serial 0A --issuer-
   must do the same. A hold that lands mid-pass is caught by the `PublishGate` the
   context puts on its `PersistentSources` (`SignerControl::publish_gate`): `sign_scope`
   and `sign_and_write_scope_delta` ask it before signing a CA and before confirming and
-  writing — a new publishing path in `orchestrate` must ask it too. A standby skips the startup pass and runs
+  writing — a new publishing path in `orchestrate` must ask it too. A pass over every CA is
+  `sign_and_write_each` (`PassOutcome`: what was signed, and which CAs failed): the loop
+  and `sign/all` reload and announce what was signed even when a CA failed —
+  `sign_and_write_all` stops at the first failure and is for the start-up pass and tests. A standby skips the startup pass and runs
   `follow_bundles_in_standby` (edge-style reload poll) until
   `POST /api/admin/signer/activate` (Administrator; refuses while
   `behind_the_fleet`, `force` overrides). `hoike_server::weigh_generation_announcement`
