@@ -535,6 +535,20 @@ These are findings of a review of 0.4.0's audit file.
   (`crates/hoike-server/src/lease.rs`). Not run against two real processes:
   the lease tests with a database have no pass that long.
 
+- **A stalled signer is still stalled after a restart.** With
+  `on_foreign_signer = "stall"` a signer that saw a second signer stops
+  "until an administrator activates it" — but the stall was held in memory,
+  so a crash, a supervisor restart or a reboot ended it, and the node signed
+  its start-up pass before gossip was up to show it the other signer again.
+  The stall is now recorded in `<state_db>/signer-stalled.json` when it
+  happens; a node that starts with the record runs no start-up pass, reports
+  `stalled`, and `hoike sign --config` refuses. `POST
+  /api/admin/signer/activate` removes the record. Tests:
+  `a_stalled_signer_is_still_stalled_after_a_restart`
+  (`crates/hoike-cli/tests/signer_failover.rs`),
+  `a_stall_outlives_the_process_and_ends_with_activation`
+  (`crates/hoike-server/src/signer_control.rs`).
+
 ## [0.4.0] — 2026-12-28
 
 Running more than one signer, moving only what changed, and seeing what a

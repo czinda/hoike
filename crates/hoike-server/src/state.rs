@@ -88,6 +88,20 @@ impl SignerContext {
             control,
         }
     }
+
+    /// [`Self::from_config`] for a node with a state directory: a stall is
+    /// recorded there, and a node that starts with one recorded is stalled.
+    pub fn from_config_in(
+        sources: hoike_sign::PersistentSources,
+        signer: &hoike_core::config::SignerConfig,
+        state_dir: &std::path::Path,
+    ) -> Self {
+        let mut ctx = Self::from_config(sources, signer);
+        ctx.control = ctx
+            .control
+            .with_stall_record(crate::signer_control::stall_record(state_dir));
+        ctx
+    }
 }
 
 pub struct AdminState {

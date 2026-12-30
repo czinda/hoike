@@ -232,7 +232,9 @@ cargo run --bin hoike -- query --url http://localhost:2560 --serial 0A --issuer-
   `behind_the_fleet`, `force` overrides). `hoike_server::weigh_generation_announcement`
   turns a gossip `GenerationAnnouncement` from another node for a signed CA — ahead of
   or forked from `ResponderState::generation_mark` — into `foreign_signer_seen` and,
-  under `stall`, a hold. `signer.chain_generations` sets `prev_manifest_digest` from
+  under `stall`, a hold, recorded in `state_db/signer-stalled.json`
+  (`signer_control::stall_record`) so a restart starts stalled: the start-up pass and
+  `hoike sign --config` check it, `activate` removes it. `signer.chain_generations` sets `prev_manifest_digest` from
   the state store in `sign_ca_scope`; `StateStore::check_continuity` lets a *full*
   bundle more than one epoch ahead skip the link (deltas never). Construct contexts
   with `SignerContext::new` / `from_config`, not a struct literal.

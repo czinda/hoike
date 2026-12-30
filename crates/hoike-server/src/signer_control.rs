@@ -11,7 +11,9 @@
 //!
 //! Both are cleared by the same operator action
 //! (`POST /api/admin/signer/activate`); neither is ever cleared by the node
-//! itself. "Prefer a stall over a fork" (design §6.2).
+//! itself. "Prefer a stall over a fork" (design §6.2). A stall is kept in the
+//! state directory ([`stall_record`]) so that a restart does not clear it
+//! either; standby is configuration, and a restart reads it again.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -62,7 +64,7 @@ impl std::fmt::Display for SignerHold {
 }
 
 /// One generation announced by another node for a CA this node signs.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ForeignGeneration {
     pub ca: String,
     pub origin_node: String,
@@ -73,6 +75,41 @@ pub struct ForeignGeneration {
     /// arrived. `None`: this node holds no generation from that producer.
     pub local_epoch: Option<u64>,
     pub seen_unix: u64,
+}
+
+/// Where a node keeps the record of its stall, in its state directory.
+///
+/// A stall is ended by an operator and by nothing else, so it has to outlive
+/// the process: a node that restarts — after a crash, by its supervisor, with
+/// its host — would otherwise come back signing, at its start-up pass, before
+/// gossip could tell it again what it had seen.
+pub fn stall_record(state_dir: &std::path::Path) -> std::path::PathBuf {
+    state_dir.join("signer-stalled.json")
+}
+
+/// The stall recorded at `path`, if there is one. A record that cannot be
+/// read is still a stall: the node wrote it for a reason it can no longer
+/// give.
+pub fn recorded_stall(path: &std::path::Path) -> Option<ForeignGeneration> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => {
+            tracing::error!(path = %path.display(), error = %e, "the stall record cannot be read");
+            Vec::new()
+        }
+    };
+    Some(
+        serde_json::from_slice(&bytes).unwrap_or_else(|_| ForeignGeneration {
+            ca: "unknown".into(),
+            origin_node: "unknown (the stall record could not be read)".into(),
+            producer_id: String::new(),
+            epoch: 0,
+            manifest_digest: String::new(),
+            local_epoch: None,
+            seen_unix: 0,
+        }),
+    )
 }
 
 #[derive(Debug, Default)]
@@ -115,6 +152,9 @@ pub struct SignerControl {
     /// held is asked of the keeper each time, never remembered here: a lease
     /// runs out on its own.
     lease: Option<std::sync::Arc<hoike_core::lease::LeaseKeeper>>,
+    /// [`stall_record`]: written when this node stalls, removed when it is
+    /// activated. `None` keeps the stall in memory only (tests).
+    stall_file: Option<std::path::PathBuf>,
 }
 
 impl SignerControl {
@@ -127,7 +167,18 @@ impl SignerControl {
                 ..Inner::default()
             }),
             lease: None,
+            stall_file: None,
         }
+    }
+
+    /// Keep the stall at `path` ([`stall_record`]), and start stalled if one
+    /// is recorded there.
+    pub fn with_stall_record(mut self, path: std::path::PathBuf) -> Self {
+        if let Some(seen) = recorded_stall(&path) {
+            self.lock().stalled = Some(seen);
+        }
+        self.stall_file = Some(path);
+        self
     }
 
     /// Sign only while `lease` is held.
@@ -193,6 +244,20 @@ impl SignerControl {
             inner.standby.then_some(SignerHold::Standby)
         };
         inner.standby = false;
+        // Under the lock, so a stall that lands now writes its record after
+        // this one is gone.
+        if let Some(path) = &self.stall_file {
+            match std::fs::remove_file(path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => tracing::error!(
+                    path = %path.display(),
+                    error = %e,
+                    "the stall record could not be removed: this node will start stalled \
+                     again until it is"
+                ),
+            }
+        }
         was
     }
 
@@ -267,6 +332,21 @@ impl SignerControl {
         if self.policy == OnForeignSigner::Stall && may_stall {
             if inner.stalled.is_none() {
                 inner.stalled = Some(seen.clone());
+                if let Some(path) = &self.stall_file {
+                    let written = serde_json::to_vec_pretty(&seen)
+                        .map_err(|e| e.to_string())
+                        .and_then(|bytes| {
+                            hoike_core::storage::write_atomic(path, &bytes)
+                                .map_err(|e| e.to_string())
+                        });
+                    if let Err(e) = written {
+                        tracing::error!(
+                            path = %path.display(),
+                            error = %e,
+                            "the stall could not be recorded: it holds until this node restarts"
+                        );
+                    }
+                }
             }
             return ForeignVerdict::Stalled(seen);
         }
@@ -416,6 +496,32 @@ mod tests {
             ForeignVerdict::Stalled(_)
         ));
         assert!(matches!(c.hold(), Some(SignerHold::Stalled(s)) if s.origin_node == "signer-b"));
+    }
+
+    /// A stall is on disk before `observe` returns, a node that starts
+    /// with the record is stalled, and activation takes the record away.
+    #[test]
+    fn a_stall_outlives_the_process_and_ends_with_activation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = stall_record(dir.path());
+        let node = || control(false, OnForeignSigner::Stall).with_stall_record(path.clone());
+
+        let first = node();
+        assert_eq!(first.hold(), None);
+        first.observe(ann("signer-b", "p", 6, &THEIRS), Some((5, OURS)), 9);
+        drop(first);
+
+        let restarted = node();
+        let Some(SignerHold::Stalled(seen)) = restarted.hold() else {
+            panic!("a restart ended the stall");
+        };
+        assert_eq!((seen.origin_node.as_str(), seen.epoch), ("signer-b", 6));
+        assert!(matches!(restarted.activate(), Some(SignerHold::Stalled(_))));
+        assert_eq!(node().hold(), None, "activation is kept too");
+
+        // A record the node cannot read is a stall it cannot explain.
+        std::fs::write(&path, b"{").unwrap();
+        assert!(matches!(node().hold(), Some(SignerHold::Stalled(_))));
     }
 
     #[test]

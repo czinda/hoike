@@ -711,6 +711,30 @@ async fn run_server(config_path: PathBuf) {
             trigger = "startup",
             "signer started in standby"
         );
+    } else if let Some(seen) = persistent_sources.as_ref().and_then(|_| {
+        hoike_server::signer_control::recorded_stall(&hoike_server::signer_control::stall_record(
+            &config.storage.state_db,
+        ))
+    }) {
+        // Stalled when it stopped: only an operator ends that, so the pass
+        // at start is not run either. Gossip is not up yet to say whether
+        // the other signer is still there.
+        warn!(
+            mode = config.server.mode.as_str(),
+            ca = %seen.ca,
+            origin_node = %seen.origin_node,
+            epoch = seen.epoch,
+            "this signer was stalled when it stopped and still is: no generation is \
+             produced until POST /api/admin/signer/activate"
+        );
+        hoike_server::obs::audit!(
+            event = "signer_stalled",
+            trigger = "startup",
+            ca = %seen.ca,
+            origin_node = %seen.origin_node,
+            epoch = seen.epoch,
+            "signer started stalled"
+        );
     } else if lease_keeper.as_ref().is_some_and(|keeper| {
         // The first round, before anything is signed. The pass below
         // renews around itself; the renewal task takes over once the server
@@ -818,7 +842,11 @@ async fn run_server(config_path: PathBuf) {
     // Attach the shared signing context (holds the persistent sources behind a
     // mutex) so the admin API and the background loop serialize on one lock.
     if let Some(sources) = persistent_sources {
-        let ctx = hoike_server::SignerContext::from_config(sources, &config.signer);
+        let ctx = hoike_server::SignerContext::from_config_in(
+            sources,
+            &config.signer,
+            &config.storage.state_db,
+        );
         app_state = app_state.with_signer_context(ctx);
     }
 
@@ -3584,6 +3612,16 @@ fn run_sign_pass(config_path: PathBuf, only: Option<String>, delta_out: Option<P
         die(format!(
             "server.mode = \"{}\" does not sign; `hoike sign --config` needs a signer or combined configuration.",
             config.server.mode.as_str()
+        ));
+    }
+    if let Some(seen) = hoike_server::signer_control::recorded_stall(
+        &hoike_server::signer_control::stall_record(&config.storage.state_db),
+    ) {
+        die(format!(
+            "This signer is stalled: node '{}' announced epoch {} for CA '{}'. Confirm which \
+             signer should be active, then activate this one (POST /api/admin/signer/activate \
+             on the running node).",
+            seen.origin_node, seen.epoch, seen.ca
         ));
     }
     if config.signer.standby || config.signer.lease.is_some() {

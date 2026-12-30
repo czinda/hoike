@@ -645,7 +645,11 @@ event `foreign_signer_seen`, and counts it in
 `hoike_signer_foreign_generation_total{ca}` (alert `HoikeForeignSignerSeen`).
 With `on_foreign_signer = "stall"` it also stops signing (`signer_stalled`,
 alert `HoikeSignerStalled`) and stays stopped until an administrator
-activates it. **List the other signer hosts in `other_signers` whenever you
+activates it — across restarts too: the stall is recorded in
+`<state_db>/signer-stalled.json`, a node that starts with that record signs
+nothing at start (`signer_stalled`, `trigger="startup"`), and `hoike sign
+--config` refuses. Activation removes the record. (0.4.0 kept the stall in
+memory, so a restart ended it and the node signed at once.) **List the other signer hosts in `other_signers` whenever you
 use `"stall"`.** Every node announces the generations it holds, edges
 included, and a signer cannot tell from an announcement whether a signer made
 it. With the list empty, an announcement from *any* node that names one of
