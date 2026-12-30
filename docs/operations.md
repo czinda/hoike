@@ -1189,7 +1189,9 @@ What this does and does not give you:
   user, or as root, can read it and sign a rewritten file.** The signature
   holds against someone who can write the audit file and cannot read the
   key: log tooling, a backup that was altered, a copy handled off the host.
-  Mode 0400, owned by `hoike`. There is no HSM-held checkpoint key.
+  Mode 0400, owned by `hoike`. A key file that its group or everyone can
+  read or write is warned about by `hoike check` and at every start, and is
+  still used. There is no HSM-held checkpoint key.
 - Records after the last checkpoint are not signed for, and a file cut back
   to an earlier checkpoint still verifies. `signed: through` tells you how
   far the signatures reach; an off-host head, or the collector below, is

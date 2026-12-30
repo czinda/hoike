@@ -326,6 +326,18 @@ These are findings of a review of 0.4.0's audit file.
   (`hoike_nonce_requests_total{outcome="shed"}`). Requests without a nonce
   are untouched. Test: `crates/hoike-server/tests/nonce_work_bound.rs`.
 
+- **A checkpoint key others can read is warned about.** The audit
+  checkpoint key was loaded whatever its mode, although a checkpoint is worth
+  only what the key's secrecy is, and the audit file beside it is
+  group-readable by design. `hoike check`, `hoike serve` and `hoike sign
+  --config` now warn when `audit.checkpoint_key` is readable or writable by
+  its group or by everyone. The key is still used: refusing it would stop
+  nodes that start today. Tests:
+  `a_checkpoint_key_others_can_read_is_said_to_be_exposed`
+  (`crates/hoike-core/src/audit_log.rs`),
+  `a_pass_signs_for_what_it_wrote_in_the_audit_file`
+  (`crates/hoike-cli/tests/sign_pass.rs`).
+
 ### Fixed
 
 - **A journald that stops reading no longer stops the node.** With `[audit]

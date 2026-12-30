@@ -1079,8 +1079,20 @@ fn a_pass_signs_for_what_it_wrote_in_the_audit_file() {
         ))
     };
 
+    // A key everyone can read: the pass signs with it, and says what that
+    // key is then worth.
+    let key_mode = |mode: u32| {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(root.join("audit-key.pem"), fs::Permissions::from_mode(mode)).unwrap();
+    };
+    key_mode(0o644);
     site.revoke(4);
-    ok(hoike(root, &["sign", "--config", "audited.toml"]));
+    let said = ok(hoike(root, &["sign", "--config", "audited.toml"]));
+    assert!(
+        said.contains("audit-key.pem is mode 0644") && said.contains("Make it 0400"),
+        "{said}"
+    );
+    key_mode(0o400);
     let records = audit_records(&audit);
     assert_eq!(records.last().unwrap().0, "audit_checkpoint", "{records:?}");
     let verified = verify();
@@ -1091,7 +1103,11 @@ fn a_pass_signs_for_what_it_wrote_in_the_audit_file() {
 
     // A failed pass too.
     fs::remove_file(root.join("test.crl")).unwrap();
-    refused(hoike(root, &["sign", "--config", "audited.toml"]));
+    let said = refused(hoike(root, &["sign", "--config", "audited.toml"]));
+    assert!(
+        !said.contains("is mode"),
+        "the key is its owner's now: {said}"
+    );
     let records = audit_records(&audit);
     let events: Vec<&str> = records.iter().map(|(event, _)| event.as_str()).collect();
     assert_eq!(

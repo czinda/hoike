@@ -78,6 +78,24 @@ impl CheckpointKey {
     }
 }
 
+/// What is wrong with who may read the checkpoint key file at `path`:
+/// `None` when only its owner can, or when the file cannot be examined
+/// (loading it reports that).
+///
+/// A checkpoint holds against someone who can write the audit file and
+/// cannot read this key. The audit file is made group-readable on purpose;
+/// a key readable by the same group, or by everyone, signs for nothing.
+pub fn checkpoint_key_exposure(path: &Path) -> Option<String> {
+    let mode = std::fs::metadata(path).ok()?.mode() & 0o777;
+    (mode & 0o077 != 0).then(|| {
+        format!(
+            "{} is mode {mode:04o}: readable or writable by others than its owner, who can \
+             then sign a rewritten audit file. Make it 0400, owned by the user hoike runs as",
+            path.display()
+        )
+    })
+}
+
 /// The public half, from a SubjectPublicKeyInfo file (PEM or DER), as
 /// `openssl pkey -pubout` writes it.
 pub fn load_checkpoint_public(path: &Path) -> io::Result<VerifyingKey> {
@@ -1055,6 +1073,25 @@ mod tests {
         // A clock set back passes events over; it does not open the gate.
         assert_eq!(paced.due(900, 10), None);
         assert_eq!(paced.due(1020, 10), Some(2));
+    }
+
+    #[test]
+    fn a_checkpoint_key_others_can_read_is_said_to_be_exposed() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("checkpoint.key");
+        std::fs::write(&path, b"key").unwrap();
+        let exposure = |mode: u32| {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            checkpoint_key_exposure(&path)
+        };
+        assert_eq!(exposure(0o400), None);
+        assert_eq!(exposure(0o600), None);
+        for open in [0o440, 0o640, 0o644, 0o604, 0o620] {
+            let said = exposure(open).unwrap_or_else(|| panic!("{open:o} passed"));
+            assert!(said.contains(&format!("mode {open:04o}")), "{said}");
+        }
+        assert_eq!(checkpoint_key_exposure(&dir.path().join("absent")), None);
     }
 
     #[test]

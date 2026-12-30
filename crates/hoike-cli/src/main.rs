@@ -491,6 +491,15 @@ fn open_audit_file(config: &hoike_core::Config, command: &'static str) -> Result
     };
     let options = audit_options(config, audit).map_err(|e| format!("Configuration error: {e}"))?;
     let signs = options.checkpoint_key.is_some();
+    // Said at every start, and not refused: a node that starts today keeps
+    // starting. `hoike check` says the same.
+    if let Some(exposure) = audit
+        .checkpoint_key
+        .as_deref()
+        .and_then(hoike_core::audit_log::checkpoint_key_exposure)
+    {
+        warn!("audit.checkpoint_key {exposure}");
+    }
     let resume = hoike_server::audit_log::open(&audit.path, options)
         .map_err(|e| format!("Failed to open audit file {}: {e}", audit.path.display()))?;
     // The record of this start says how the file stood against the head
@@ -3096,11 +3105,20 @@ fn check_trusted_channels(config: &hoike_core::Config) {
             match audit_options(config, audit) {
                 Ok(options) => {
                     match &options.checkpoint_key {
-                        Some(key) => println!(
-                            "               checkpoints signed every {} s at most, public key {}",
-                            audit.checkpoint_secs,
-                            key.public_hex()
-                        ),
+                        Some(key) => {
+                            println!(
+                                "               checkpoints signed every {} s at most, public key {}",
+                                audit.checkpoint_secs,
+                                key.public_hex()
+                            );
+                            if let Some(exposure) = audit
+                                .checkpoint_key
+                                .as_deref()
+                                .and_then(hoike_core::audit_log::checkpoint_key_exposure)
+                            {
+                                eprintln!("    WARNING: audit.checkpoint_key {exposure}.");
+                            }
+                        }
                         None => println!(
                             "               no checkpoint_key: the file is chained, not signed"
                         ),
