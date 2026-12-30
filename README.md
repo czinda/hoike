@@ -783,7 +783,8 @@ issuer_cert = "/etc/hoike/issuer.der"
   `error`, `rejected`, `replayed`), `hoike_crl_fetch_age_seconds{ca}`,
   `hoike_crl_next_update_seconds{ca}`; alerts `HoikeCrlFetchFailing` and
   `HoikeCrlExpiringSoon`. Audit events: `crl_fetched`, `crl_fetch_rejected`,
-  `crl_fetch_replayed`. The admin config view carries `crl_fetch` per CA.
+  `crl_fetch_replayed`, and `crl_cache_discarded` when the cache on disk does
+  not authenticate under `issuer_cert` (a re-keyed CA) and is ignored. The admin config view carries `crl_fetch` per CA.
 
 Build with `pkcs11` for that signing key, `dogtag-sync` for directory sources,
 and `tls` when configuring TLS/mTLS. A configured security feature that is not

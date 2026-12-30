@@ -12,6 +12,8 @@
 //!   configured issuer certificate and is within its validity;
 //! * a fetched CRL older than the cached one (by `cRLNumber`, else
 //!   `thisUpdate`) is refused, so a replayed CRL cannot un-revoke anything;
+//!   a cache read from disk counts only once it has authenticated against
+//!   the issuer certificate too (expired or not);
 //! * a size cap, connect and total timeouts, at most [`MAX_REDIRECTS`]
 //!   redirects and never from `https` to `http`, and no proxy taken from the
 //!   environment.
@@ -136,6 +138,8 @@ pub(crate) enum Fetched {
 struct State {
     cached: Option<Cached>,
     loaded: bool,
+    /// The cache read from disk has been held against the issuer.
+    cache_checked: bool,
     status: CrlFetchStatus,
 }
 
@@ -242,6 +246,36 @@ impl CrlUrlSource {
         });
     }
 
+    /// Hold the cache read from disk against the issuer, once. `load_cache`
+    /// has no CA to check it with, and what it read is a file: a cache left
+    /// by another key under this label (a re-keyed or replaced CA), or one
+    /// written by something else, must not be the CRL every fetched one is
+    /// compared with. Its `cRLNumber` would make the issuer's own CRLs
+    /// "older" for as long as the file stayed. An authentic CRL that has
+    /// expired is kept: expiry is no reason to accept an older one.
+    fn check_cache(&self, state: &mut State, ca: &CaIdentity) {
+        if std::mem::replace(&mut state.cache_checked, true) {
+            return;
+        }
+        let Some(cached) = &state.cached else {
+            return;
+        };
+        let authentic = CrlSource::from_bytes(cached.bytes.clone())
+            .and_then(|crl| crl.with_issuer_certificate(&self.settings.issuer_cert))
+            .and_then(|crl| crl.authenticate(ca));
+        if let Err(e) = authentic {
+            tracing::warn!(target: "audit", event = "crl_cache_discarded",
+                ca = %self.settings.label, sha256 = %cached.meta.sha256, reason = %e,
+                "the cached CRL does not authenticate under issuer_cert; ignoring the cache");
+            state.cached = None;
+            state.status.cached_this_update = None;
+            state.status.cached_next_update = None;
+            state.status.cached_crl_number = None;
+            state.status.cached_sha256 = None;
+            self.publish(state);
+        }
+    }
+
     fn note_cached(status: &mut CrlFetchStatus, version: &CrlVersion, sha256: &str) {
         status.cached_this_update = Some(version.this_update);
         status.cached_next_update = version.next_update;
@@ -282,6 +316,7 @@ impl CrlUrlSource {
         let now = unix_now()?;
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         self.load_cache(&mut state);
+        self.check_cache(&mut state, ca);
 
         let recently = state
             .status
@@ -393,10 +428,18 @@ impl CrlUrlSource {
         }
         if let Some(cached) = &state.cached {
             if version.is_older_than(&cached.version) {
-                let problem = format!(
-                    "fetched CRL is older than the cached one (thisUpdate {} < {})",
-                    version.this_update, cached.version.this_update
-                );
+                // Say what decided it (see `CrlVersion::is_older_than`).
+                let problem = match (&version.number, &cached.version.number) {
+                    (Some(fetched), Some(held)) => format!(
+                        "fetched CRL is older than the cached one (cRLNumber {} < {})",
+                        hex::encode(fetched),
+                        hex::encode(held)
+                    ),
+                    _ => format!(
+                        "fetched CRL is older than the cached one (thisUpdate {} < {})",
+                        version.this_update, cached.version.this_update
+                    ),
+                };
                 tracing::warn!(target: "audit", event = "crl_fetch_replayed", ca = %label,
                     url = %self.settings.url, sha256 = %sha256,
                     fetched_this_update = version.this_update,

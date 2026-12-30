@@ -15,7 +15,7 @@ use hoike_sign::source::unix_now;
 use hoike_sign::{CertificateStatus, RevocationSource};
 
 mod crl_support;
-use crl_support::{Ca, ca, crl, pem};
+use crl_support::{Ca, ca, crl, impostor_ca, pem};
 
 // ── The server ──────────────────────────────────────────────────────
 
@@ -424,6 +424,60 @@ fn a_torn_cache_is_ignored_and_replaced() {
     assert_eq!(revoked(&source, &ca), [0x0a]);
     assert!(!server.requests().last().unwrap().contains("if-none-match"));
     assert_eq!(source.status().cached_crl_number.as_deref(), Some("01"));
+}
+
+/// A cached CRL is a floor for what is fetched only if it is this issuer's.
+/// After the CA is re-keyed under the same label its CRL numbers start again;
+/// the cache left by the old key authenticates nothing and must not make the
+/// new CA's CRLs "older".
+#[test]
+fn a_cache_from_another_issuer_key_is_not_a_replay_floor() {
+    let (old, new) = (impostor_ca(), ca());
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(Behaviour::Serve {
+        body: crl(&old, 9, &[0x0a], 10, 3600),
+        etag: "\"old-nine\"",
+    });
+    let source = CrlUrlSource::new(settings(&old, server.url(), dir.path())).unwrap();
+    assert_eq!(revoked(&source, &old), [0x0a]);
+    drop(source);
+
+    server.set(Behaviour::Serve {
+        body: crl(&new, 1, &[0x0b], 10, 3600),
+        etag: "\"new-one\"",
+    });
+    let source = CrlUrlSource::new(settings(&new, server.url(), dir.path())).unwrap();
+    assert_eq!(revoked(&source, &new), [0x0b]);
+    assert_eq!(count(&source, "replayed"), 0);
+    assert_eq!(source.status().cached_crl_number.as_deref(), Some("01"));
+    // The discarded cache's validators were not sent either.
+    assert!(!server.requests().last().unwrap().contains("if-none-match"));
+
+    // An expired CRL of this issuer is still a floor: expiry is not a
+    // reason to take an older one.
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(Behaviour::Serve {
+        body: crl(&new, 5, &[0x0a, 0x0b], 10, 2),
+        etag: "\"five\"",
+    });
+    let source = CrlUrlSource::new(settings(&new, server.url(), dir.path())).unwrap();
+    assert_eq!(revoked(&source, &new), [0x0a, 0x0b]);
+    drop(source);
+    std::thread::sleep(Duration::from_secs(3));
+    server.set(Behaviour::Serve {
+        body: crl(&new, 4, &[0x0a], 600, 3600),
+        etag: "\"four\"",
+    });
+    let source = CrlUrlSource::new(settings(&new, server.url(), dir.path())).unwrap();
+    let refused = source.snapshot(&new.identity).unwrap_err().to_string();
+    assert_eq!(count(&source, "replayed"), 1, "{refused}");
+    assert!(
+        source
+            .status()
+            .last_error
+            .unwrap()
+            .contains("cRLNumber 04 < 05")
+    );
 }
 
 /// The exit criterion: a signer configured with only a CRL URL produces a

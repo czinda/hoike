@@ -322,6 +322,20 @@ incremental signing and chained admission.
   `a_directory_that_stops_answering_fails_the_sync`
   (`crates/hoike-sign/src/dogtag_sync.rs`).
 
+- **CRL by URL: a cache left by another key no longer blocks the CA's
+  CRLs.** The cache in `state_db/crl-cache/` was read back without being
+  checked against `issuer_cert`, and its `cRLNumber` was what every fetched
+  CRL had to beat. After a CA was re-keyed or replaced under the same label,
+  the new CA's CRLs (numbered from 1) were refused as `replayed` against a
+  cached CRL that itself no longer verified, and the signer produced nothing
+  for that CA until the cache files were deleted. A cache that does not
+  authenticate under the configured issuer is now ignored (audit event
+  `crl_cache_discarded`); an authentic one that has expired still stands. The
+  `replayed` error names `cRLNumber` when that is what decided. A CA whose
+  numbers restart under the *same* key is still refused, as a replay would
+  be. Test: `a_cache_from_another_issuer_key_is_not_a_replay_floor`
+  (`crates/hoike-sign/tests/crl_fetch.rs`).
+
 ## [0.4.0] — 2026-12-28
 
 Running more than one signer, moving only what changed, and seeing what a
